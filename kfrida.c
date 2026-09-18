@@ -29,7 +29,7 @@
 #include "kf_emu.h"
 
 KPM_NAME("kfrida");
-KPM_VERSION("2.8.2");
+KPM_VERSION("2.8.3");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("bld");
 KPM_DESCRIPTION("Kernel-level Frida userspace hooker");
@@ -976,6 +976,50 @@ static uint64_t g_mdscr_saved[KF_MAX_CPUS];
 static int g_mdscr_enabled = 0;
 static void kf_mdscr_enable_all(void);
 static void kf_mdscr_restore_all(void);
+/* v2.8.2 DIAG: DIE_DEBUG notifier probe. If the kernel routes HW-breakpoint
+ * exceptions through notify_die (hw_breakpoint_exceptions_notify exists
+ * in kallsyms), our notifier observes the exact delivery path and its
+ * val/regs — telling us why the perf overflow handler stays silent. */
+struct kf_notifier_block {
+    int (*notifier_call)(struct kf_notifier_block *nb, unsigned long val,
+                         void *data);
+    struct kf_notifier_block *next;
+    int priority;
+};
+struct kf_die_args {
+    void *regs;         /* struct pt_regs * */
+    const char *str;
+    long err;
+    int trapnr;
+    int signr;
+};
+static int (*p_register_die_notifier)(void *nb) = 0;
+static int (*p_unregister_die_notifier)(void *nb) = 0;
+static struct kf_notifier_block g_die_nb;
+static int kf_die_callback(struct kf_notifier_block *nb, unsigned long val,
+                           void *data)
+{
+    static int die_n = 0;
+    struct kf_die_args *args = (struct kf_die_args *)data;
+    (void)nb;
+    if (die_n >= 8)
+        return 0; /* NOTIFY_DONE: observe only */
+    die_n++;
+    {
+        /* struct pt_regs comes from the included headers (same type the
+         * BRK engine uses): regs[31], sp, pc, pstate. */
+        struct pt_regs *r = args ? (struct pt_regs *)args->regs : 0;
+        if (r) {
+            pr_info("[kfrida] DIE-NOTIFY val=%lu pc=0x%llx x0=0x%llx tgid=%d\n",
+                    val, (unsigned long long)r->pc,
+                    (unsigned long long)r->regs[0], (int)get_current_tgid());
+        } else {
+            pr_info("[kfrida] DIE-NOTIFY val=%lu regs=NULL tgid=%d\n",
+                    val, (int)get_current_tgid());
+        }
+    }
+    return 0;
+}
 
 /* Overflow handler: debug-exception (atomic) context — observe only.
  * Match pc == vaddr or vaddr+4 (ARM reports ELR either way depending
@@ -2173,6 +2217,17 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
         (typeof(p_hw_breakpoint_slots))kallsyms_lookup_name("hw_breakpoint_slots");
     p_on_each_cpu =
         (typeof(p_on_each_cpu))kallsyms_lookup_name("on_each_cpu");
+    p_register_die_notifier =
+        (typeof(p_register_die_notifier))kallsyms_lookup_name("register_die_notifier");
+    p_unregister_die_notifier =
+        (typeof(p_unregister_die_notifier))kallsyms_lookup_name("unregister_die_notifier");
+    if (p_register_die_notifier) {
+        g_die_nb.notifier_call = kf_die_callback;
+        g_die_nb.next = 0;
+        g_die_nb.priority = 1;
+        p_register_die_notifier(&g_die_nb);
+        pr_info("[kfrida] DIE notifier registered (delivery-path probe)\n");
+    }
     g_dbg_except_addr = (void *)kallsyms_lookup_name("do_debug_exception");
     /* NOTE: no copy_to_user resolution needed — the KPM compat table
      * already provides compat_copy_to_user ("copy_to_user" itself is an
@@ -2199,13 +2254,15 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
         pr_info("[kfrida] PERF-BP engine incomplete (reg=%p unreg=%p), hook_hw will fail\n",
                 p_register_user_hw_bp, p_unregister_hw_bp);
     }
-    pr_info("[kfrida] v2.8.2 loaded: Kernel-Level Frida for userspace instrumentation\n");
+    pr_info("[kfrida] v2.8.3 loaded: Kernel-Level Frida for userspace instrumentation\n");
     return 0;
 }
 
 static long kfrida_exit(void *__user reserved)
 {
     (void)reserved;
+    if (p_unregister_die_notifier)
+        p_unregister_die_notifier(&g_die_nb);
     remove_all_syscall_hooks();
     dbg_hook_remove();
     hw_clear_all_rules();
