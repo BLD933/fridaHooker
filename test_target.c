@@ -40,9 +40,14 @@ int main(void)
         int sum = target_add(aa, b);
         int prod = target_mul(aa, b);
         const char *greet = target_greet("kfrida");
-        printf("PID: %d, iter=%d, calculate_secret(%d, %d) = %d, target_add(%d, %d) = %d, target_mul(%d, %d) = %d, target_greet(kfrida) = %s\n",
-               pid, i, aa, b, secret, aa, b, sum, aa, b, prod, greet);
-        fflush(stdout);
+        /* HOT LOOP for HW-breakpoint gate testing: print every 4096 iters
+         * so the target is essentially always executing (a 2s sleep makes
+         * register snapshots a timing lottery). */
+        if ((i & 4095) == 0) {
+            printf("PID: %d, iter=%d, calculate_secret(%d, %d) = %d, target_add(%d, %d) = %d, target_mul(%d, %d) = %d, target_greet(kfrida) = %s\n",
+                   pid, i, aa, b, secret, aa, b, sum, aa, b, prod, greet);
+            fflush(stdout);
+        }
 
         /* Open a dummy file */
         int fd = openat(AT_FDCWD, "/tmp/kfrida_test_dummy.txt", O_RDONLY);
@@ -51,7 +56,7 @@ int main(void)
         }
 
         i++;
-        sleep(2);
+        /* no sleep: HOT loop for HWB gate (see above) */
     }
 
     return 0;

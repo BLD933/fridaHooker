@@ -29,7 +29,7 @@
 #include "kf_emu.h"
 
 KPM_NAME("kfrida");
-KPM_VERSION("2.7.4");
+KPM_VERSION("2.8.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("bld");
 KPM_DESCRIPTION("Kernel-level Frida userspace hooker");
@@ -909,6 +909,7 @@ static void hw_clear_all_rules(void)
 #define KF_HW_BP_X 4u
 #define KF_HW_BP_LEN_4 4u
 #define KF_PERF_FLAG_EXCLUDE_KERNEL (1ULL << 5)
+#define KF_PERF_FLAG_EXCLUDE_HV (1ULL << 6)
 #define MAX_PERF_BP 8
 
 /* Exact 4.19 perf_event_attr layout (112 bytes); size field probed. */
@@ -934,6 +935,10 @@ struct kf_perf_attr {
     uint16_t reserved_2;
     uint32_t aux_sample_size;
     uint32_t reserved_3;
+    /* v2.8.1: pad to 128 so size-probing 128 never over-reads the stack
+     * (bp_addr/bp_len share offsets with config1/config2 as unions;
+     * all BP fields live below 112 — the tail is inert for breakpoints). */
+    uint64_t reserved_pad;
 };
 
 /* Head of kernel struct pt_regs == struct user_pt_regs (regs/sp/pc/pstate). */
@@ -950,13 +955,27 @@ struct kf_perf_bp {
     int nargs;
     uint64_t hits;
     void *evt; /* struct perf_event *, released via unregister_hw_breakpoint */
+    void *tsk; /* pinned task ref while armed (released on unarm) */
 };
 
 static struct kf_perf_bp g_perf_bp[MAX_PERF_BP];
 static void *(*p_register_user_hw_bp)(void *attr, void *handler, void *ctx, void *tsk) = 0;
 static void (*p_unregister_hw_bp)(void *bp) = 0;
-static void (*p_perf_event_enable)(void *event) = 0;
+static int (*p_perf_event_enable)(void *event) = 0;
 static int (*p_hw_breakpoint_slots)(int type) = 0;
+/* v2.8.0: per-CPU MDSCR_EL1 programming. MDE (bit15) + KDE (bit13)
+ * must be set or the CPU never raises monitor debug exceptions:
+ * breakpoints "register" but stay silent (proven by bpinfo
+ * mdscr=0x1000 on this Samsung 4.19). HDE (bit14) stays 0. */
+#define KF_MDSCR_MDE (1ULL << 15)
+#define KF_MDSCR_KDE (1ULL << 13)
+#define KF_MDSCR_WANT (KF_MDSCR_MDE | KF_MDSCR_KDE)
+#define KF_MAX_CPUS 8
+static void (*p_on_each_cpu)(void (*func)(void *info), void *info, int wait) = 0;
+static uint64_t g_mdscr_saved[KF_MAX_CPUS];
+static int g_mdscr_enabled = 0;
+static void kf_mdscr_enable_all(void);
+static void kf_mdscr_restore_all(void);
 
 /* Overflow handler: debug-exception (atomic) context — observe only.
  * Match pc == vaddr or vaddr+4 (ARM reports ELR either way depending
@@ -968,6 +987,18 @@ static void kf_bp_overflow(void *event, void *data, void *regs)
     int i;
     (void)event;
     (void)data;
+    /* v2.8.0 DIAG: unconditional entry log (capped) to prove whether the
+     * kernel invokes us at all. Placed BEFORE the !r check on purpose:
+     * silence here means never-called; garbage pc means prototype
+     * mismatch. Remove once delivery is confirmed. */
+    {
+        static int bp_diag_n = 0;
+        if (bp_diag_n < 5) {
+            bp_diag_n++;
+            pr_info("[kfrida] PERF-BP overflow entry event=%p data=%p regs=%p\n",
+                    event, data, regs);
+        }
+    }
     if (!r)
         return;
     pc = r->pc;
@@ -991,7 +1022,7 @@ static void kf_bp_overflow(void *event, void *data, void *regs)
  * -2 registration failed (dmesg has the errno). */
 static int perf_arm(uint64_t vaddr, int nargs)
 {
-    static const uint32_t try_sizes[] = { 112, 104, 96 };
+    static const uint32_t try_sizes[] = { 128, 112, 104, 96 };
     void *task;
     int slot = -1;
     int i;
@@ -1008,10 +1039,13 @@ static int perf_arm(uint64_t vaddr, int nargs)
     if (g_target_tgid <= 0 || !p_find_get_task_by_vpid ||
         !p_register_user_hw_bp || !p_unregister_hw_bp)
         return -2;
+    /* v2.8.0: without MDE+KDE the CPU never raises the exception and
+     * registration stays silent (bpinfo mdscr=0x1000). Enable first. */
+    kf_mdscr_enable_all();
     task = p_find_get_task_by_vpid((int)g_target_tgid);
     if (!task || kf_is_err(task))
         return -2;
-    for (i = 0; i < 3; i++) {
+    for (i = 0; i < 4; i++) {
         struct kf_perf_attr attr;
         void *evt;
         k_memset(&attr, 0, sizeof(attr));
@@ -1020,22 +1054,26 @@ static int perf_arm(uint64_t vaddr, int nargs)
         attr.bp_addr = vaddr;
         attr.bp_len = KF_HW_BP_LEN_4;
         attr.bp_type = KF_HW_BP_X;
-        attr.flags = KF_PERF_FLAG_EXCLUDE_KERNEL;
+        /* v2.8.1: match the working userspace control byte-for-byte
+         * (it sets exclude_hv too). */
+        attr.flags = KF_PERF_FLAG_EXCLUDE_KERNEL | KF_PERF_FLAG_EXCLUDE_HV;
         evt = p_register_user_hw_bp(&attr, (void *)kf_bp_overflow, 0, task);
         if (!kf_is_err(evt)) {
-            if (p_put_task_struct)
-                p_put_task_struct(task);
+            int en_rc = -999;
             /* create_kernel_counter does NOT enable on all 4.x: do it
-             * explicitly (mirrors userspace ioctl ENABLE). */
+             * explicitly (mirrors userspace ioctl ENABLE). Log the
+             * return: a silent -EINVAL here means "registered but never
+             * installed". Hold the task ref while armed. */
             if (p_perf_event_enable)
-                p_perf_event_enable(evt);
+                en_rc = p_perf_event_enable(evt);
             g_perf_bp[slot].active = 1;
             g_perf_bp[slot].vaddr = vaddr;
             g_perf_bp[slot].nargs = nargs;
             g_perf_bp[slot].hits = 0;
             g_perf_bp[slot].evt = evt;
-            pr_info("[kfrida] PERF-BP slot=%d vaddr=0x%llx (attrsize=%u)\n",
-                    slot, (unsigned long long)vaddr, try_sizes[i]);
+            g_perf_bp[slot].tsk = task;
+            pr_info("[kfrida] PERF-BP slot=%d vaddr=0x%llx (attrsize=%u enable_rc=%d)\n",
+                    slot, (unsigned long long)vaddr, try_sizes[i], en_rc);
             return slot;
         } else {
             long code = (long)evt;
@@ -1062,13 +1100,131 @@ static int perf_unarm(uint64_t vaddr)
         if (g_perf_bp[i].active && g_perf_bp[i].vaddr == vaddr) {
             if (g_perf_bp[i].evt && p_unregister_hw_bp)
                 p_unregister_hw_bp(g_perf_bp[i].evt);
+            if (g_perf_bp[i].tsk && p_put_task_struct)
+                p_put_task_struct(g_perf_bp[i].tsk);
             g_perf_bp[i].active = 0;
             g_perf_bp[i].vaddr = 0;
             g_perf_bp[i].evt = 0;
+            g_perf_bp[i].tsk = 0;
             return 0;
         }
     }
     return -1;
+}
+
+/* IPI body: runs on each CPU (atomic, no sleep, no kallsyms, no
+ * get_cpu dependency — get_cpu/put_cpu may not resolve on this
+ * kernel). CPU index from MPIDR_EL1 (Aff1*4+Aff0; correct for this
+ * 8-core MT6765; out-of-range CPUs are still programmed, just not
+ * saved for restore). */
+static int kf_mpidr_cpu(void)
+{
+    uint64_t mpidr = 0;
+    int cpu;
+    __asm__ volatile("mrs %0, MPIDR_EL1" : "=r"(mpidr));
+    cpu = (int)(((mpidr >> 8) & 0xFFu) * 4u + (mpidr & 0xFFu));
+    return cpu;
+}
+
+/* IPI body: runs on each CPU (atomic, no sleep, no kallsyms). */
+static void kf_mdscr_ipi_set(void *info)
+{
+    uint64_t cur = 0, want;
+    int cpu;
+    (void)info;
+    cpu = kf_mpidr_cpu();
+    __asm__ volatile("mrs %0, MDSCR_EL1" : "=r"(cur));
+    if (cpu >= 0 && cpu < KF_MAX_CPUS)
+        g_mdscr_saved[cpu] = cur;
+    want = cur | KF_MDSCR_WANT;
+    if (want != cur) {
+        __asm__ volatile("msr MDSCR_EL1, %0" :: "r"(want));
+        __asm__ volatile("isb" ::: "memory");
+    }
+}
+
+/* IPI body: restore saved MDSCR on each CPU. */
+static void kf_mdscr_ipi_restore(void *info)
+{
+    uint64_t cur = 0;
+    int cpu;
+    (void)info;
+    cpu = kf_mpidr_cpu();
+    if (cpu < 0 || cpu >= KF_MAX_CPUS)
+        return;
+    __asm__ volatile("mrs %0, MDSCR_EL1" : "=r"(cur));
+    if ((cur & KF_MDSCR_WANT) != (g_mdscr_saved[cpu] & KF_MDSCR_WANT)) {
+        __asm__ volatile("msr MDSCR_EL1, %0" :: "r"(g_mdscr_saved[cpu]));
+        __asm__ volatile("isb" ::: "memory");
+    }
+}
+
+/* Enable MDE+KDE on all online CPUs (idempotent). Called lazily on
+ * first perf_arm so the BRK engine never depends on debug state.
+ * CPUs hotplugged later miss out (Phase 3); offline CPUs at enable
+ * time are simply not programmed. */
+static void kf_mdscr_enable_all(void)
+{
+    int i;
+    if (g_mdscr_enabled)
+        return;
+    if (!p_on_each_cpu) {
+        pr_info("[kfrida] MDSCR enable: no on_each_cpu, programming local CPU only\n");
+        kf_mdscr_ipi_set(0);
+        g_mdscr_enabled = 1;
+        return;
+    }
+    for (i = 0; i < KF_MAX_CPUS; i++)
+        g_mdscr_saved[i] = 0;
+    p_on_each_cpu(kf_mdscr_ipi_set, 0, 1);
+    g_mdscr_enabled = 1;
+    pr_info("[kfrida] MDSCR MDE+KDE set on all CPUs (saved per-cpu originals)\n");
+}
+
+static void kf_mdscr_restore_all(void)
+{
+    if (!g_mdscr_enabled)
+        return;
+    if (p_on_each_cpu)
+        p_on_each_cpu(kf_mdscr_ipi_restore, 0, 1);
+    else
+        kf_mdscr_ipi_restore(0);
+    g_mdscr_enabled = 0;
+    pr_info("[kfrida] MDSCR restored on all CPUs\n");
+}
+
+/* v2.8.0 DIAG: snapshot physical DBGBVR/BCR on every CPU. Read-only
+ * (BCR untouched) — proves whether the perf core actually installed
+ * our breakpoint anywhere. */
+static uint64_t g_hwb_bvr[KF_MAX_CPUS][6];
+static uint64_t g_hwb_bcr[KF_MAX_CPUS][6];
+#define KF_MRS_BR(n, cpu, arr) do { uint64_t __t = 0; \
+    if ((n) == 0) __asm__ volatile("mrs %0, dbgbvr0_el1" : "=r"(__t)); \
+    else if ((n) == 1) __asm__ volatile("mrs %0, dbgbvr1_el1" : "=r"(__t)); \
+    else if ((n) == 2) __asm__ volatile("mrs %0, dbgbvr2_el1" : "=r"(__t)); \
+    else if ((n) == 3) __asm__ volatile("mrs %0, dbgbvr3_el1" : "=r"(__t)); \
+    else if ((n) == 4) __asm__ volatile("mrs %0, dbgbvr4_el1" : "=r"(__t)); \
+    else __asm__ volatile("mrs %0, dbgbvr5_el1" : "=r"(__t)); \
+    (arr)[cpu][n] = __t; } while (0)
+#define KF_MRS_BC(n, cpu, arr) do { uint64_t __t = 0; \
+    if ((n) == 0) __asm__ volatile("mrs %0, dbgbcr0_el1" : "=r"(__t)); \
+    else if ((n) == 1) __asm__ volatile("mrs %0, dbgbcr1_el1" : "=r"(__t)); \
+    else if ((n) == 2) __asm__ volatile("mrs %0, dbgbcr2_el1" : "=r"(__t)); \
+    else if ((n) == 3) __asm__ volatile("mrs %0, dbgbcr3_el1" : "=r"(__t)); \
+    else if ((n) == 4) __asm__ volatile("mrs %0, dbgbcr4_el1" : "=r"(__t)); \
+    else __asm__ volatile("mrs %0, dbgbcr5_el1" : "=r"(__t)); \
+    (arr)[cpu][n] = __t; } while (0)
+static void kf_hwb_ipi_read(void *info)
+{
+    int cpu, i;
+    (void)info;
+    cpu = kf_mpidr_cpu();
+    if (cpu < 0 || cpu >= KF_MAX_CPUS)
+        return;
+    for (i = 0; i < 6; i++) {
+        KF_MRS_BR(i, cpu, g_hwb_bvr);
+        KF_MRS_BC(i, cpu, g_hwb_bcr);
+    }
 }
 
 static void perf_clear_all(void)
@@ -1078,9 +1234,12 @@ static void perf_clear_all(void)
         if (g_perf_bp[i].active) {
             if (g_perf_bp[i].evt && p_unregister_hw_bp)
                 p_unregister_hw_bp(g_perf_bp[i].evt);
+            if (g_perf_bp[i].tsk && p_put_task_struct)
+                p_put_task_struct(g_perf_bp[i].tsk);
             g_perf_bp[i].active = 0;
             g_perf_bp[i].vaddr = 0;
             g_perf_bp[i].evt = 0;
+            g_perf_bp[i].tsk = 0;
         }
     }
 }
@@ -1829,6 +1988,34 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
                 (unsigned long long)dfr0, (unsigned long long)mdscr,
                 (unsigned long long)bcr0, (unsigned long long)ttbr0,
                 (unsigned long long)ttbr1);
+    } else if (!k_strcmp(args, "hwb_regs")) {
+        /* Snapshot DBGBVR/BCR on all CPUs (read-only). */
+        int i, j;
+        if (!p_on_each_cpu) {
+            k_strncpy(resp, "ERR: no on_each_cpu\n", sizeof(resp));
+        } else {
+            for (i = 0; i < KF_MAX_CPUS; i++)
+                for (j = 0; j < 6; j++)
+                    g_hwb_bvr[i][j] = g_hwb_bcr[i][j] = 0;
+            p_on_each_cpu(kf_hwb_ipi_read, 0, 1);
+            for (i = 0; i < KF_MAX_CPUS; i++) {
+                pr_info("[kfrida] HWB cpu%d BVR=%llx,%llx,%llx,%llx,%llx,%llx BCR=%llx,%llx,%llx,%llx,%llx,%llx\n",
+                        i,
+                        (unsigned long long)g_hwb_bvr[i][0],
+                        (unsigned long long)g_hwb_bvr[i][1],
+                        (unsigned long long)g_hwb_bvr[i][2],
+                        (unsigned long long)g_hwb_bvr[i][3],
+                        (unsigned long long)g_hwb_bvr[i][4],
+                        (unsigned long long)g_hwb_bvr[i][5],
+                        (unsigned long long)g_hwb_bcr[i][0],
+                        (unsigned long long)g_hwb_bcr[i][1],
+                        (unsigned long long)g_hwb_bcr[i][2],
+                        (unsigned long long)g_hwb_bcr[i][3],
+                        (unsigned long long)g_hwb_bcr[i][4],
+                        (unsigned long long)g_hwb_bcr[i][5]);
+            }
+            k_strncpy(resp, "OK: hwb_regs dumped to dmesg\n", sizeof(resp));
+        }
     } else if (!k_strncmp(args, "selftest", 8)) {
         /* Validate p_probe_kernel_write against a kernel buffer in
          * sleepable CTL context (distinguishes bogus pointer (e.g. weak
@@ -1859,7 +2046,7 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
         for (int i = 0; i < MAX_HW_HOOKS; i++) if (g_hw_rules[i].active) hw_count++;
         for (int i = 0; i < MAX_PERF_BP; i++) if (g_perf_bp[i].active) perf_count++;
         if (p_hw_breakpoint_slots)
-            slots_x = p_hw_breakpoint_slots(4 /* HW_BREAKPOINT_X */);
+            slots_x = (p_hw_breakpoint_slots(0) << 16) | (p_hw_breakpoint_slots(1) & 0xFFFF);
 
         char tbuf[32], scbuf[32], hwbuf[32], pbuf[32], xbuf[32];
         k_ltoa(g_target_tgid, tbuf);
@@ -1946,6 +2133,8 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
         (typeof(p_perf_event_enable))kallsyms_lookup_name("perf_event_enable");
     p_hw_breakpoint_slots =
         (typeof(p_hw_breakpoint_slots))kallsyms_lookup_name("hw_breakpoint_slots");
+    p_on_each_cpu =
+        (typeof(p_on_each_cpu))kallsyms_lookup_name("on_each_cpu");
     g_dbg_except_addr = (void *)kallsyms_lookup_name("do_debug_exception");
     /* NOTE: no copy_to_user resolution needed — the KPM compat table
      * already provides compat_copy_to_user ("copy_to_user" itself is an
@@ -1966,13 +2155,13 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
                 g_dbg_except_addr);
     }
     if (p_register_user_hw_bp && p_unregister_hw_bp) {
-        pr_info("[kfrida] PERF-BP engine resolved (enable=%p), hook_hw is live (zero .text writes)\n",
-                p_perf_event_enable);
+        pr_info("[kfrida] PERF-BP engine resolved (enable=%p smp=%p), hook_hw is live (zero .text writes)\n",
+                p_perf_event_enable, p_on_each_cpu);
     } else {
         pr_info("[kfrida] PERF-BP engine incomplete (reg=%p unreg=%p), hook_hw will fail\n",
                 p_register_user_hw_bp, p_unregister_hw_bp);
     }
-    pr_info("[kfrida] v2.7.4 loaded: Kernel-Level Frida for userspace instrumentation\n");
+    pr_info("[kfrida] v2.8.0 loaded: Kernel-Level Frida for userspace instrumentation\n");
     return 0;
 }
 
@@ -1983,6 +2172,7 @@ static long kfrida_exit(void *__user reserved)
     dbg_hook_remove();
     hw_clear_all_rules();
     perf_clear_all();
+    kf_mdscr_restore_all();
     if (g_target_mm && p_mmput)
         p_mmput(g_target_mm);
     g_target_mm = 0;

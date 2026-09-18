@@ -1136,6 +1136,8 @@ int main(int argc, char **argv)
         return 0;
     } else if (!strcmp(cmd, "bpinfo")) {
         snprintf(ctl_cmd, sizeof(ctl_cmd), "bpinfo");
+    } else if (!strcmp(cmd, "hwb-regs")) {
+        snprintf(ctl_cmd, sizeof(ctl_cmd), "hwb_regs");
     } else if (!strcmp(cmd, "selftest")) {
         snprintf(ctl_cmd, sizeof(ctl_cmd), "selftest");
     } else if (!strcmp(cmd, "poll")) {
