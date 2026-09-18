@@ -62,7 +62,7 @@ for a, wh, mn, ops in rows:
         bad = 'hint'
     elif mn in ('ldr', 'prfm') and '[' not in ops:
         bad = 'literal'
-    elif mn not in ('ret',) and FPREG.search(ops_nb):
+    elif mn not in ('ret', 'ldr', 'str', 'ldp', 'stp', 'stnp', 'ldnp', 'ldur', 'stur') and FPREG.search(ops_nb):
         bad = f'fp:{ops}'
     if bad:
         viol += 1

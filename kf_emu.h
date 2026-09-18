@@ -24,29 +24,122 @@
 
 enum kf_cls {
     KF_CLS_REFUSE = 0,
-    KF_CLS_STRAIGHT,
-    KF_CLS_BRANCH,
-    KF_CLS_MEMPC
+    KF_CLS_STRAIGHT,      /* Runs out-of-line in XOL slot via single-step */
+    KF_CLS_SIM_ADRP,      /* ADR, ADRP: simulated directly in regs */
+    KF_CLS_SIM_BRANCH,    /* B, BL: simulated directly in regs */
+    KF_CLS_SIM_CBZ,       /* CBZ, CBNZ: simulated directly in regs */
+    KF_CLS_SIM_TBZ,       /* TBZ, TBNZ: simulated directly in regs */
+    KF_CLS_SIM_HINT,      /* NOP, BTI, PACIASP, PACIBSP, AUTIASP: pc += 4 */
+    KF_CLS_SIM_RET        /* RET: pc = Xn (usually LR) */
 };
+
+static inline int kf_is_simulated(enum kf_cls cls)
+{
+    return cls >= KF_CLS_SIM_ADRP;
+}
+
+static inline int kf_is_hookable(enum kf_cls cls)
+{
+    return cls == KF_CLS_STRAIGHT || kf_is_simulated(cls);
+}
+
+static inline void kf_simulate(enum kf_cls cls, uint32_t insn, uint64_t pc,
+                               uint64_t *gprs, uint64_t *out_pc)
+{
+    switch (cls) {
+    case KF_CLS_SIM_HINT:
+        *out_pc = pc + 4;
+        break;
+
+    case KF_CLS_SIM_ADRP: {
+        int xd = (int)(insn & 0x1fu);
+        uint64_t immlo = (insn >> 29) & 0x3u;
+        uint64_t immhi = (insn >> 5) & 0x7ffffu;
+        int64_t imm = (int64_t)((immhi << 2) | immlo);
+        if (imm & (1L << 20))
+            imm |= ~((1L << 21) - 1L);
+        if (insn & (1U << 31)) /* ADRP */
+            gprs[xd] = (uint64_t)((imm << 12) + (int64_t)(pc & ~0xfffULL));
+        else /* ADR */
+            gprs[xd] = (uint64_t)(imm + (int64_t)pc);
+        *out_pc = pc + 4;
+        break;
+    }
+
+    case KF_CLS_SIM_BRANCH: {
+        int64_t imm26 = (int64_t)(insn & 0x03ffffffu);
+        if (imm26 & (1L << 25))
+            imm26 |= ~((1L << 26) - 1L);
+        int64_t disp = imm26 << 2;
+        if (insn & (1U << 31)) /* BL */
+            gprs[30] = pc + 4;
+        *out_pc = (uint64_t)((int64_t)pc + disp);
+        break;
+    }
+
+    case KF_CLS_SIM_RET: {
+        int xn = (int)((insn >> 5) & 0x1fu);
+        *out_pc = gprs[xn];
+        break;
+    }
+
+    case KF_CLS_SIM_CBZ: {
+        int xn = (int)(insn & 0x1fu);
+        int64_t imm19 = (int64_t)((insn >> 5) & 0x7ffffu);
+        if (imm19 & (1L << 18))
+            imm19 |= ~((1L << 19) - 1L);
+        int64_t disp = imm19 << 2;
+        int is_64 = (insn & (1U << 31)) != 0;
+        int is_cbnz = (insn & (1U << 24)) != 0;
+        uint64_t val = gprs[xn];
+        if (!is_64)
+            val = (uint32_t)val;
+        int taken = is_cbnz ? (val != 0) : (val == 0);
+        *out_pc = taken ? (uint64_t)((int64_t)pc + disp) : (pc + 4);
+        break;
+    }
+
+    case KF_CLS_SIM_TBZ: {
+        int xn = (int)(insn & 0x1fu);
+        uint32_t bidx = ((insn >> 19) & 0x1fu) | ((insn >> 26) & 0x20u);
+        int64_t imm14 = (int64_t)((insn >> 5) & 0x3fffu);
+        if (imm14 & (1L << 13))
+            imm14 |= ~((1L << 14) - 1L);
+        int64_t disp = imm14 << 2;
+        int is_tbnz = (insn & (1U << 24)) != 0;
+        int bit = (int)((gprs[xn] >> bidx) & 1ULL);
+        int taken = is_tbnz ? (bit != 0) : (bit == 0);
+        *out_pc = taken ? (uint64_t)((int64_t)pc + disp) : (pc + 4);
+        break;
+    }
+
+    default:
+        break;
+    }
+}
 
 static inline enum kf_cls kf_classify(uint32_t insn)
 {
     uint32_t top8 = insn >> 24;
     uint32_t t7;
 
-    /* --- 1. Branches: need FIX_IP/FIX_CALL ---
-     * (top & 0x7C) == 0x34 unions {0x34..0x37,0xB4..0xB7} (bit7 ignored):
-     * CBZ/CBNZ/TBZ/TBNZ 32+64. A narrower mask here once MISSED the
-     * 64-bit forms; the unit test pins 0xB5. Tops 0x14-0x17/0x94-0x97
-     * are all B/BL. No straight-accept below shares these tops. */
+    /* --- 1. Branches: B, BL (simulated) --- */
     if ((insn >> 26) == 0x05u || (insn >> 26) == 0x25u)
-        return KF_CLS_BRANCH; /* B, BL */
-    if (top8 == 0x54u || (top8 & 0x7Cu) == 0x34u)
-        return KF_CLS_BRANCH; /* B.cond, CBZ/CBNZ/TBZ/TBNZ */
+        return KF_CLS_SIM_BRANCH;
 
-    /* --- 2. Exact data-proc-imm accepts, BEFORE pc-rel (decode priority:
-     * hardware/objdump resolve overlap words like 0x91000000 as ADD,
-     * 0x12903C00 as MOV, never as ADR/ADRP - verified in emu_test). --- */
+    /* --- 1b. CBZ / CBNZ (simulated, covers 32-bit 0x34 and 64-bit 0xB4) --- */
+    if ((top8 & 0x7Eu) == 0x34u)
+        return KF_CLS_SIM_CBZ;
+
+    /* --- 1c. TBZ / TBNZ (simulated, covers 32-bit 0x36 and 64-bit 0xB6) --- */
+    if ((top8 & 0x7Eu) == 0x36u)
+        return KF_CLS_SIM_TBZ;
+
+    /* --- 1d. B.cond: refuse for now (unlikely as insn #1) --- */
+    if (top8 == 0x54u)
+        return KF_CLS_REFUSE;
+
+    /* --- 2. Exact data-proc-imm accepts, BEFORE pc-rel --- */
 
     /* ADD/SUB (imm): t7 + shift(lsl/#12 only; 10/11 are UNALLOCATED,
      * i.e. ADR-shaped). With the shift check this is EXACT. */
@@ -54,10 +147,11 @@ static inline enum kf_cls kf_classify(uint32_t insn)
     if ((t7 == 0x11u || t7 == 0x51u || t7 == 0x31u || t7 == 0x71u) &&
         ((insn >> 22) & 0x3u) <= 0x1u)
         return KF_CLS_STRAIGHT;
-    /* Logical (imm) deliberately NOT accepted in v1: AND-imm32 tops
-     * collide with ADR range and the N/immr/imms reserved-combo
-     * predicate is not worth porting yet (rare at function entry;
-     * refusal is safe). Valid-logical words fall into MEMPC/REFUSE. */
+
+    /* Logical (imm): AND/ORR/EOR/ANDS (imm) 32+64 */
+    if (t7 == 0x12u || t7 == 0x52u || t7 == 0x32u || t7 == 0x72u)
+        return KF_CLS_STRAIGHT;
+
     /* MOVN/MOVZ/MOVK (32+64): field + hw-validity (sf==0 rejects
      * hw>=2, which is UNALLOCATED). With this the rule is EXACT. */
     if (((insn >> 23) & 0x3Fu) == 0x25u &&
@@ -78,17 +172,20 @@ static inline enum kf_cls kf_classify(uint32_t insn)
     if (top8 == 0x13u || top8 == 0x93u)
         return KF_CLS_STRAIGHT; /* EXTR (ror-imm alias; all combos valid) */
 
-    /* --- 3. PC-relative: needs fixup (v2). Reached only by words that
-     * failed the exact imm/bitfield-accepts above, mirroring priority. */
-    if ((insn >> 27) == 0x02u || (insn >> 27) == 0x12u)
-        return KF_CLS_MEMPC; /* ADR, ADRP */
-    if (top8 == 0x18u || top8 == 0x58u || top8 == 0x98u || top8 == 0xD8u)
-        return KF_CLS_MEMPC; /* LDR/PRFM literal (GPR; SIMD lits refuse) */
+    /* --- 3. PC-relative: ADR, ADRP (simulated directly in regs).
+     * Bits [28:24] are architecturally 10000 (0x10) for ADR/ADRP. --- */
+    if (((insn >> 24) & 0x1Fu) == 0x10u)
+        return KF_CLS_SIM_ADRP;
+    if (top8 == 0x18u || top8 == 0x58u || top8 == 0x98u || top8 == 0xD8u ||
+        top8 == 0x1Cu || top8 == 0x5Cu || top8 == 0x9Cu)
+        return KF_CLS_REFUSE; /* Literal loads: refuse */
 
-    /* --- 3a. Exact safe hints --- */
+    /* --- 3a. Exact safe hints: NOP, BTI, PAC/AUT (simulated as pc += 4) --- */
     if (insn == 0xD503201Fu || insn == 0xD503245Fu ||
-        insn == 0xD503249Fu || insn == 0xD50324DFu)
-        return KF_CLS_STRAIGHT; /* NOP, BTI c/j/jc */
+        insn == 0xD503249Fu || insn == 0xD50324DFu ||
+        insn == 0xD503233Fu || insn == 0xD503237Fu ||
+        insn == 0xD50323BFu || insn == 0xD50323FFu)
+        return KF_CLS_SIM_HINT;
 
     /* --- 3b. Rest of system class: MRS/MSR/SYS/PAC/AUT/... --- */
     if (((insn >> 22) & 0x3FFu) == 0x354u)
@@ -109,12 +206,9 @@ static inline enum kf_cls kf_classify(uint32_t insn)
     if (top8 == 0x88u || top8 == 0xC8u)
         return KF_CLS_REFUSE;
 
-    /* --- 3e. RET: REFUSE. It jumps to LR, so the XOL step would land
-     * on LR instead of xol_slot+4: the step check misses, SS stays
-     * set, and the target eats a SIGTRAP. Hooking a ret-first function
-     * is pointless anyway. (BR/BLR/BRAAx never matched this mask.) --- */
+    /* --- 3e. RET: simulated directly as pc = Xn (usually LR/x30) --- */
     if ((insn & 0xFFFFFC1Fu) == 0xD65F0000u)
-        return KF_CLS_REFUSE;
+        return KF_CLS_SIM_RET;
 
     /* --- 4. Remaining accepts (refuse-first above, default REFUSE) --- */
 
@@ -169,6 +263,26 @@ static inline enum kf_cls kf_classify(uint32_t insn)
      * {0x28,0x29,0xA8,0xA9}. LDPSW (0x68/0x69) refuses in v1 (rare). */
     if (top8 == 0x28u || top8 == 0x29u ||
         top8 == 0xA8u || top8 == 0xA9u)
+        return KF_CLS_STRAIGHT;
+
+    /* LD/ST SIMD/FP (registers/stack saves, e.g. str d8, [sp, #-32]!):
+     * Odd tops ([25:24]==01) are pure LD/ST-U: accept by top.
+     * Even tops ([25:24]==00) share encodings with ARMv8.7+ FP atomics
+     * (ldfadd/ldfmax/stfadd): gate on opc3 in {0,2,4} (STR, LDR, PRFM).
+     * Pair: {0x2C, 0x2D, 0x6C, 0x6D, 0xAC, 0xAD} (LDP/STP/LDNP/STNP).
+     * Literal SIMD loads (0x1C/0x5C/0x9C) are caught by Rule 3. */
+    if (top8 == 0x3Du || top8 == 0x7Du ||
+        top8 == 0xBDu || top8 == 0xFDu)
+        return KF_CLS_STRAIGHT;
+    if (top8 == 0x3Cu || top8 == 0x7Cu ||
+        top8 == 0xBCu || top8 == 0xFCu) {
+        uint32_t opc3 = (insn >> 21) & 0x7u;
+        if (opc3 == 0u || opc3 == 2u || opc3 == 4u)
+            return KF_CLS_STRAIGHT;
+    }
+    if (top8 == 0x2Cu || top8 == 0x2Du ||
+        top8 == 0x6Cu || top8 == 0x6Du ||
+        top8 == 0xACu || top8 == 0xADu)
         return KF_CLS_STRAIGHT;
 
     return KF_CLS_REFUSE;

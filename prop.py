@@ -87,7 +87,7 @@ for a in sorted(entry_addrs):
         bad = f'literal {mn} {ops}'
     elif mn in ('retaa', 'retab', 'braaz', 'braa', 'blraaz'):
         bad = f'pac-ret/branch {mn}'
-    elif mn not in ('ret',) and FPREG.search(ops_nb):
+    elif mn not in ('ret', 'ldr', 'str', 'ldp', 'stp', 'stnp', 'ldnp', 'ldur', 'stur') and FPREG.search(ops_nb):
         bad = f'simd/fp operand {ops}'
     if bad:
         viol.append((a, w, mn, ops, bad))

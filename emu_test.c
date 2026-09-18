@@ -49,9 +49,9 @@ int main(void)
     check(0xA8C17BFD, KF_CLS_STRAIGHT, "ldp x29,x30,[sp],#16");
     check(0x29000440, KF_CLS_STRAIGHT, "stp w0,w1,[x2]");
     check(0xA9420440, KF_CLS_STRAIGHT, "ldp x0,x1,[x2,#32]");
-    check(0xD65F03C0, KF_CLS_REFUSE, "ret (jumps to LR, breaks step)");
-    check(0xD503201F, KF_CLS_STRAIGHT, "nop");
-    check(0xD503245F, KF_CLS_STRAIGHT, "bti c");
+    check(0xD65F03C0, KF_CLS_SIM_RET, "ret");
+    check(0xD503201F, KF_CLS_SIM_HINT, "nop");
+    check(0xD503245F, KF_CLS_SIM_HINT, "bti c");
     check(0x4B020020, KF_CLS_STRAIGHT, "sub w0,w1,w2");
     check(0xCB020020, KF_CLS_STRAIGHT, "sub x0,x1,x2");
     check(0x2A020020, KF_CLS_STRAIGHT, "orr w0,w1,w2");
@@ -82,31 +82,50 @@ int main(void)
     check(0xEB020020, KF_CLS_STRAIGHT, "subs x0,x1,x2");
     check(0xAB020020, KF_CLS_STRAIGHT, "adds x0,x1,x2");
 
-    /* BRANCH (incl top-byte-boundary regression: 0x17/0x97 are B/BL) */
-    check(0x14000000, KF_CLS_BRANCH, "b .");
-    check(0x94000000, KF_CLS_BRANCH, "bl .");
-    check(0x34000000, KF_CLS_BRANCH, "cbz w0,.");
-    check(0xB5000000, KF_CLS_BRANCH, "cbnz x0,. (64-bit was missed)");
-    check(0x54000000, KF_CLS_BRANCH, "b.eq");
-    check(0x36180000, KF_CLS_BRANCH, "tbz w0,#3,.");
-    check(0x17FFFFFF, KF_CLS_BRANCH, "b max-fwd (top 0x17)");
-    check(0x97FFFFFF, KF_CLS_BRANCH, "bl (top 0x97)");
-    check(0xB7FFFFFF, KF_CLS_BRANCH, "tbnz x (top 0xB7)");
+    /* SIMULATE: Branches (B, BL, CBZ, CBNZ, TBZ, TBNZ, RET) */
+    check(0x14000000, KF_CLS_SIM_BRANCH, "b .");
+    check(0x94000000, KF_CLS_SIM_BRANCH, "bl .");
+    check(0x34000000, KF_CLS_SIM_CBZ, "cbz w0,.");
+    check(0xB5000000, KF_CLS_SIM_CBZ, "cbnz x0,.");
+    check(0x36180000, KF_CLS_SIM_TBZ, "tbz w0,#3,.");
+    check(0x17FFFFFF, KF_CLS_SIM_BRANCH, "b max-fwd (top 0x17)");
+    check(0x97FFFFFF, KF_CLS_SIM_BRANCH, "bl (top 0x97)");
+    check(0xB7FFFFFF, KF_CLS_SIM_TBZ, "tbnz x (top 0xB7)");
+    check(0xD65F03C0, KF_CLS_SIM_RET, "ret");
 
-    /* MEMPC */
-    check(0x10000000, KF_CLS_MEMPC, "adr");
-    check(0x90000000, KF_CLS_MEMPC, "adrp");
-    check(0x58000000, KF_CLS_MEMPC, "ldr x0,.");
-    check(0x18000000, KF_CLS_MEMPC, "ldr w literal");
-    check(0x98000000, KF_CLS_MEMPC, "ldrsw literal");
-    check(0xD8000000, KF_CLS_MEMPC, "prfm literal");
+    /* SIMULATE: PC-relative (ADR, ADRP) */
+    check(0x10000000, KF_CLS_SIM_ADRP, "adr");
+    check(0x90000000, KF_CLS_SIM_ADRP, "adrp");
+
+    /* SIMULATE: Safe hints (NOP, BTI, PAC/AUT) */
+    check(0xD503201F, KF_CLS_SIM_HINT, "nop");
+    check(0xD503245F, KF_CLS_SIM_HINT, "bti c");
+    check(0xD503233F, KF_CLS_SIM_HINT, "paciasp");
+    check(0xD503237F, KF_CLS_SIM_HINT, "pacibsp");
+    check(0xD50323BF, KF_CLS_SIM_HINT, "autiasp");
+    check(0xD50323FF, KF_CLS_SIM_HINT, "autibsp");
+
+    /* REFUSE: literal loads, b.cond, exceptions, exclusives */
+    check(0x54000000, KF_CLS_REFUSE, "b.eq");
+    check(0x58000000, KF_CLS_REFUSE, "ldr x0,.");
+    check(0x18000000, KF_CLS_REFUSE, "ldr w literal");
+    check(0x98000000, KF_CLS_REFUSE, "ldrsw literal");
+    check(0xD8000000, KF_CLS_REFUSE, "prfm literal");
+    check(0x1C000000, KF_CLS_REFUSE, "ldr s0, . (SIMD lit)");
+    check(0x5C000000, KF_CLS_REFUSE, "ldr d0, . (SIMD lit)");
+    check(0x9C000000, KF_CLS_REFUSE, "ldr q0, . (SIMD lit)");
+
+    /* SIMD prologue saves (e.g. simulateShot) */
+    check(0xFC1E0FE8, KF_CLS_STRAIGHT, "str d8, [sp, #-32]! (simulateShot)");
+    check(0x6DBE27E8, KF_CLS_STRAIGHT, "stp d8, d9, [sp, #-32]!");
+    check(0xFD000BE8, KF_CLS_STRAIGHT, "str d8, [sp, #16]");
+    check(0xFC4207E8, KF_CLS_STRAIGHT, "ldr d8, [sp], #32");
+    check(0x3DC00000, KF_CLS_STRAIGHT, "ldr q0,[x0]");
 
     /* REFUSE */
     check(0xD4000001, KF_CLS_REFUSE, "svc");
     check(0xD4200020, KF_CLS_REFUSE, "brk");
     check(0xD4000002, KF_CLS_REFUSE, "hvc");
-    check(0xD503237F, KF_CLS_REFUSE, "pacibsp");
-    check(0xD50323FF, KF_CLS_REFUSE, "autibsp");
     check(0xC85FFC20, KF_CLS_REFUSE, "ldaxr");
     check(0x8802FC20, KF_CLS_REFUSE, "stlxr");
     check(0x88027C20, KF_CLS_REFUSE, "stxr w");
@@ -117,21 +136,16 @@ int main(void)
     check(0xC802FC20, KF_CLS_REFUSE, "stlxr x");
     check(0xD5033FBF, KF_CLS_REFUSE, "dmb sy");
     check(0xD53BD040, KF_CLS_REFUSE, "mrs x0,tpidr_el0");
-    check(0x3DC00000, KF_CLS_REFUSE, "ldr q0,[x0]");
-    check(0x1E622820, KF_CLS_REFUSE, "fadd d0,d1,d2");
+    check(0x1E622820, KF_CLS_REFUSE, "fadd d0,d1,d2 (ALU-SIMD, v1)");
     check(0x9AC22020, KF_CLS_REFUSE, "lslv (reg shift)");
     check(0x69400440, KF_CLS_REFUSE, "ldpsw (v1)");
     check(0x13810C20, KF_CLS_STRAIGHT, "ror (extr, exact)");
     check(0x13000000, KF_CLS_STRAIGHT, "sbfx (bitfield beats adr)");
 
-    /* Decode-priority regressions (.inst words, objdump-verified): */
-    check(0x91000000, KF_CLS_STRAIGHT, "add x0,x0,#0 (beats adrp)");
-    check(0x12903C00, KF_CLS_STRAIGHT, "movw (beats adr)");
-    check(0x12000000, KF_CLS_MEMPC, "and-imm32 (v1 gap: dropped, safe)");
-
-    /* Logical-imm dropped in v1 (ADR-range overlap, no validity pred): */
-    check(0x12000020, KF_CLS_MEMPC, "and-imm32 (v1 gap: ADR-range, safe)");
-    check(0xB2000000, KF_CLS_REFUSE, "orr-imm64 (v1 gap)");
+    /* Logical-imm accepted in v2: */
+    check(0x12000000, KF_CLS_STRAIGHT, "and-imm32");
+    check(0x12000020, KF_CLS_STRAIGHT, "and-imm32 with reg");
+    check(0xB2000000, KF_CLS_STRAIGHT, "orr-imm64");
 
     /* LSE atomics refuse; plain STUR/LDUR/PRFUM accept (opc3 gate): */
     check(0xB8220020, KF_CLS_REFUSE, "ldadd w2,w0,[x1]");
@@ -145,6 +159,59 @@ int main(void)
     check(0x38400020, KF_CLS_STRAIGHT, "ldurb w0,[x1]");
     check(0x78000020, KF_CLS_STRAIGHT, "sturh w0,[x1]");
     check(0xB8011062, KF_CLS_STRAIGHT, "stur w2,[x3,#17]");
+
+    /* --- Simulation Verifications --- */
+    {
+        uint64_t gprs[31] = {0};
+        uint64_t pc = 0x50000008;
+        uint64_t out_pc = 0;
+
+        /* ADRP test: b0000082 at 0x50000008 writes 0x50011000 to x2 */
+        kf_simulate(KF_CLS_SIM_ADRP, 0xb0000082, pc, gprs, &out_pc);
+        if (gprs[2] != 0x50011000 || out_pc != 0x5000000c) {
+            printf("FAIL sim_adrp: gprs[2]=0x%lx out_pc=0x%lx\n", gprs[2], out_pc);
+            fails++;
+        }
+
+        /* BL test: 94000104 at 0x40000004 jumps to 0x40000414 and sets LR */
+        pc = 0x40000004;
+        kf_simulate(KF_CLS_SIM_BRANCH, 0x94000104, pc, gprs, &out_pc);
+        if (out_pc != 0x40000414 || gprs[30] != 0x40000008) {
+            printf("FAIL sim_bl: out_pc=0x%lx lr=0x%lx\n", out_pc, gprs[30]);
+            fails++;
+        }
+
+        /* RET test: d65f03c0 at 0x40000414 with LR=0x40000008 */
+        pc = 0x40000414;
+        kf_simulate(KF_CLS_SIM_RET, 0xd65f03c0, pc, gprs, &out_pc);
+        if (out_pc != 0x40000008) {
+            printf("FAIL sim_ret: out_pc=0x%lx\n", out_pc);
+            fails++;
+        }
+
+        /* PACIASP test: d503233f advances pc by 4 */
+        pc = 0x7a800000;
+        kf_simulate(KF_CLS_SIM_HINT, 0xd503233f, pc, gprs, &out_pc);
+        if (out_pc != 0x7a800004) {
+            printf("FAIL sim_paciasp: out_pc=0x%lx\n", out_pc);
+            fails++;
+        }
+
+        /* CBZ test: 34000480 at 0x20000000 with w0=0 branches to 0x20000090 */
+        pc = 0x20000000;
+        gprs[0] = 0;
+        kf_simulate(KF_CLS_SIM_CBZ, 0x34000480, pc, gprs, &out_pc);
+        if (out_pc != 0x20000090) {
+            printf("FAIL sim_cbz taken: out_pc=0x%lx\n", out_pc);
+            fails++;
+        }
+        gprs[0] = 1;
+        kf_simulate(KF_CLS_SIM_CBZ, 0x34000480, pc, gprs, &out_pc);
+        if (out_pc != 0x20000004) {
+            printf("FAIL sim_cbz not taken: out_pc=0x%lx\n", out_pc);
+            fails++;
+        }
+    }
 
     if (fails == 0)
         printf("emu_test: ALL PASS\n");

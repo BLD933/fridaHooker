@@ -241,10 +241,54 @@ static int find_module_mapping(int pid, const char *mod_sub,
         return -1;
     }
 
+    unsigned long long hex_match = 0;
+    int is_hex_addr = 0;
+    if (mod_sub[0] == '0' && (mod_sub[1] == 'x' || mod_sub[1] == 'X')) {
+        char *end_h = NULL;
+        hex_match = strtoull(mod_sub + 2, &end_h, 16);
+        if (end_h != mod_sub + 2 && *end_h == '\0')
+            is_hex_addr = 1;
+    } else {
+        char *end_h = NULL;
+        hex_match = strtoull(mod_sub, &end_h, 16);
+        if (end_h != mod_sub && *end_h == '\0' && hex_match > 0x100000)
+            is_hex_addr = 1;
+    }
+    int is_payload_alias = (!strcmp(mod_sub, "payload") || !strcmp(mod_sub, "main") || !strcmp(mod_sub, "game"));
+    unsigned long long max_payload_size = 0;
+    unsigned long long payload_target_start = 0;
+
+    if (is_payload_alias) {
+        char lbuf[1024];
+        while (fgets(lbuf, sizeof(lbuf), f)) {
+            unsigned long long s = 0, e = 0;
+            char pms[16], pth[512] = "";
+            if (sscanf(lbuf, "%llx-%llx %15s %*s %*s %*s %511[^\n]", &s, &e, pms, pth) >= 3) {
+                if (strstr(pms, "x")) {
+                    if (strncmp(pth, "/system/", 8) != 0 &&
+                        strncmp(pth, "/apex/", 6) != 0 &&
+                        strncmp(pth, "/vendor/", 8) != 0 &&
+                        strstr(pth, ".apk") == NULL &&
+                        strstr(pth, ".odex") == NULL &&
+                        strstr(pth, ".oat") == NULL &&
+                        strstr(pth, ".jar") == NULL &&
+                        strncmp(pth, "/memfd:", 7) != 0) {
+                        unsigned long long sz = e - s;
+                        if (sz > max_payload_size) {
+                            max_payload_size = sz;
+                            payload_target_start = s;
+                        }
+                    }
+                }
+            }
+        }
+        rewind(f);
+    }
+
     while (fgets(line, sizeof(line), f)) {
         char *p = line;
         char *end = NULL;
-        unsigned long long start, file_off;
+        unsigned long long start, end_addr = 0, file_off;
         char perms[16] = {0};
         size_t pi = 0;
         size_t k;
@@ -255,7 +299,7 @@ static int find_module_mapping(int pid, const char *mod_sub,
         if (end == p || *end != '-')
             continue;
         p = end + 1;
-        (void)strtoull(p, &end, 16); /* end address: skipped */
+        end_addr = strtoull(p, &end, 16);
         if (end == p)
             continue;
         p = end;
@@ -288,6 +332,7 @@ static int find_module_mapping(int pid, const char *mod_sub,
         path = p;
         if (*path == '\0' || *path == '[')
             continue;
+        int was_deleted = (strstr(path, " (deleted)") != NULL);
         {
             char *del = strstr(path, " (deleted)");
             if (del)
@@ -301,14 +346,38 @@ static int find_module_mapping(int pid, const char *mod_sub,
         }
         if (!has_x)
             continue;
-        if (!strstr(path, mod_sub))
-            continue;
+
+        if (is_hex_addr) {
+            if (!(start <= hex_match && hex_match < end_addr))
+                continue;
+        } else if (is_payload_alias) {
+            if (start != payload_target_start)
+                continue;
+        } else if (!strcmp(mod_sub, "deleted") || !strcmp(mod_sub, "unpacked")) {
+            if (!was_deleted || strstr(path, "/memfd:") || strstr(path, ".jar") || strstr(path, ".odex") || strstr(path, ".apk"))
+                continue;
+        } else {
+            const char *b = strrchr(path, '/');
+            const char *bname = b ? b + 1 : path;
+            char with_so[256];
+            snprintf(with_so, sizeof(with_so), "%s.so", mod_sub);
+            /* Exact match on filename (e.g. libc.so or target), or with .so suffix */
+            if (strcmp(bname, mod_sub) != 0 && strcmp(bname, with_so) != 0) {
+                if (!strstr(path, mod_sub))
+                    continue;
+                /* If mod_sub was "libc" but matched "libcrypto...", skip unless exact */
+                if (!strcmp(mod_sub, "libc") && strcmp(bname, "libc.so") != 0)
+                    continue;
+            }
+        }
 
         if (base_out) {
             unsigned long long bias = 0;
             /* PT_LOAD-accurate bias; fallback preserves old behavior. */
             {
                 char tmppath[512];
+                char mapfile[128];
+                const char *actual_elf;
                 size_t n = strlen(path);
                 char *del2 = strstr(path, " (deleted)");
                 if (del2)
@@ -317,16 +386,35 @@ static int find_module_mapping(int pid, const char *mod_sub,
                     n = sizeof(tmppath) - 1;
                 memcpy(tmppath, path, n);
                 tmppath[n] = '\0';
-                if (elf_find_bias(tmppath, start, file_off, has_x, &bias) != 0)
+                snprintf(mapfile, sizeof(mapfile), "/proc/%d/map_files/%llx-%llx", pid, start, end_addr);
+                actual_elf = (access(tmppath, R_OK) == 0) ? tmppath :
+                             (access(mapfile, R_OK) == 0) ? mapfile : tmppath;
+
+                if (elf_find_bias(actual_elf, start, file_off, has_x, &bias) != 0)
                     bias = start - file_off;
             }
             *base_out = bias;
         }
         if (elf_path_out && elf_path_len > 0) {
+            char mapfile[128];
+            char tmppath[512];
+            const char *actual_elf;
             size_t n = strlen(path);
+            char *del2 = strstr(path, " (deleted)");
+            if (del2)
+                n = (size_t)(del2 - path);
+            if (n >= sizeof(tmppath))
+                n = sizeof(tmppath) - 1;
+            memcpy(tmppath, path, n);
+            tmppath[n] = '\0';
+            snprintf(mapfile, sizeof(mapfile), "/proc/%d/map_files/%llx-%llx", pid, start, end_addr);
+            actual_elf = (access(tmppath, R_OK) == 0) ? tmppath :
+                         (access(mapfile, R_OK) == 0) ? mapfile : tmppath;
+
+            n = strlen(actual_elf);
             if (n >= elf_path_len)
                 n = elf_path_len - 1;
-            memcpy(elf_path_out, path, n);
+            memcpy(elf_path_out, actual_elf, n);
             elf_path_out[n] = '\0';
         }
         fclose(f);
@@ -481,18 +569,262 @@ static void print_modules(int pid)
         char addr_range[64], perms[16], offset[32], dev[16], inode[32], pathname[256] = "";
         int matched = sscanf(line, "%63s %15s %31s %15s %31s %255[^\n]",
                              addr_range, perms, offset, dev, inode, pathname);
-        if (matched >= 6 && pathname[0] != '\0' && pathname[0] != '[') {
-            /* Strip " (deleted)" like find_module_mapping() so paths can
-             * be copy-pasted into hook-func specs. */
+        if (matched >= 5) {
             char *del = strstr(pathname, " (deleted)");
             if (del)
                 *del = '\0';
             if (strstr(perms, "x")) { // Executable modules
-                printf("    %-36s  %-6s  %s\n", addr_range, perms, pathname);
+                printf("    %-36s  %-6s  %s\n", addr_range, perms, pathname[0] ? pathname : "[anonymous]");
             }
         }
     }
     fclose(f);
+}
+
+static void inspect_process(int pid, int show_all)
+{
+    char cmdline[256] = {0};
+    char maps_path[64];
+    snprintf(maps_path, sizeof(maps_path), "/proc/%d/cmdline", pid);
+    FILE *fc = fopen(maps_path, "r");
+    if (fc) {
+        size_t nr = fread(cmdline, 1, sizeof(cmdline) - 1, fc);
+        if (nr > 0) cmdline[nr] = '\0';
+        fclose(fc);
+    }
+    printf("========================================================================\n");
+    printf("     Process Code Inspection: PID %d (%s)\n", pid, cmdline[0] ? cmdline : "unknown");
+    printf("========================================================================\n\n");
+
+    snprintf(maps_path, sizeof(maps_path), "/proc/%d/maps", pid);
+    FILE *f = fopen(maps_path, "r");
+    if (!f) {
+        fprintf(stderr, "[-] Cannot open %s: %s\n", maps_path, strerror(errno));
+        return;
+    }
+
+    char line[1024];
+    int count = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char addr_range[64], perms[16], offset[32], dev[16], inode[32], pathname[512] = "";
+        unsigned long long start = 0, end_addr = 0;
+        int nfields = sscanf(line, "%63s %15s %31s %15s %31s %511[^\n]",
+                             addr_range, perms, offset, dev, inode, pathname);
+        if (nfields < 5)
+            continue;
+        if (!strstr(perms, "x"))
+            continue;
+
+        sscanf(addr_range, "%llx-%llx", &start, &end_addr);
+        unsigned long long size_kb = (end_addr - start) / 1024;
+
+        int is_deleted = strstr(pathname, "(deleted)") != NULL;
+        int is_app_data = (strstr(pathname, "/data/data/") != NULL || strstr(pathname, "/data/user/") != NULL);
+        int is_apk = (strstr(pathname, ".apk") != NULL);
+        int is_sys = (strncmp(pathname, "/system/", 8) == 0 ||
+                      strncmp(pathname, "/apex/", 6) == 0 ||
+                      strncmp(pathname, "/vendor/", 8) == 0);
+        int is_anon = (pathname[0] == '\0' || pathname[0] == '[');
+
+        if (!show_all && is_sys && !is_deleted)
+            continue;
+
+        char mapfile[128];
+        snprintf(mapfile, sizeof(mapfile), "/proc/%d/map_files/%llx-%llx", pid, start, end_addr);
+        char tmppath[512];
+        strncpy(tmppath, pathname, sizeof(tmppath) - 1);
+        tmppath[sizeof(tmppath) - 1] = '\0';
+        char *del = strstr(tmppath, " (deleted)");
+        if (del) *del = '\0';
+
+        const char *elf_target = (access(tmppath, R_OK) == 0) ? tmppath :
+                                 (access(mapfile, R_OK) == 0) ? mapfile : NULL;
+
+        int is_elf = 0;
+        int total_syms = 0;
+        int jni_syms = 0;
+        char sample_syms[3][128];
+        int sample_count = 0;
+
+        if (elf_target) {
+            int fd = open(elf_target, O_RDONLY);
+            if (fd >= 0) {
+                unsigned char magic[4];
+                if (read(fd, magic, 4) == 4 && magic[0] == 0x7f && magic[1] == 'E' &&
+                    magic[2] == 'L' && magic[3] == 'F') {
+                    is_elf = 1;
+                    struct stat sb;
+                    if (fstat(fd, &sb) == 0 && sb.st_size >= (off_t)sizeof(Elf64_Ehdr)) {
+                        void *map = mmap(NULL, (size_t)sb.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+                        if (map != MAP_FAILED) {
+                            Elf64_Ehdr *eh = (Elf64_Ehdr *)map;
+                            if (eh->e_ident[EI_CLASS] == ELFCLASS64 && eh->e_shoff && eh->e_shnum &&
+                                eh->e_shoff + eh->e_shnum * sizeof(Elf64_Shdr) <= (unsigned long long)sb.st_size) {
+                                Elf64_Shdr *shdrs = (Elf64_Shdr *)((unsigned char *)map + eh->e_shoff);
+                                for (unsigned int s = 0; s < eh->e_shnum; s++) {
+                                    if (shdrs[s].sh_type == SHT_DYNSYM || shdrs[s].sh_type == SHT_SYMTAB) {
+                                        if (shdrs[s].sh_link < eh->e_shnum) {
+                                            Elf64_Shdr *strsec = &shdrs[shdrs[s].sh_link];
+                                            if (shdrs[s].sh_offset + shdrs[s].sh_size <= (unsigned long long)sb.st_size &&
+                                                strsec->sh_offset + strsec->sh_size <= (unsigned long long)sb.st_size) {
+                                                Elf64_Sym *syms = (Elf64_Sym *)((unsigned char *)map + shdrs[s].sh_offset);
+                                                char *strtab = (char *)((unsigned char *)map + strsec->sh_offset);
+                                                unsigned long long nsyms = shdrs[s].sh_size / sizeof(Elf64_Sym);
+                                                for (unsigned long long si = 0; si < nsyms; si++) {
+                                                    if (syms[si].st_name < strsec->sh_size && syms[si].st_value != 0) {
+                                                        unsigned char st_type = ELF64_ST_TYPE(syms[si].st_info);
+                                                        if (st_type == STT_FUNC || st_type == STT_NOTYPE) {
+                                                            const char *sname = strtab + syms[si].st_name;
+                                                            if (sname && sname[0]) {
+                                                                total_syms++;
+                                                                if (strncmp(sname, "Java_", 5) == 0)
+                                                                    jni_syms++;
+                                                                if (sample_count < 3 && strncmp(sname, "__", 2) != 0 &&
+                                                                    strncmp(sname, "_Z", 2) != 0) {
+                                                                    snprintf(sample_syms[sample_count++],
+                                                                             sizeof(sample_syms[0]), "%s", sname);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            munmap(map, (size_t)sb.st_size);
+                        }
+                    }
+                }
+                close(fd);
+            }
+        }
+
+        count++;
+        const char *tag = "[NATIVE]";
+        if (is_elf && (size_kb > 10240 || jni_syms > 50))
+            tag = "[PAYLOAD / MAIN GAME ENGINE]";
+        else if (is_elf && is_deleted && is_app_data)
+            tag = "[UNPACKED / RUNTIME DECRYPTED]";
+        else if (is_elf && is_deleted)
+            tag = "[UNLINKED / DELETED ELF]";
+        else if (is_apk)
+            tag = "[APK FILE / EMBEDDED]";
+        else if (strstr(pathname, ".odex") || strstr(pathname, ".oat") || strstr(pathname, ".jar"))
+            tag = "[DEX/ART AOT CACHE]";
+        else if (strstr(pathname, "jit-"))
+            tag = "[JIT CODE CACHE]";
+        else if (is_anon)
+            tag = "[ANON EXECUTABLE]";
+
+        printf("[%d] %-32s  0x%llx - 0x%llx  (%llu KB)\n",
+               count, tag, start, end_addr, size_kb);
+        printf("    Location: %s\n", pathname[0] ? pathname : "[anonymous / unbacked memory]");
+        if (is_elf) {
+            printf("    ELF: Yes | Exported Funcs: %d | JNI Methods: %d\n", total_syms, jni_syms);
+            if (sample_count > 0) {
+                printf("    Sample Symbols: ");
+                for (int si = 0; si < sample_count; si++) {
+                    printf("%s%s", sample_syms[si], (si + 1 < sample_count) ? ", " : "\n");
+                }
+            }
+            printf("    Quick Inspect:  /data/local/tmp/kfrida_cli symbols %d 0x%llx\n", pid, start);
+        }
+        printf("\n");
+    }
+    fclose(f);
+    printf("[*] Done. Found %d executable application regions.\n", count);
+}
+
+static void print_symbols(int pid, const char *mod_sub, const char *filter)
+{
+    unsigned long long mbase = 0;
+    char elf_path[512];
+    int fd;
+    struct stat sb;
+    void *map;
+    unsigned char *base;
+    Elf64_Ehdr *eh;
+    Elf64_Shdr *shdrs;
+    unsigned int i;
+    int count = 0;
+
+    if (find_module_mapping(pid, mod_sub, &mbase, elf_path, sizeof(elf_path)) != 0) {
+        fprintf(stderr, "[-] Error: module '%s' not found in /proc/%d/maps\n", mod_sub, pid);
+        return;
+    }
+    fd = open(elf_path, O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "[-] Error: cannot open ELF file '%s'\n", elf_path);
+        return;
+    }
+    if (fstat(fd, &sb) != 0 || sb.st_size < (off_t)sizeof(Elf64_Ehdr)) {
+        close(fd);
+        return;
+    }
+    map = mmap(NULL, (size_t)sb.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED)
+        return;
+    base = (unsigned char *)map;
+    eh = (Elf64_Ehdr *)base;
+    if (eh->e_ident[EI_MAG0] != ELFMAG0 || eh->e_ident[EI_CLASS] != ELFCLASS64) {
+        munmap(map, (size_t)sb.st_size);
+        return;
+    }
+    printf("[*] Exported symbols in '%s' (base=0x%llx):\n",
+           elf_path, mbase);
+    printf("    %-18s  %-12s  %s\n", "VIRTUAL ADDR", "OFFSET", "SYMBOL");
+    printf("    ------------------  ------------  ------------------------------------\n");
+
+    shdrs = (Elf64_Shdr *)(base + eh->e_shoff);
+    for (i = 0; i < eh->e_shnum; i++) {
+        Elf64_Shdr *sec = &shdrs[i];
+        Elf64_Shdr *strsec;
+        Elf64_Sym *syms;
+        char *strtab;
+        unsigned long long nsyms, j;
+
+        if (sec->sh_type != SHT_SYMTAB && sec->sh_type != SHT_DYNSYM)
+            continue;
+        if (sec->sh_link >= eh->e_shnum)
+            continue;
+        strsec = &shdrs[sec->sh_link];
+        if (sec->sh_offset > (unsigned long long)sb.st_size ||
+            sec->sh_size > (unsigned long long)sb.st_size - sec->sh_offset)
+            continue;
+        if (strsec->sh_offset > (unsigned long long)sb.st_size ||
+            strsec->sh_size > (unsigned long long)sb.st_size - strsec->sh_offset)
+            continue;
+        if (sec->sh_size < sizeof(Elf64_Sym) || strsec->sh_size == 0)
+            continue;
+        syms = (Elf64_Sym *)(base + sec->sh_offset);
+        strtab = (char *)(base + strsec->sh_offset);
+        nsyms = sec->sh_size / sizeof(Elf64_Sym);
+        for (j = 0; j < nsyms; j++) {
+            const char *name;
+            unsigned char st_type = ELF64_ST_TYPE(syms[j].st_info);
+            if (syms[j].st_name >= strsec->sh_size)
+                continue;
+            if (syms[j].st_shndx == SHN_UNDEF)
+                continue;
+            if (st_type != STT_FUNC && st_type != STT_NOTYPE && st_type != STT_OBJECT)
+                continue;
+            if (syms[j].st_value == 0)
+                continue;
+            name = strtab + syms[j].st_name;
+            if (!name || name[0] == '\0')
+                continue;
+            if (filter && !strstr(name, filter))
+                continue;
+            unsigned long long vaddr = mbase + syms[j].st_value;
+            printf("    0x%-16llx  0x%-10llx  %s\n", vaddr, (unsigned long long)syms[j].st_value, name);
+            count++;
+        }
+    }
+    printf("[*] Total matching symbols: %d\n", count);
+    munmap(map, (size_t)sb.st_size);
 }
 
 static void print_usage(const char *prog)
@@ -509,7 +841,7 @@ static void print_usage(const char *prog)
     printf("  detach                     Detach from target process & unhook all points\n");
     printf("  hook-sc <syscall_nr>       Intercept a system call (e.g. 56=openat on arm64)\n");
     printf("  unhook-sc <syscall_nr>     Unhook a system call\n");
-    printf("  hook-hw <hex_vaddr>        Arm EL1 hardware breakpoint at userspace address\n");
+    printf("  hook-hw <hex_vaddr>        Arm TRUE HW breakpoint (CPU debug reg, zero .text writes)\n");
     printf("  hook-func <pid> <spec> [nargs]\n");
     printf("                             Resolve func addr & send hook_func (spec below)\n");
     printf("  unhook-func <hex_addr>     Unhook function hook (sends unhook_func)\n");
@@ -522,6 +854,8 @@ static void print_usage(const char *prog)
     printf("  skip-call <nr> <retval>    Skip origin syscall execution and return value\n");
     printf("  write-mem <addr> <hex>     Patch userspace memory via kernel (e.g. 0x4000 9090)\n");
     printf("  modules <pid>              Enumerate loaded executable modules in target\n");
+    printf("  inspect <pid> [-a]         Scan, classify & find unpacked/hidden libraries\n");
+    printf("  symbols <pid> <mod> [filt] List exported symbols in module (or 'payload'/'deleted'/0xAddr)\n");
     printf("  poll                       Drain and display queued events from ring buffer\n");
     printf("  monitor                    Live monitor event stream from kernel (like Frida)\n");
     printf("  status                     Query active hook and engine status\n");
@@ -783,6 +1117,22 @@ int main(int argc, char **argv)
             return 1;
         }
         print_modules(atoi(argv[arg_offset + 1]));
+        return 0;
+    } else if (!strcmp(cmd, "inspect") || !strcmp(cmd, "scan")) {
+        if (arg_offset + 1 >= argc) {
+            fprintf(stderr, "[-] Error: 'inspect' requires <pid> [-a|--all]\n");
+            return 1;
+        }
+        int show_all = (arg_offset + 2 < argc && (!strcmp(argv[arg_offset + 2], "-a") || !strcmp(argv[arg_offset + 2], "--all")));
+        inspect_process(atoi(argv[arg_offset + 1]), show_all);
+        return 0;
+    } else if (!strcmp(cmd, "symbols") || !strcmp(cmd, "exports")) {
+        if (arg_offset + 2 >= argc) {
+            fprintf(stderr, "[-] Error: 'symbols' requires <pid> <module_substr> [filter]\n");
+            return 1;
+        }
+        const char *filt = (arg_offset + 3 < argc) ? argv[arg_offset + 3] : NULL;
+        print_symbols(atoi(argv[arg_offset + 1]), argv[arg_offset + 2], filt);
         return 0;
     } else if (!strcmp(cmd, "bpinfo")) {
         snprintf(ctl_cmd, sizeof(ctl_cmd), "bpinfo");

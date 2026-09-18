@@ -29,7 +29,7 @@
 #include "kf_emu.h"
 
 KPM_NAME("kfrida");
-KPM_VERSION("2.6.4");
+KPM_VERSION("2.7.4");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("bld");
 KPM_DESCRIPTION("Kernel-level Frida userspace hooker");
@@ -196,6 +196,12 @@ struct pid_namespace;
 static pid_t (*__task_pid_nr_ns)(struct task_struct *task, enum pid_type type, struct pid_namespace *ns) = 0;
 
 static pid_t g_target_tgid = 0;
+/* v2.7.4: pin the target's mm at attach. Numeric tgids recycle after
+ * death; hooking by tgid alone can latch onto an innocent recycled
+ * process (its kills/exits skipped -> wedged phone). The mm pointer
+ * is fresh per process and cannot collide. */
+static void *g_target_mm = 0;
+static int reuse_warned = 0;
 
 static inline pid_t get_current_tgid(void)
 {
@@ -382,6 +388,7 @@ struct hw_rule {
     long spoof_retval;
     uint64_t hits;
     uint32_t orig_insn; /* original 32-bit instruction at vaddr */
+    uint32_t cls;       /* enum kf_cls: STRAIGHT vs SIM_* */
 };
 
 static struct hw_rule g_hw_rules[MAX_HW_HOOKS];
@@ -425,7 +432,8 @@ static struct hw_rule g_hw_rules[MAX_HW_HOOKS];
 #define KF_BRK_BASE 0xD4200000UL
 #define KF_BRK_IMM_BASE 0x6000
 #define KF_ESR_EC_BRK 0x3CU
-#define KF_ESR_EC_STEP 0x22U
+#define KF_ESR_EC_STEP_LOW 0x32U
+#define KF_ESR_EC_STEP_CUR 0x33U
 #define KF_PSTATE_SS_BIT (1ULL << 21)
 #define KF_MDSCR_SS_BIT (1ULL << 0)
 #define KF_FOLL_WRITE 0x01U
@@ -441,6 +449,7 @@ static int (*p_access_remote_vm)(void *mm, unsigned long addr, void *buf, int le
 static void *(*p_get_task_mm)(void *task) = 0;
 static void *(*p_find_get_task_by_vpid)(int nr) = 0;
 static void (*p_put_task_struct)(void *task) = 0;
+static void (*p_mmput)(void *mm) = 0;
 static int (*p_get_cpu)(void) = 0;
 static void (*p_put_cpu)(void) = 0;
 static int (*p_probe_kernel_write)(void *dst, const void *src, unsigned long size) = 0;
@@ -506,19 +515,6 @@ struct kf_xol_work {
 static inline int kf_is_err(const void *ptr);
 static void *hw_target_mm(void *task);
 
-/* I-cache maintenance by MVA (v2.3-proven ops). MUST run with the
- * target mm borrowed (valid user translation) — hence inside this
- * worker, never from CTL context. dsb+ic+isb sequence per ARM ARM. */
-static inline void kf_imaint(uint64_t vaddr)
-{
-    uint64_t line = vaddr & ~63ULL;
-    __asm__ volatile("dsb ishst" ::: "memory");
-    __asm__ volatile("dc civac, %0" :: "r"(line) : "memory");
-    __asm__ volatile("dsb ish" ::: "memory");
-    __asm__ volatile("ic ivau, %0" :: "r"(vaddr) : "memory");
-    __asm__ volatile("dsb ish\nisb" ::: "memory");
-}
-
 static int kf_xol_fn(void *data)
 {
     struct kf_xol_work *w = (struct kf_xol_work *)data;
@@ -535,30 +531,21 @@ static int kf_xol_fn(void *data)
             addr = p_vm_mmap(f, 0, KF_PAGE_SIZE,
                              KF_PROT_READ | KF_PROT_EXEC,
                              KF_MAP_PRIVATE, 0);
-            /* file ref leaked on purpose (one per attach): the VMA
-             * holds its own ref, so the mapping survives; avoids
-             * filp_close owner-semantics questions entirely. */
         } else {
             pr_info("[kfrida] XOL filp_open failed (%p)\n", f);
         }
     }
     if (addr && !kf_is_err((const void *)addr)) {
         uint64_t xslot = addr + (uint64_t)w->slot * 8ULL;
-        /* All writes + I-maintenance under the borrowed mm (valid
-         * translation for ic ivau). access_remote_vm takes the mm
-         * explicitly and sleeps — fine in this worker. */
+        /* access_remote_vm handles page dirtying & arch cache flushes safely */
         img[0] = w->img0;
         img[1] = w->img1;
         wr = p_access_remote_vm(w->mm, (unsigned long)xslot, img, 8,
                                 KF_FOLL_WRITE | KF_FOLL_FORCE);
-        if (wr > 0)
-            kf_imaint(xslot);
         if (w->vaddr && w->brk) {
             int br = p_access_remote_vm(w->mm, (unsigned long)w->vaddr,
                                         &w->brk, 4,
                                         KF_FOLL_WRITE | KF_FOLL_FORCE);
-            if (br > 0)
-                kf_imaint(w->vaddr);
             if (br <= 0)
                 wr = br;
         }
@@ -615,21 +602,6 @@ static int hw_remote_read(void *mm, uint64_t vaddr, void *buf)
  * on any layout), used transiently under the caller's task ref. */
 
 static struct hw_rule *hw_find_rule(uint64_t vaddr);
-
-/* MDSCR_EL1.SS single-step control on the local CPU (we run this in
- * debug-exception context on the target's own CPU). Register-only:
- * safe in atomic context. */
-static inline void kf_mdscr_ss(int enable)
-{
-    uint64_t mdscr;
-    __asm__ volatile("mrs %0, MDSCR_EL1" : "=r"(mdscr));
-    if (enable)
-        mdscr |= KF_MDSCR_SS_BIT;
-    else
-        mdscr &= ~KF_MDSCR_SS_BIT;
-    __asm__ volatile("msr MDSCR_EL1, %0" :: "r"(mdscr) : "memory");
-    __asm__ volatile("isb" ::: "memory");
-}
 
 /* XOL slot address for a rule slot (8 bytes: orig + canary; the
  * single-step after orig lands at +4, on the canary). */
@@ -747,6 +719,31 @@ static void *hw_target_mm(void *task)
     return mm;
 }
 
+/* PID-reuse guard: hook entries must call this instead of the bare tgid
+ * compare. get_task_mm() takes an mm_users ref -> always mmput after
+ * the compare, or mm structs pile up unfreeable (the exact leak this
+ * guard was built to prevent). */
+static int target_is_current(pid_t tgid)
+{
+    void *cur_mm;
+    int match;
+    if (g_target_tgid <= 0 || tgid != g_target_tgid)
+        return 0;
+    if (!g_target_mm || !p_get_task_mm || !p_mmput)
+        return 1; /* pinning unavailable: legacy tgid-only behavior */
+    cur_mm = p_get_task_mm(current);
+    if (!cur_mm || kf_is_err(cur_mm))
+        return 0; /* kthread or exiting task: never our target */
+    match = (cur_mm == g_target_mm);
+    p_mmput(cur_mm);
+    if (!match && !reuse_warned) {
+        reuse_warned = 1;
+        pr_info("[kfrida] PID-REUSE? tgid %d mm mismatch, ignoring hooks\n",
+                (int)tgid);
+    }
+    return match;
+}
+
 /* Arm a slot; existing vaddr entry is updated in place.
  * Returns slot >= 0, -1 when the registry is full, -2 when the
  * remote patch failed (API missing / bad address / target gone),
@@ -785,29 +782,41 @@ static int hw_arm(uint64_t vaddr, int nargs)
             p_put_task_struct(task);
         return -2;
     }
-    /* XOL gate: only STRAIGHT first insns hook in v2.6. Anything else
-     * (branch, pc-relative, PAC, atomics, SIMD, system) is a loud
-     * refusal — never a silent wrong execution. */
-    if (kf_classify(orig) != KF_CLS_STRAIGHT) {
+    enum kf_cls cls = kf_classify(orig);
+    if (!kf_is_hookable(cls)) {
         pr_info("[kfrida] REFUSE hook at 0x%llx: first insn 0x%08x class=%d\n",
-                (unsigned long long)vaddr, orig, (int)kf_classify(orig));
+                (unsigned long long)vaddr, orig, (int)cls);
         if (p_put_task_struct)
             p_put_task_struct(task);
         return -3;
     }
-    /* All planting (XOL slot fill + BRK + I-cache maintenance) happens
-     * inside the worker with the target mm borrowed: CTL-context
-     * writes leave stale I-lines (proven: 17 clean executions before
-     * the first trap). */
+
     brk = kf_brk_insn(slot);
-    if (xol_plant(task, mm, slot, vaddr, brk, orig)) {
-        if (p_put_task_struct)
-            p_put_task_struct(task);
-        return -2;
+
+    if (cls == KF_CLS_STRAIGHT) {
+        /* All planting (XOL slot fill + BRK + I-cache maintenance) happens
+         * inside the worker with the target mm borrowed. */
+        if (xol_plant(task, mm, slot, vaddr, brk, orig)) {
+            if (p_put_task_struct)
+                p_put_task_struct(task);
+            return -2;
+        }
+        xslot = kf_xol_slot(slot);
+    } else {
+        /* Simulated instruction: no XOL slot needed, zero stepping needed */
+        if (hw_remote_write(mm, vaddr, &brk, 4) <= 0) {
+            pr_info("[kfrida] remote patch of 0x%llx failed\n",
+                    (unsigned long long)vaddr);
+            if (p_put_task_struct)
+                p_put_task_struct(task);
+            return -2;
+        }
+        xslot = 0;
     }
-    xslot = kf_xol_slot(slot);
+
     if (p_put_task_struct)
         p_put_task_struct(task);
+
     g_hw_rules[slot].magic = KF_RULE_MAGIC;
     g_hw_rules[slot].active = 1;
     g_hw_rules[slot].vaddr = vaddr;
@@ -816,8 +825,10 @@ static int hw_arm(uint64_t vaddr, int nargs)
     g_hw_rules[slot].spoof_retval = 0;
     g_hw_rules[slot].hits = 0;
     g_hw_rules[slot].orig_insn = orig;
-    pr_info("[kfrida] ARM slot=%d vaddr=0x%llx xol=0x%llx\n",
-            slot, (unsigned long long)vaddr, (unsigned long long)xslot);
+    g_hw_rules[slot].cls = (uint32_t)cls;
+
+    pr_info("[kfrida] ARM slot=%d vaddr=0x%llx xol=0x%llx cls=%d\n",
+            slot, (unsigned long long)vaddr, (unsigned long long)xslot, (int)cls);
     return slot;
 }
 
@@ -873,13 +884,215 @@ static void hw_clear_all_rules(void)
 }
 
 /* =========================================================================
+ * Function-Hook Engine v3 — TRUE hardware breakpoints (zero .text writes).
+ * =========================================================================
+ * Why: Appdome's DetectInlineHooks checksums code sections, so ANY BRK
+ * patch in .text (v2.3-v2.7 engine) trips a threat popup + exit within
+ * seconds. CPU debug registers leave target memory 100% untouched:
+ * invisible to checksums, PLT/GOT checks, maps whitelists, TracerPid,
+ * thread enumeration and port scans simultaneously.
+ *
+ * How: the kernel's own hw_breakpoint core does the hard parts —
+ * per-task registration (register_user_hw_breakpoint), context-switch
+ * save/restore of DBGBVR/BCR (v2.1's raw-MSR attempt died here), and
+ * single-step resume after the trap. We only observe: the overflow
+ * handler captures x0-x3/lr/pc and pushes a FUNC_ENTER event.
+ * Runs fully from EL1; no userspace footprint of any kind.
+ *
+ * Constraints: ARMv8 typically offers ~6 breakpoint registers shared
+ * with any other perf user; MAX_PERF_BP caps us at 8 (register fails
+ * loudly when the pool is exhausted). Execute-only (X) breakpoints,
+ * kernel excluded. attr.size is probed (112/104/96) because Samsung
+ * backports can shift perf_event_attr.
+ */
+#define KF_PERF_TYPE_BREAKPOINT 5u
+#define KF_HW_BP_X 4u
+#define KF_HW_BP_LEN_4 4u
+#define KF_PERF_FLAG_EXCLUDE_KERNEL (1ULL << 5)
+#define MAX_PERF_BP 8
+
+/* Exact 4.19 perf_event_attr layout (112 bytes); size field probed. */
+struct kf_perf_attr {
+    uint32_t type;
+    uint32_t size;
+    uint64_t config;
+    uint64_t sample_period;
+    uint64_t sample_type;
+    uint64_t read_format;
+    uint64_t flags;
+    uint32_t wakeup_events;
+    uint32_t bp_type;
+    uint64_t bp_addr;
+    uint64_t bp_len;
+    uint64_t branch_sample_type;
+    uint64_t sample_regs_user;
+    uint32_t sample_stack_user;
+    int32_t clockid;
+    uint64_t sample_regs_intr;
+    uint32_t aux_watermark;
+    uint16_t sample_max_stack;
+    uint16_t reserved_2;
+    uint32_t aux_sample_size;
+    uint32_t reserved_3;
+};
+
+/* Head of kernel struct pt_regs == struct user_pt_regs (regs/sp/pc/pstate). */
+struct kf_user_regs {
+    uint64_t regs[31];
+    uint64_t sp;
+    uint64_t pc;
+    uint64_t pstate;
+};
+
+struct kf_perf_bp {
+    int active;
+    uint64_t vaddr;
+    int nargs;
+    uint64_t hits;
+    void *evt; /* struct perf_event *, released via unregister_hw_breakpoint */
+};
+
+static struct kf_perf_bp g_perf_bp[MAX_PERF_BP];
+static void *(*p_register_user_hw_bp)(void *attr, void *handler, void *ctx, void *tsk) = 0;
+static void (*p_unregister_hw_bp)(void *bp) = 0;
+static void (*p_perf_event_enable)(void *event) = 0;
+static int (*p_hw_breakpoint_slots)(int type) = 0;
+
+/* Overflow handler: debug-exception (atomic) context — observe only.
+ * Match pc == vaddr or vaddr+4 (ARM reports ELR either way depending
+ * on the breakpoint flavor); anything else is ignored. */
+static void kf_bp_overflow(void *event, void *data, void *regs)
+{
+    struct kf_user_regs *r = (struct kf_user_regs *)regs;
+    uint64_t pc;
+    int i;
+    (void)event;
+    (void)data;
+    if (!r)
+        return;
+    pc = r->pc;
+    for (i = 0; i < MAX_PERF_BP; i++) {
+        if (g_perf_bp[i].active &&
+            (g_perf_bp[i].vaddr == pc || g_perf_bp[i].vaddr + 4 == pc)) {
+            if (!g_perf_bp[i].hits)
+                pr_info("[kfrida] PERF-BP first hit vaddr=0x%llx pc=0x%llx x0=0x%llx\n",
+                        (unsigned long long)g_perf_bp[i].vaddr,
+                        (unsigned long long)pc,
+                        (unsigned long long)r->regs[0]);
+            g_perf_bp[i].hits++;
+            push_func_enter(g_target_tgid, g_perf_bp[i].vaddr, r->regs[0], r->regs[1],
+                            r->regs[2], r->regs[3], r->regs[30], "hwbp");
+            return;
+        }
+    }
+}
+
+/* Arm a true HW breakpoint. Returns slot >= 0, -1 slots full,
+ * -2 registration failed (dmesg has the errno). */
+static int perf_arm(uint64_t vaddr, int nargs)
+{
+    static const uint32_t try_sizes[] = { 112, 104, 96 };
+    void *task;
+    int slot = -1;
+    int i;
+    for (i = 0; i < MAX_PERF_BP; i++) {
+        if (g_perf_bp[i].active && g_perf_bp[i].vaddr == vaddr) {
+            g_perf_bp[i].nargs = nargs;
+            return i;
+        }
+        if (!g_perf_bp[i].active && slot < 0)
+            slot = i;
+    }
+    if (slot < 0)
+        return -1;
+    if (g_target_tgid <= 0 || !p_find_get_task_by_vpid ||
+        !p_register_user_hw_bp || !p_unregister_hw_bp)
+        return -2;
+    task = p_find_get_task_by_vpid((int)g_target_tgid);
+    if (!task || kf_is_err(task))
+        return -2;
+    for (i = 0; i < 3; i++) {
+        struct kf_perf_attr attr;
+        void *evt;
+        k_memset(&attr, 0, sizeof(attr));
+        attr.type = KF_PERF_TYPE_BREAKPOINT;
+        attr.size = try_sizes[i];
+        attr.bp_addr = vaddr;
+        attr.bp_len = KF_HW_BP_LEN_4;
+        attr.bp_type = KF_HW_BP_X;
+        attr.flags = KF_PERF_FLAG_EXCLUDE_KERNEL;
+        evt = p_register_user_hw_bp(&attr, (void *)kf_bp_overflow, 0, task);
+        if (!kf_is_err(evt)) {
+            if (p_put_task_struct)
+                p_put_task_struct(task);
+            /* create_kernel_counter does NOT enable on all 4.x: do it
+             * explicitly (mirrors userspace ioctl ENABLE). */
+            if (p_perf_event_enable)
+                p_perf_event_enable(evt);
+            g_perf_bp[slot].active = 1;
+            g_perf_bp[slot].vaddr = vaddr;
+            g_perf_bp[slot].nargs = nargs;
+            g_perf_bp[slot].hits = 0;
+            g_perf_bp[slot].evt = evt;
+            pr_info("[kfrida] PERF-BP slot=%d vaddr=0x%llx (attrsize=%u)\n",
+                    slot, (unsigned long long)vaddr, try_sizes[i]);
+            return slot;
+        } else {
+            long code = (long)evt;
+            if (code != -7) { /* not -E2BIG: real error, stop probing */
+                pr_info("[kfrida] PERF-BP register failed vaddr=0x%llx err=%ld size=%u\n",
+                        (unsigned long long)vaddr, code, try_sizes[i]);
+                if (p_put_task_struct)
+                    p_put_task_struct(task);
+                return -2;
+            }
+        }
+    }
+    pr_info("[kfrida] PERF-BP register failed vaddr=0x%llx (all attr sizes E2BIG)\n",
+            (unsigned long long)vaddr);
+    if (p_put_task_struct)
+        p_put_task_struct(task);
+    return -2;
+}
+
+static int perf_unarm(uint64_t vaddr)
+{
+    int i;
+    for (i = 0; i < MAX_PERF_BP; i++) {
+        if (g_perf_bp[i].active && g_perf_bp[i].vaddr == vaddr) {
+            if (g_perf_bp[i].evt && p_unregister_hw_bp)
+                p_unregister_hw_bp(g_perf_bp[i].evt);
+            g_perf_bp[i].active = 0;
+            g_perf_bp[i].vaddr = 0;
+            g_perf_bp[i].evt = 0;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static void perf_clear_all(void)
+{
+    int i;
+    for (i = 0; i < MAX_PERF_BP; i++) {
+        if (g_perf_bp[i].active) {
+            if (g_perf_bp[i].evt && p_unregister_hw_bp)
+                p_unregister_hw_bp(g_perf_bp[i].evt);
+            g_perf_bp[i].active = 0;
+            g_perf_bp[i].vaddr = 0;
+            g_perf_bp[i].evt = 0;
+        }
+    }
+}
+
+/* =========================================================================
  * Debug-exception hook (do_debug_exception wrapper) + BRK/XOL engine.
  *
  * do_debug_exception(addr=fault_addr, esr, regs) is hooked with argno 3.
  * Two exception classes handled, everything else ignored:
  *  - EC 0x3C (BRK): imm16 = esr&0xFFFF (ESR.ISS bits, NOT the insn
  *    position). Ours iff imm-0x6000 is an armed slot AND pc == vaddr.
- *  - EC 0x22 (single-step): completes an XOL step; any live rule whose
+ *  - EC 0x32/0x33 (single-step): completes an XOL step; any live rule whose
  *    xol_slot+4 == pc gets pc = vaddr+4, SS cleared. Stateless: no
  *    per-thread state, concurrent hits on one slot complete cleanly.
  * ATOMIC-SAFETY: the hook runs with preemption disabled, so the hot
@@ -911,7 +1124,7 @@ static void before_do_debug(hook_fargs6_t *args, void *udata)
     (void)udata;
 
     tgid = get_current_tgid();
-    if (g_target_tgid != 0 && tgid != g_target_tgid)
+    if (!target_is_current(tgid))
         return;
 
     /* args HW layout (proven on-device via DIAG): args[0] = fault address
@@ -924,30 +1137,33 @@ static void before_do_debug(hook_fargs6_t *args, void *udata)
     esr = (unsigned int)args->args[1];
     ec = (esr >> 26) & 0x3FU;
 
-    if (ec == KF_ESR_EC_STEP) {
-        /* XOL step completion: pc == xol_slot+4 for a live rule means
-         * our redirected insn just executed for real. Land past the
-         * BRK (vaddr+4) and clear SS. Regs/MSRs only — no writes.
-         * The BRK stays patched; nothing is restored, ever. */
+    if (ec == KF_ESR_EC_STEP_LOW || ec == KF_ESR_EC_STEP_CUR) {
+        /* XOL step completion: redirect back to vaddr+4 */
         uint64_t pc = regs->pc;
+        pr_info("[kfrida] STEP_EXC pc=0x%llx xol_base=0x%llx\n",
+                (unsigned long long)pc, (unsigned long long)g_xol_base);
         for (int i = 0; i < MAX_HW_HOOKS; i++) {
-            if (g_hw_rules[i].active && g_xol_base &&
-                pc == kf_xol_slot(i) + 4) {
-                pr_info("[kfrida] XOL step done slot=%d pc=0x%llx -> 0x%llx\n",
-                        i, (unsigned long long)pc,
-                        (unsigned long long)(g_hw_rules[i].vaddr + 4));
-                regs->pc = g_hw_rules[i].vaddr + 4;
-                /* End the lifecycle the blessed way; belt-and-suspenders
-                 * manual clears for bits the arch leaves stale (harmless
-                 * duplicates of what disable already handles). */
-                p_user_disable_single_step((void *)current);
-                regs->pstate &= ~KF_PSTATE_SS_BIT;
-                kf_mdscr_ss(0);
-                args->skip_origin = 1;
-                args->ret = 0;
-                break;
+            if (g_hw_rules[i].active && g_xol_base) {
+                uint64_t slot_start = kf_xol_slot(i);
+                if (pc >= slot_start && pc <= slot_start + 8) {
+                    pr_info("[kfrida] XOL step done slot=%d pc=0x%llx -> 0x%llx\n",
+                            i, (unsigned long long)pc,
+                            (unsigned long long)(g_hw_rules[i].vaddr + 4));
+                    regs->pc = g_hw_rules[i].vaddr + 4;
+                    p_user_disable_single_step((void *)current);
+                    regs->pstate &= ~KF_PSTATE_SS_BIT;
+                    args->skip_origin = 1;
+                    args->ret = 0;
+                    return;
+                }
             }
         }
+        pr_info("[kfrida] UNMATCHED STEP pc=0x%llx, consuming to protect target\n",
+                (unsigned long long)pc);
+        p_user_disable_single_step((void *)current);
+        regs->pstate &= ~KF_PSTATE_SS_BIT;
+        args->skip_origin = 1;
+        args->ret = 0;
         return;
     }
 
@@ -1029,20 +1245,17 @@ static void before_do_debug(hook_fargs6_t *args, void *udata)
             push_func_leave(tgid, pc, r->spoof_retval);
         }
 
-        /* Trace path: redirect to the XOL slot holding the original
-         * insn and single-step it there. Belt and suspenders (each
-         * half covers the other's failure mode, all idempotent):
-         *  TIF+lifecycle via the blessed API (fault/IRQ-safe);
-         *  SPSR.SS on OUR regs frame (in case task_pt_regs differs);
-         *  MDSCR.SS directly (in case KP's skip bypasses the
-         *  finish_ret_to_user half that would set it lazily).
-         * The step exception lands on xol_slot+4 and resumes at
-         * vaddr+4. Regs/MSRs only — zero target writes from atomic
-         * context. */
+        if (kf_is_simulated((enum kf_cls)r->cls)) {
+            /* Simulated instruction: execute math directly in regs, zero stepping! */
+            kf_simulate((enum kf_cls)r->cls, r->orig_insn, pc, regs->regs, &regs->pc);
+            return;
+        }
+
+        /* Trace path for STRAIGHT: redirect to the XOL slot holding the original
+         * insn and single-step it there. */
         regs->pc = kf_xol_slot(slot);
         p_user_enable_single_step((void *)current);
         regs->pstate |= KF_PSTATE_SS_BIT;
-        kf_mdscr_ss(1);
     }
 }
 
@@ -1092,7 +1305,7 @@ static struct sc_rule *find_rule(int nr)
 static void before_syscall(hook_fargs6_t *args, void *udata)
 {
     pid_t tgid = get_current_tgid();
-    if (g_target_tgid != 0 && tgid != g_target_tgid)
+    if (!target_is_current(tgid))
         return;
 
     int nr = (int)(uintptr_t)udata;
@@ -1109,6 +1322,17 @@ static void before_syscall(hook_fargs6_t *args, void *udata)
         k_strncpy(note, path, sizeof(note));
         pr_info("[kfrida] onEnter openat(dfd=%d, path=\"%s\", flags=0x%llx) [tgid: %d]\n",
                 (int)a0, path, a2, (int)tgid);
+    } else if (nr == __NR_kill || nr == __NR_tkill || nr == __NR_tgkill) {
+        /* Kill family: log signal number + userspace caller LR so a
+         * self-destruct attempt hands us the wrapper address.
+         * (For syscall hooks KP stores user pt_regs in fargs->args[0].) */
+        struct pt_regs *ur = (struct pt_regs *)(uintptr_t)args->args[0];
+        uint64_t clr = (!ur || is_bad_address(ur)) ? 0 : ur->regs[30];
+        /* Signal is regs[1] for kill/tkill (2-arg), regs[2] for tgkill. */
+        uint64_t ksig = (nr == __NR_tgkill) ? a2 : a1;
+        k_strncpy(note, "kill", sizeof(note));
+        pr_info("[kfrida] onEnter syscall %d(a0=0x%llx, a1=0x%llx, sig=%llu) clr=0x%llx [tgid: %d]\n",
+                nr, a0, a1, ksig, clr, (int)tgid);
     } else {
         k_strncpy(note, "call", sizeof(note));
         pr_info("[kfrida] onEnter syscall %d(0x%llx, 0x%llx) [tgid: %d]\n", nr, a0, a1, (int)tgid);
@@ -1127,7 +1351,7 @@ static void before_syscall(hook_fargs6_t *args, void *udata)
 static void after_syscall(hook_fargs6_t *args, void *udata)
 {
     pid_t tgid = get_current_tgid();
-    if (g_target_tgid != 0 && tgid != g_target_tgid)
+    if (!target_is_current(tgid))
         return;
 
     int nr = (int)(uintptr_t)udata;
@@ -1210,6 +1434,20 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
             k_strncpy(resp, "ERR: invalid pid\n", sizeof(resp));
         } else {
             g_target_tgid = (pid_t)pid;
+            g_target_mm = 0;
+            reuse_warned = 0;
+            if (p_find_get_task_by_vpid && p_get_task_mm && p_mmput) {
+                void *task = p_find_get_task_by_vpid((int)pid);
+                if (task && !kf_is_err(task)) {
+                    g_target_mm = p_get_task_mm(task);
+                    if (kf_is_err(g_target_mm))
+                        g_target_mm = 0;
+                    /* get_task_mm holds an mm_users ref: released on detach.
+                     * Without this pin, a recycled pid would inherit hooks. */
+                    if (p_put_task_struct)
+                        p_put_task_struct(task);
+                }
+            }
             char nbuf[32];
             k_ltoa(pid, nbuf);
             k_strncpy(resp, "OK: attached to TGID ", sizeof(resp));
@@ -1223,8 +1461,12 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
          * g_target_tgid is still valid (hw_clear_all_rules needs it to
          * find the mm), remove the global debug hook, THEN zero. */
         hw_clear_all_rules();
+        perf_clear_all();
         dbg_hook_remove();
         remove_all_syscall_hooks();
+        if (g_target_mm && p_mmput)
+            p_mmput(g_target_mm);
+        g_target_mm = 0;
         g_target_tgid = 0;
 
         char nbuf[32];
@@ -1350,32 +1592,42 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
             }
         }
     } else if (!k_strncmp(args, "hook_hw ", 8)) {
-        /* Alias: legacy "hook_hw <hex_addr>" == hook_func with nargs=4. */
-        uint64_t vaddr = k_strtoull_hex(args + 8);
+        /* TRUE hardware breakpoint (v3): CPU debug register via the
+         * kernel hw_breakpoint core. Zero target .text modification —
+         * the Appdome-safe path. "hook_hw <hex_addr> [nargs]". */
+        const char *p = args + 8;
+        uint64_t vaddr = k_strtoull_hex(p);
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        int nargs = 4;
+        if (*p) {
+            nargs = (int)k_parse_num(p);
+            if (nargs < 0) nargs = 0;
+            if (nargs > 8) nargs = 8;
+        }
         if (!vaddr) {
             k_strncpy(resp, "ERR: invalid hex address\n", sizeof(resp));
         } else {
-            int slot = hw_arm(vaddr, 4);
+            int slot = perf_arm(vaddr, nargs);
             if (slot == -1) {
-                k_strncpy(resp, "ERR: hw slots full\n", sizeof(resp));
+                k_strncpy(resp, "ERR: perf-bp slots full\n", sizeof(resp));
             } else if (slot == -2) {
-                k_strncpy(resp, "ERR: kernel refused hw breakpoint (remote patch failed)\n", sizeof(resp));
-            } else if (slot == -3) {
-                k_strncpy(resp, "ERR: first instruction not XOL-safe (branch/pc-rel/PAC/atomic/SIMD?)\n", sizeof(resp));
+                k_strncpy(resp, "ERR: perf hw breakpoint failed (see dmesg)\n", sizeof(resp));
             } else {
                 char hbuf[32];
                 k_utoa_hex(vaddr, hbuf);
-                k_strncpy(resp, "OK: armed hw breakpoint at ", sizeof(resp));
+                k_strncpy(resp, "OK: armed perf-bp at ", sizeof(resp));
                 k_strncat(resp, hbuf, sizeof(resp));
                 k_strncat(resp, "\n", sizeof(resp));
-                pr_info("[kfrida] armed HW hook slot %d at 0x%llx\n", slot, (unsigned long long)vaddr);
+                pr_info("[kfrida] armed PERF-BP slot %d at 0x%llx nargs=%d\n",
+                        slot, (unsigned long long)vaddr, nargs);
             }
         }
     } else if (!k_strncmp(args, "unhook_func ", 12)) {
         uint64_t vaddr = k_strtoull_hex(args + 12);
         if (!vaddr) {
             k_strncpy(resp, "ERR: invalid hex address\n", sizeof(resp));
-        } else if (hw_unarm(vaddr) == 0) {
+        } else if (hw_unarm(vaddr) == 0 || perf_unarm(vaddr) == 0) {
             char hbuf[32];
             k_utoa_hex(vaddr, hbuf);
             k_strncpy(resp, "OK: unhooked hw breakpoint at ", sizeof(resp));
@@ -1438,6 +1690,23 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
         }
         if (!any) {
             k_strncpy(resp, "HW: (none)\n", sizeof(resp));
+        }
+        for (int i = 0; i < MAX_PERF_BP; i++) {
+            if (!g_perf_bp[i].active) continue;
+            char abuf[32], hbuf[32], ibuf[32], nbuf[32];
+            k_ltoa(i, ibuf);
+            k_utoa_hex(g_perf_bp[i].vaddr, abuf);
+            k_ltoa((long)g_perf_bp[i].hits, hbuf);
+            k_ltoa(g_perf_bp[i].nargs, nbuf);
+            k_strncat(resp, "PERF-BP ", sizeof(resp));
+            k_strncat(resp, ibuf, sizeof(resp));
+            k_strncat(resp, ": ", sizeof(resp));
+            k_strncat(resp, abuf, sizeof(resp));
+            k_strncat(resp, " hits=", sizeof(resp));
+            k_strncat(resp, hbuf, sizeof(resp));
+            k_strncat(resp, " nargs=", sizeof(resp));
+            k_strncat(resp, nbuf, sizeof(resp));
+            k_strncat(resp, "\n", sizeof(resp));
         }
     } else if (!k_strncmp(args, "spoof_ret ", 10)) {
         const char *p = args + 10;
@@ -1584,13 +1853,20 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
     } else if (!k_strcmp(args, "status")) {
         int sc_count = 0;
         int hw_count = 0;
+        int perf_count = 0;
+        int slots_x = -999;
         for (int i = 0; i < MAX_SC_HOOKS; i++) if (g_sc_rules[i].active) sc_count++;
         for (int i = 0; i < MAX_HW_HOOKS; i++) if (g_hw_rules[i].active) hw_count++;
+        for (int i = 0; i < MAX_PERF_BP; i++) if (g_perf_bp[i].active) perf_count++;
+        if (p_hw_breakpoint_slots)
+            slots_x = p_hw_breakpoint_slots(4 /* HW_BREAKPOINT_X */);
 
-        char tbuf[32], scbuf[32], hwbuf[32];
+        char tbuf[32], scbuf[32], hwbuf[32], pbuf[32], xbuf[32];
         k_ltoa(g_target_tgid, tbuf);
         k_ltoa(sc_count, scbuf);
         k_ltoa(hw_count, hwbuf);
+        k_ltoa(perf_count, pbuf);
+        k_ltoa(slots_x, xbuf);
 
         k_strncpy(resp, "kFrida v2.5 (Online)\n  Target TGID: ", sizeof(resp));
         k_strncat(resp, tbuf, sizeof(resp));
@@ -1598,6 +1874,10 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
         k_strncat(resp, scbuf, sizeof(resp));
         k_strncat(resp, "\n  HW Hooks: ", sizeof(resp));
         k_strncat(resp, hwbuf, sizeof(resp));
+        k_strncat(resp, "\n  Perf-BP Hooks: ", sizeof(resp));
+        k_strncat(resp, pbuf, sizeof(resp));
+        k_strncat(resp, "\n  BP Slots Free (X): ", sizeof(resp));
+        k_strncat(resp, xbuf, sizeof(resp));
         k_strncat(resp, "\n", sizeof(resp));
     } else {
         k_strncpy(resp, "ERR: unknown command\n", sizeof(resp));
@@ -1628,6 +1908,8 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
         (typeof(p_find_get_task_by_vpid))kallsyms_lookup_name("find_get_task_by_vpid");
     p_put_task_struct =
         (typeof(p_put_task_struct))kallsyms_lookup_name("put_task_struct");
+    p_mmput =
+        (typeof(p_mmput))kallsyms_lookup_name("mmput");
     p_probe_kernel_write =
         (typeof(p_probe_kernel_write))kallsyms_lookup_name("probe_kernel_write");
     p_probe_user_write =
@@ -1656,6 +1938,14 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
         (typeof(p_user_enable_single_step))kallsyms_lookup_name("user_enable_single_step");
     p_user_disable_single_step =
         (typeof(p_user_disable_single_step))kallsyms_lookup_name("user_disable_single_step");
+    p_register_user_hw_bp =
+        (typeof(p_register_user_hw_bp))kallsyms_lookup_name("register_user_hw_breakpoint");
+    p_unregister_hw_bp =
+        (typeof(p_unregister_hw_bp))kallsyms_lookup_name("unregister_hw_breakpoint");
+    p_perf_event_enable =
+        (typeof(p_perf_event_enable))kallsyms_lookup_name("perf_event_enable");
+    p_hw_breakpoint_slots =
+        (typeof(p_hw_breakpoint_slots))kallsyms_lookup_name("hw_breakpoint_slots");
     g_dbg_except_addr = (void *)kallsyms_lookup_name("do_debug_exception");
     /* NOTE: no copy_to_user resolution needed — the KPM compat table
      * already provides compat_copy_to_user ("copy_to_user" itself is an
@@ -1675,7 +1965,14 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
                 p_user_enable_single_step, p_user_disable_single_step,
                 g_dbg_except_addr);
     }
-    pr_info("[kfrida] v2.6.4 loaded: Kernel-Level Frida for userspace instrumentation\n");
+    if (p_register_user_hw_bp && p_unregister_hw_bp) {
+        pr_info("[kfrida] PERF-BP engine resolved (enable=%p), hook_hw is live (zero .text writes)\n",
+                p_perf_event_enable);
+    } else {
+        pr_info("[kfrida] PERF-BP engine incomplete (reg=%p unreg=%p), hook_hw will fail\n",
+                p_register_user_hw_bp, p_unregister_hw_bp);
+    }
+    pr_info("[kfrida] v2.7.4 loaded: Kernel-Level Frida for userspace instrumentation\n");
     return 0;
 }
 
@@ -1685,6 +1982,10 @@ static long kfrida_exit(void *__user reserved)
     remove_all_syscall_hooks();
     dbg_hook_remove();
     hw_clear_all_rules();
+    perf_clear_all();
+    if (g_target_mm && p_mmput)
+        p_mmput(g_target_mm);
+    g_target_mm = 0;
     g_target_tgid = 0;
     pr_info("[kfrida] unloaded cleanly, all hooks removed\n");
     return 0;
