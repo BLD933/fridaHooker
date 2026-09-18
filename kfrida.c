@@ -29,7 +29,7 @@
 #include "kf_emu.h"
 
 KPM_NAME("kfrida");
-KPM_VERSION("2.8.0");
+KPM_VERSION("2.8.2");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("bld");
 KPM_DESCRIPTION("Kernel-level Frida userspace hooker");
@@ -1093,19 +1093,51 @@ static int perf_arm(uint64_t vaddr, int nargs)
     return -2;
 }
 
+/* v2.8.2: use-after-free guard. The kernel frees a task's perf events
+ * on task exit — but our slot still holds evt/tsk. Calling unregister
+ * on the freed event corrupts the heap (delayed el1_da panic/reboot,
+ * exactly the "phone died after HWB sessions" pattern: every target
+ * died before detach). Release rule: unregister ONLY if the slot's
+ * pinned task is still the live holder of the numeric tgid; otherwise
+ * the kernel already tore the event down — just drop our refs. */
+static int perf_slot_task_live(void *slot_tsk)
+{
+    void *cur;
+    int same;
+    if (!slot_tsk || !p_find_get_task_by_vpid || g_target_tgid <= 0)
+        return 0;
+    cur = p_find_get_task_by_vpid((int)g_target_tgid);
+    if (!cur || kf_is_err(cur))
+        return 0;
+    same = (cur == slot_tsk);
+    if (p_put_task_struct)
+        p_put_task_struct(cur);
+    return same;
+}
+
+static void perf_slot_release(int i)
+{
+    if (g_perf_bp[i].evt && p_unregister_hw_bp &&
+        perf_slot_task_live(g_perf_bp[i].tsk)) {
+        p_unregister_hw_bp(g_perf_bp[i].evt);
+    } else if (g_perf_bp[i].evt) {
+        pr_info("[kfrida] PERF-BP slot=%d target gone, skipping unregister (kernel freed event)\n",
+                i);
+    }
+    if (g_perf_bp[i].tsk && p_put_task_struct)
+        p_put_task_struct(g_perf_bp[i].tsk);
+    g_perf_bp[i].active = 0;
+    g_perf_bp[i].vaddr = 0;
+    g_perf_bp[i].evt = 0;
+    g_perf_bp[i].tsk = 0;
+}
+
 static int perf_unarm(uint64_t vaddr)
 {
     int i;
     for (i = 0; i < MAX_PERF_BP; i++) {
         if (g_perf_bp[i].active && g_perf_bp[i].vaddr == vaddr) {
-            if (g_perf_bp[i].evt && p_unregister_hw_bp)
-                p_unregister_hw_bp(g_perf_bp[i].evt);
-            if (g_perf_bp[i].tsk && p_put_task_struct)
-                p_put_task_struct(g_perf_bp[i].tsk);
-            g_perf_bp[i].active = 0;
-            g_perf_bp[i].vaddr = 0;
-            g_perf_bp[i].evt = 0;
-            g_perf_bp[i].tsk = 0;
+            perf_slot_release(i);
             return 0;
         }
     }
@@ -1231,16 +1263,8 @@ static void perf_clear_all(void)
 {
     int i;
     for (i = 0; i < MAX_PERF_BP; i++) {
-        if (g_perf_bp[i].active) {
-            if (g_perf_bp[i].evt && p_unregister_hw_bp)
-                p_unregister_hw_bp(g_perf_bp[i].evt);
-            if (g_perf_bp[i].tsk && p_put_task_struct)
-                p_put_task_struct(g_perf_bp[i].tsk);
-            g_perf_bp[i].active = 0;
-            g_perf_bp[i].vaddr = 0;
-            g_perf_bp[i].evt = 0;
-            g_perf_bp[i].tsk = 0;
-        }
+        if (g_perf_bp[i].active)
+            perf_slot_release(i);
     }
 }
 
@@ -2175,7 +2199,7 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
         pr_info("[kfrida] PERF-BP engine incomplete (reg=%p unreg=%p), hook_hw will fail\n",
                 p_register_user_hw_bp, p_unregister_hw_bp);
     }
-    pr_info("[kfrida] v2.8.0 loaded: Kernel-Level Frida for userspace instrumentation\n");
+    pr_info("[kfrida] v2.8.2 loaded: Kernel-Level Frida for userspace instrumentation\n");
     return 0;
 }
 
