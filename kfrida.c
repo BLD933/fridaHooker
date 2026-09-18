@@ -1296,6 +1296,20 @@ static void before_do_debug(hook_fargs6_t *args, void *udata)
     esr = (unsigned int)args->args[1];
     ec = (esr >> 26) & 0x3FU;
 
+    /* v2.8.1 DIAG: log any debug EC that is NOT our BRK (0x3C) or step
+     * (0x32/0x33) — a HW-breakpoint exception (EC 0x34/0x35) arriving
+     * here proves the exception reaches EL1 and perf drops our event.
+     * Capped; do NOT consume (leave kernel handling intact). */
+    if (ec != KF_ESR_EC_BRK && ec != KF_ESR_EC_STEP_LOW &&
+        ec != KF_ESR_EC_STEP_CUR) {
+        static int dbg_ec_n = 0;
+        if (dbg_ec_n < 8) {
+            dbg_ec_n++;
+            pr_info("[kfrida] DBG-EC ec=0x%x esr=0x%x pc=0x%llx tgid=%d\n",
+                    ec, esr, (unsigned long long)regs->pc, (int)tgid);
+        }
+    }
+
     if (ec == KF_ESR_EC_STEP_LOW || ec == KF_ESR_EC_STEP_CUR) {
         /* XOL step completion: redirect back to vaddr+4 */
         uint64_t pc = regs->pc;
