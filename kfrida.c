@@ -29,7 +29,7 @@
 #include "kf_emu.h"
 
 KPM_NAME("kfrida");
-KPM_VERSION("2.8.3");
+KPM_VERSION("2.8.4");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("bld");
 KPM_DESCRIPTION("Kernel-level Frida userspace hooker");
@@ -453,6 +453,7 @@ static void (*p_mmput)(void *mm) = 0;
 static int (*p_get_cpu)(void) = 0;
 static void (*p_put_cpu)(void) = 0;
 static int (*p_probe_kernel_write)(void *dst, const void *src, unsigned long size) = 0;
+static long (*p_probe_kernel_read)(void *dst, const void *src, unsigned long size) = 0;
 static long (*p_probe_user_write)(void *dst, const void *src, unsigned long size) = 0;
 /* XOL page allocation in the TARGET mm (all sleepable, CTL context). */
 static unsigned long (*p_vm_mmap)(void *file, unsigned long addr,
@@ -1007,9 +1008,14 @@ static int kf_die_callback(struct kf_notifier_block *nb, unsigned long val,
     die_n++;
     {
         /* struct pt_regs comes from the included headers (same type the
-         * BRK engine uses): regs[31], sp, pc, pstate. */
+         * BRK engine uses): regs[31], sp, pc, pstate. Panic paths must
+         * never fault: probe before deref. */
         struct pt_regs *r = args ? (struct pt_regs *)args->regs : 0;
-        if (r) {
+        struct pt_regs tmp;
+        if (!r || is_bad_address(r) || !p_probe_kernel_read ||
+            p_probe_kernel_read(&tmp, r, sizeof(tmp)) != 0) {
+            pr_info("[kfrida] DIE-NOTIFY val=%lu regs unreadable\n", val);
+        } else if (r) {
             pr_info("[kfrida] DIE-NOTIFY val=%lu pc=0x%llx x0=0x%llx tgid=%d\n",
                     val, (unsigned long long)r->pc,
                     (unsigned long long)r->regs[0], (int)get_current_tgid());
@@ -1045,6 +1051,23 @@ static void kf_bp_overflow(void *event, void *data, void *regs)
     }
     if (!r)
         return;
+    /* v2.8.4: bulletproof the regs deref. If the kernel passes a garbage
+     * regs pointer (prototype mismatch), a raw deref is an el1_da
+     * panic/reboot. probe first: unreadable => log + return, never fault.
+     * (Post-mortem of two identical el1_da reboots with HWB armed.) */
+    {
+        static int bad_n = 0;
+        struct kf_user_regs tmp;
+        if (is_bad_address(r) || !p_probe_kernel_read ||
+            p_probe_kernel_read(&tmp, r, sizeof(tmp)) != 0) {
+            if (bad_n < 5) {
+                bad_n++;
+                pr_info("[kfrida] PERF-BP regs unreadable regs=%p, skipping (no fault)\n",
+                        regs);
+            }
+            return;
+        }
+    }
     pc = r->pc;
     for (i = 0; i < MAX_PERF_BP; i++) {
         if (g_perf_bp[i].active &&
@@ -2181,6 +2204,8 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
         (typeof(p_mmput))kallsyms_lookup_name("mmput");
     p_probe_kernel_write =
         (typeof(p_probe_kernel_write))kallsyms_lookup_name("probe_kernel_write");
+    p_probe_kernel_read =
+        (typeof(p_probe_kernel_read))kallsyms_lookup_name("probe_kernel_read");
     p_probe_user_write =
         (typeof(p_probe_user_write))kallsyms_lookup_name("probe_user_write");
     p_get_cpu =
@@ -2254,7 +2279,7 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
         pr_info("[kfrida] PERF-BP engine incomplete (reg=%p unreg=%p), hook_hw will fail\n",
                 p_register_user_hw_bp, p_unregister_hw_bp);
     }
-    pr_info("[kfrida] v2.8.3 loaded: Kernel-Level Frida for userspace instrumentation\n");
+    pr_info("[kfrida] v2.8.4 loaded: Kernel-Level Frida for userspace instrumentation\n");
     return 0;
 }
 
