@@ -194,6 +194,7 @@ static long kfmile_control0(const char *args, char *__user out_msg,
         {
             unsigned long base = va & ~0xFFFUL, a, hole = 0;
             unsigned long probes = 0;
+            uint64_t tpte = 0;
             void *(*p_find_vma)(void *mm, unsigned long addr) = 0;
             pr_info("[kfmile] M8 hole walk BEGIN near=0x%llx\n",
                     (unsigned long long)base);
@@ -228,12 +229,47 @@ static long kfmile_control0(const char *args, char *__user out_msg,
                                           &hop);
                 pr_info("[kfmile] M9 alias probe END pte=0x%llx\n",
                         (unsigned long long)hpte);
+                /* M11: alias WRITE lifecycle (the one op never fenced):
+                 * write target's PTE word at hole, read back, clear,
+                 * flush. If this faults, shade-arm's alias install is
+                 * the panic. */
+                if (!(hpte & 1UL)) {
+                    struct mile_pte_op wop;
+                    uint64_t back = 0;
+                    pr_info("[kfmile] M11 alias WRITE BEGIN\n");
+                    wop.mode = 1;
+                    wop.out_val = 0;
+                    wop.write_val = tpte;
+                    if (p_apply_to_page_range)
+                        p_apply_to_page_range(mm, hole, 0x1000, mile_pte_cb,
+                                              &wop);
+                    __asm__ volatile("dsb ishst\n\t"
+                                     "tlbi vmalle1is\n\t"
+                                     "dsb ish\n\t"
+                                     "isb\n\t" ::: "memory");
+                    wop.mode = 0;
+                    wop.out_val = &back;
+                    if (p_apply_to_page_range)
+                        p_apply_to_page_range(mm, hole, 0x1000, mile_pte_cb,
+                                              &wop);
+                    pr_info("[kfmile] M11 alias WRITE readback=0x%llx\n",
+                            (unsigned long long)back);
+                    wop.mode = 1;
+                    wop.write_val = 0;
+                    if (p_apply_to_page_range)
+                        p_apply_to_page_range(mm, hole, 0x1000, mile_pte_cb,
+                                              &wop);
+                    __asm__ volatile("dsb ishst\n\t"
+                                     "tlbi vmalle1is\n\t"
+                                     "dsb ish\n\t"
+                                     "isb\n\t" ::: "memory");
+                    pr_info("[kfmile] M11 alias cleared END\n");
+                }
             }
             /* M10: UXN flip + instant rollback on the TARGET page
              * (proves the exact faulting op safely; window is microseconds,
              * target sleeps 2s between executions). */
             {
-                uint64_t tpte = 0;
                 struct mile_pte_op top;
                 pr_info("[kfmile] M10 UXN flip BEGIN\n");
                 top.mode = 0;
