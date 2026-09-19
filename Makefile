@@ -23,6 +23,15 @@ kfrida.kpm: kfrida.o kpm_compat.o
 kfrida.o: kfrida.c
 	${KPM_CC} $(KPM_CFLAGS) $(INCLUDE_FLAGS) -c -o $@ $<
 
+kfshade.kpm: kfshade.o kpm_compat.o
+	${KPM_CC} -r -o $@ $^
+
+kfshade.o: kfshade.c
+	${KPM_CC} $(KPM_CFLAGS) $(INCLUDE_FLAGS) -c -o $@ $<
+
+shade_lab_arm64: shade_lab.c
+	${ANDROID_CC} -O2 -Wall -o $@ $<
+
 kpm_compat.o: kpm_compat.c
 	${KPM_CC} $(KPM_CFLAGS) -c -o $@ $<
 

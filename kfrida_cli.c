@@ -1136,6 +1136,18 @@ int main(int argc, char **argv)
         return 0;
     } else if (!strcmp(cmd, "bpinfo")) {
         snprintf(ctl_cmd, sizeof(ctl_cmd), "bpinfo");
+    } else if (!strcmp(cmd, "raw")) {
+        /* Passthrough: send remaining args verbatim to (possibly foreign)
+         * KPM, e.g. -m ptehook-planc-v2 raw "uxn-hook <pid> <addr> <ghost>" */
+        if (arg_offset + 1 >= argc) {
+            fprintf(stderr, "[-] Error: 'raw' requires <ctl-string...>\n");
+            return 1;
+        }
+        ctl_cmd[0] = '\0';
+        for (int i = arg_offset + 1; i < argc && strlen(ctl_cmd) < sizeof(ctl_cmd) - 32; i++) {
+            if (i > arg_offset + 1) strncat(ctl_cmd, " ", sizeof(ctl_cmd) - strlen(ctl_cmd) - 1);
+            strncat(ctl_cmd, argv[i], sizeof(ctl_cmd) - strlen(ctl_cmd) - 1);
+        }
     } else if (!strcmp(cmd, "hwb-regs")) {
         snprintf(ctl_cmd, sizeof(ctl_cmd), "hwb_regs");
     } else if (!strcmp(cmd, "selftest")) {
