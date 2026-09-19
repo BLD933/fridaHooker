@@ -32,10 +32,13 @@ int main(void)
     P[2] = 0xD65F03C0u;
     P[3] = 0xD65F03C0u;
     memset(Q, 0, 0x1000); /* fault Q in (present PTE required at arm) */
+    /* Touch P (read-only) so its PTE is present before shade-arm.
+     * NEVER execute P before arm (no-exec page). */
+    printf("LAB P[0]=0x%08x (touch for present PTE)\n", (unsigned)P[0]);
     printf("LAB pid=%d P=%p Q=%p\n", getpid(), (void *)P, (void *)Q);
-    printf("LAB waiting 90s for shade-arm (do NOT call P before arm: no-exec page)\n");
+    printf("LAB waiting 300s for shade-arm (do NOT call P before arm: no-exec page)\n");
     fflush(stdout);
-    sleep(90);
+    sleep(300);
     printf("LAB calling now\n");
     fflush(stdout);
     for (int i = 0; i < 120; i++) {

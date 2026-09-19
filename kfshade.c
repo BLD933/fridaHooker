@@ -552,17 +552,26 @@ static long kfshade_control0(const char *args, char *__user out_msg,
         ksh_strncpy(resp, "SHADES:\n", sizeof(resp));
         for (i = 0; i < KSH_MAX_SLOTS; i++) {
             if (g_slots[i].active) {
-                char a[32], b[32], h[32];
+                char a[32], b[32], h[32], t[32];
                 ksh_utoa_hex(g_slots[i].target_page, a);
                 ksh_utoa_hex(g_slots[i].alias_va, b);
                 ksh_utoa_hex(g_slots[i].hits, h);
-                ksh_strncat(resp, "slot tgid page=", sizeof(resp));
+                ksh_utoa_hex((uint64_t)g_slots[i].tgid, t);
+                ksh_strncat(resp, "slot tgid=", sizeof(resp));
+                ksh_strncat(resp, t, sizeof(resp));
+                ksh_strncat(resp, " page=", sizeof(resp));
                 ksh_strncat(resp, a, sizeof(resp));
                 ksh_strncat(resp, " alias=", sizeof(resp));
                 ksh_strncat(resp, b, sizeof(resp));
                 ksh_strncat(resp, " hits=", sizeof(resp));
                 ksh_strncat(resp, h, sizeof(resp));
                 ksh_strncat(resp, "\n", sizeof(resp));
+                /* dmesg mirror: readable even if the CTL reply is lost */
+                pr_info("[kfshade] stat slot=%d tgid=%d page=0x%llx exec=0x%llx hits=%llu\n",
+                        i, (int)g_slots[i].tgid,
+                        (unsigned long long)g_slots[i].target_page,
+                        (unsigned long long)g_slots[i].alias_va,
+                        (unsigned long long)g_slots[i].hits);
                 n++;
             }
         }
@@ -573,13 +582,14 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                     sizeof(resp));
     }
 send: {
-        /* compat_copy_to_user comes from KP's kputils.h (provided by the
-         * KPM compat table at load, same as kfrida). */
-        int len = ksh_strlen(resp);
-        if (len >= outlen)
-            len = outlen - 1;
-        if (compat_copy_to_user(out_msg, resp, len + 1))
-            return -1;
+        /* Mirror kfrida's proven pattern: guard, ignore copy result,
+         * always succeed (a failed reply must never fail the command). */
+        if (out_msg && outlen > 0) {
+            int len = ksh_strlen(resp);
+            if (len >= outlen)
+                len = outlen - 1;
+            compat_copy_to_user(out_msg, resp, len + 1);
+        }
         return 0;
     }
 }
