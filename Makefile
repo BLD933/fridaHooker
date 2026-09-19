@@ -26,7 +26,13 @@ kfrida.o: kfrida.c
 kfshade.kpm: kfshade.o kpm_compat.o
 	${KPM_CC} -r -o $@ $^
 
+kfmile.kpm: kfmile.o kpm_compat.o
+	${KPM_CC} -r -o $@ $^
+
 kfshade.o: kfshade.c
+	${KPM_CC} $(KPM_CFLAGS) $(INCLUDE_FLAGS) -c -o $@ $<
+
+kfmile.o: kfmile.c
 	${KPM_CC} $(KPM_CFLAGS) $(INCLUDE_FLAGS) -c -o $@ $<
 
 shade_lab_arm64: shade_lab.c
