@@ -128,8 +128,24 @@ static int (*p_apply_to_page_range)(void *mm, unsigned long addr,
                                               unsigned long addr, void *data),
                                     void *data) = 0;
 static void *p_do_mem_abort_addr = 0;
+/* use_mm worker set (kthread-only on pre-5.8, same constraint as kfrida's
+ * XOL worker: calling use_mm on a user task corrupts current->mm). */
+static void *(*p_kthread_create_on_node)(int (*fn)(void *data), void *data,
+                                         int node, const char *name, ...) = 0;
+static int (*p_wake_up_process)(void *task) = 0;
+static int (*p_kthread_stop)(void *task) = 0;
+static void (*p_use_mm_k)(void *mm) = 0;
+static void (*p_unuse_mm_k)(void *mm) = 0;
+static void (*p_schedule)(void) = 0;
+static unsigned long (*p_vm_mmap)(void *file, unsigned long addr,
+                                  unsigned long len, unsigned long prot,
+                                  unsigned long flag,
+                                  unsigned long offset) = 0;
 #define KSH_FOLL_WRITE 0x01u
 #define KSH_FOLL_FORCE 0x10u
+#define KSH_PROT_RW 0x3u
+#define KSH_MAP_ANON 0x20u
+#define KSH_MAP_PRIVATE 0x02u
 
 static inline pid_t ksh_current_tgid(void)
 {
@@ -366,6 +382,68 @@ static int ksh_hide_vma(void *mm, unsigned long va)
     return 0;
 }
 
+/* ---- in-target mmap worker (kthread + use_mm; CTL cannot mmap
+ * directly since vm_mmap operates on current->mm) ---- */
+struct ksh_map_work {
+    void *mm;
+    unsigned long len;
+    unsigned long addr; /* result */
+    int done;
+};
+static int ksh_map_fn(void *data)
+{
+    struct ksh_map_work *w = (struct ksh_map_work *)data;
+    unsigned long a = 0;
+    if (!w || !w->mm || !p_use_mm_k || !p_unuse_mm_k || !p_vm_mmap)
+        goto out;
+    p_use_mm_k(w->mm);
+    a = p_vm_mmap(0, 0, w->len, KSH_PROT_RW,
+                  KSH_MAP_PRIVATE | KSH_MAP_ANON, 0);
+    p_unuse_mm_k(w->mm);
+out:
+    __atomic_store_n(&w->addr, a, __ATOMIC_RELEASE);
+    __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+/* mmap one RW page in target; returns VA or 0. Holds task ref across. */
+static unsigned long ksh_map_page(void *task, void *mm)
+{
+    struct ksh_map_work work;
+    void *th;
+    unsigned long tries = 20000000UL;
+    if (!task || !mm || !p_kthread_create_on_node || !p_wake_up_process ||
+        !p_kthread_stop || !p_schedule)
+        return 0;
+    work.mm = mm;
+    work.len = 0x1000;
+    work.addr = 0;
+    work.done = 0;
+    th = p_kthread_create_on_node(ksh_map_fn, &work, -1, "kfshade_map");
+    if (!th || ksh_is_err(th))
+        return 0;
+    p_wake_up_process(th);
+    while (!__atomic_load_n(&work.done, __ATOMIC_ACQUIRE)) {
+        if (!tries--)
+            break;
+        if ((tries & 0xFFUL) == 0)
+            p_schedule();
+        else
+            __asm__ volatile("yield" ::: "memory");
+    }
+    /* Fixed stop discipline (kfrida #8): never stop a live worker. */
+    if (!__atomic_load_n(&work.done, __ATOMIC_ACQUIRE)) {
+        pr_info("[kfshade] map worker stuck (leaked, not stopped)\n");
+        return 0;
+    }
+    p_kthread_stop(th);
+    {
+        unsigned long a = __atomic_load_n(&work.addr, __ATOMIC_RELAXED);
+        if (!a || ksh_is_err((void *)a))
+            return 0;
+        return a;
+    }
+}
+
 static int ksh_arm(pid_t tgid, unsigned long target_page,
                    unsigned long q_page, char *resp, int rlen)
 {
@@ -547,6 +625,196 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                         sizeof(resp));
         else
             ksh_unarm((unsigned long)tpage, resp, sizeof(resp));
+    } else if (!ksh_strncmp(args, "shade-mmap ", 11)) {
+        /* shade-mmap <tgid>: mmap one RW page in target, print VA */
+        long tgid = ksh_strtol(args + 11);
+        if (tgid <= 0 || !p_find_get_task_by_vpid || !p_get_task_mm) {
+            ksh_strncpy(resp, "ERR: usage shade-mmap <tgid>\n", sizeof(resp));
+        } else {
+            void *task = p_find_get_task_by_vpid((int)tgid);
+            if (!task || ksh_is_err(task)) {
+                ksh_strncpy(resp, "ERR: no task\n", sizeof(resp));
+            } else {
+                void *mm = p_get_task_mm(task);
+                if (!mm || ksh_is_err(mm)) {
+                    ksh_strncpy(resp, "ERR: no mm\n", sizeof(resp));
+                } else {
+                    unsigned long a = ksh_map_page(task, mm);
+                    char hbuf[32];
+                    ksh_utoa_hex(a, hbuf);
+                    ksh_strncpy(resp, a ? "OK: mmap " : "ERR: mmap failed ",
+                                sizeof(resp));
+                    ksh_strncat(resp, hbuf, sizeof(resp));
+                    ksh_strncat(resp, "\n", sizeof(resp));
+                    pr_info("[kfshade] shade-mmap tgid=%ld va=0x%lx\n",
+                            tgid, a);
+                    if (p_mmput)
+                        p_mmput(mm);
+                }
+                if (p_put_task_struct)
+                    p_put_task_struct(task);
+            }
+        }
+    } else if (!ksh_strncmp(args, "shade-read ", 11)) {
+        /* shade-read <tgid> <hexaddr> <len>: hex-dump remote bytes
+         * (≤224B per call; loop with offsets for pages). */
+        const char *p = args + 11;
+        long tgid = ksh_strtol(p);
+        uint64_t vaddr;
+        long len;
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        vaddr = ksh_strtoull_hex(p);
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        len = ksh_strtol(p);
+        if (tgid <= 0 || !vaddr || len <= 0 || len > 224 ||
+            !p_find_get_task_by_vpid || !p_get_task_mm ||
+            !p_access_remote_vm) {
+            ksh_strncpy(resp, "ERR: usage shade-read <tgid> <addr> <len<=224>\n",
+                        sizeof(resp));
+        } else {
+            void *task = p_find_get_task_by_vpid((int)tgid);
+            if (!task || ksh_is_err(task)) {
+                ksh_strncpy(resp, "ERR: no task\n", sizeof(resp));
+            } else {
+                void *mm = p_get_task_mm(task);
+                if (!mm || ksh_is_err(mm)) {
+                    ksh_strncpy(resp, "ERR: no mm\n", sizeof(resp));
+                } else {
+                    unsigned char buf[224];
+                    int r = p_access_remote_vm(mm, (unsigned long)vaddr,
+                                               buf, (int)len, 0);
+                    if (r <= 0) {
+                        ksh_strncpy(resp, "ERR: remote read failed\n",
+                                    sizeof(resp));
+                    } else {
+                        static const char *hx = "0123456789abcdef";
+                        int i;
+                        ksh_strncpy(resp, "OK: ", sizeof(resp));
+                        for (i = 0; i < r &&
+                             ksh_strlen(resp) < (int)sizeof(resp) - 3; i++) {
+                            char tmp[3];
+                            tmp[0] = hx[(buf[i] >> 4) & 0xF];
+                            tmp[1] = hx[buf[i] & 0xF];
+                            tmp[2] = '\0';
+                            ksh_strncat(resp, tmp, sizeof(resp));
+                        }
+                        ksh_strncat(resp, "\n", sizeof(resp));
+                    }
+                    if (p_mmput)
+                        p_mmput(mm);
+                }
+                if (p_put_task_struct)
+                    p_put_task_struct(task);
+            }
+        }
+    } else if (!ksh_strncmp(args, "shade-write ", 12)) {
+        /* shade-write <tgid> <hexaddr> <hexbytes>: patch remote memory
+         * (≤64B; bytes given MS-first per byte, LE words need reversal —
+         * same convention as kfrida write-mem). */
+        const char *p = args + 12;
+        long tgid = ksh_strtol(p);
+        uint64_t vaddr;
+        unsigned char buf[64];
+        int nbytes = 0;
+        int ok = 1;
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        vaddr = ksh_strtoull_hex(p);
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        while (*p && nbytes < (int)sizeof(buf)) {
+            int hi, lo;
+            char c1 = *p++;
+            char c2 = *p++;
+            if (!c2) { ok = 0; break; }
+            hi = (c1 >= '0' && c1 <= '9') ? c1 - '0' :
+                 (c1 >= 'a' && c1 <= 'f') ? c1 - 'a' + 10 :
+                 (c1 >= 'A' && c1 <= 'F') ? c1 - 'A' + 10 : -1;
+            lo = (c2 >= '0' && c2 <= '9') ? c2 - '0' :
+                 (c2 >= 'a' && c2 <= 'f') ? c2 - 'a' + 10 :
+                 (c2 >= 'A' && c2 <= 'F') ? c2 - 'A' + 10 : -1;
+            if (hi < 0 || lo < 0) { ok = 0; break; }
+            buf[nbytes++] = (unsigned char)((hi << 4) | lo);
+        }
+        if (tgid <= 0 || !vaddr || !ok || !nbytes ||
+            !p_find_get_task_by_vpid || !p_get_task_mm ||
+            !p_access_remote_vm) {
+            ksh_strncpy(resp, "ERR: usage shade-write <tgid> <addr> <hex>\n",
+                        sizeof(resp));
+        } else {
+            void *task = p_find_get_task_by_vpid((int)tgid);
+            if (!task || ksh_is_err(task)) {
+                ksh_strncpy(resp, "ERR: no task\n", sizeof(resp));
+            } else {
+                void *mm = p_get_task_mm(task);
+                int wr = -1;
+                if (mm && !ksh_is_err(mm)) {
+                    wr = p_access_remote_vm(mm, (unsigned long)vaddr, buf,
+                                            nbytes,
+                                            KSH_FOLL_WRITE | KSH_FOLL_FORCE);
+                    if (p_mmput)
+                        p_mmput(mm);
+                }
+                if (p_put_task_struct)
+                    p_put_task_struct(task);
+                if (wr <= 0)
+                    ksh_strncpy(resp, "ERR: remote write failed\n",
+                                sizeof(resp));
+                else
+                    ksh_strncpy(resp, "OK: wrote\n", sizeof(resp));
+            }
+        }
+    } else if (!ksh_strncmp(args, "shade-copy ", 11)) {
+        /* shade-copy <tgid> <dst_q> <src_p>: copy one page in-target
+         * (all in-kernel: one CTL instead of ~80 read/write round trips).
+         * Used to clone the target page into Q before arming. */
+        const char *p = args + 11;
+        long tgid = ksh_strtol(p);
+        uint64_t dst, src;
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        dst = ksh_strtoull_hex(p);
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        src = ksh_strtoull_hex(p);
+        if (tgid <= 0 || !dst || !src || !p_find_get_task_by_vpid ||
+            !p_get_task_mm || !p_access_remote_vm) {
+            ksh_strncpy(resp, "ERR: usage shade-copy <tgid> <dst> <src>\n",
+                        sizeof(resp));
+        } else {
+            void *task = p_find_get_task_by_vpid((int)tgid);
+            if (!task || ksh_is_err(task)) {
+                ksh_strncpy(resp, "ERR: no task\n", sizeof(resp));
+            } else {
+                void *mm = p_get_task_mm(task);
+                if (!mm || ksh_is_err(mm)) {
+                    ksh_strncpy(resp, "ERR: no mm\n", sizeof(resp));
+                } else {
+                    static unsigned char pg[0x1000];
+                    int r = p_access_remote_vm(mm, (unsigned long)src, pg,
+                                               0x1000, 0);
+                    int w = -1;
+                    if (r == 0x1000)
+                        w = p_access_remote_vm(mm, (unsigned long)dst, pg,
+                                               0x1000, KSH_FOLL_WRITE |
+                                                        KSH_FOLL_FORCE);
+                    if (p_mmput)
+                        p_mmput(mm);
+                    if (r != 0x1000 || w != 0x1000) {
+                        ksh_strncpy(resp, "ERR: copy failed\n",
+                                    sizeof(resp));
+                    } else {
+                        ksh_strncpy(resp, "OK: page copied\n", sizeof(resp));
+                    }
+                    pr_info("[kfshade] shade-copy tgid=%ld r=%d w=%d\n",
+                            tgid, r, w);
+                }
+                if (p_put_task_struct)
+                    p_put_task_struct(task);
+            }
+        }
     } else if (!ksh_strncmp(args, "shade-stat", 10)) {
         int i, n = 0;
         ksh_strncpy(resp, "SHADES:\n", sizeof(resp));
@@ -612,6 +880,16 @@ static long kfshade_init(const char *args, const char *event, void *__user r)
         (typeof(p_access_remote_vm))kallsyms_lookup_name("access_remote_vm");
     p_find_vma = (typeof(p_find_vma))kallsyms_lookup_name("find_vma");
     p_rb_erase = (typeof(p_rb_erase))kallsyms_lookup_name("rb_erase");
+    p_kthread_create_on_node =
+        (typeof(p_kthread_create_on_node))kallsyms_lookup_name("kthread_create_on_node");
+    p_wake_up_process =
+        (typeof(p_wake_up_process))kallsyms_lookup_name("wake_up_process");
+    p_kthread_stop =
+        (typeof(p_kthread_stop))kallsyms_lookup_name("kthread_stop");
+    p_use_mm_k = (typeof(p_use_mm_k))kallsyms_lookup_name("use_mm");
+    p_unuse_mm_k = (typeof(p_unuse_mm_k))kallsyms_lookup_name("unuse_mm");
+    p_schedule = (typeof(p_schedule))kallsyms_lookup_name("schedule");
+    p_vm_mmap = (typeof(p_vm_mmap))kallsyms_lookup_name("vm_mmap");
     p_apply_to_page_range =
         (typeof(p_apply_to_page_range))kallsyms_lookup_name("apply_to_page_range");
     p_do_mem_abort_addr = (void *)kallsyms_lookup_name("do_mem_abort");
