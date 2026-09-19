@@ -72,8 +72,8 @@ static void *(*p_get_task_mm)(void *task) = 0;
 static void (*p_mmput)(void *mm) = 0;
 static int (*p_apply_to_page_range)(void *mm, unsigned long addr,
                                     unsigned long size,
-                                    int (*fn)(void *pte, unsigned long addr,
-                                              void *data),
+                                    int (*fn)(void *pte, unsigned long token,
+                                              unsigned long addr, void *data),
                                     void *data) = 0;
 static void *p_do_mem_abort_addr = 0;
 
@@ -82,10 +82,15 @@ struct mile_pte_op {
     uint64_t *out_val;
     uint64_t write_val;
 };
-static int mile_pte_cb(void *pte, unsigned long addr, void *data)
+/* NOTE: Samsung 4.19 passes FOUR args (pte, pgtable_token, addr, data) —
+ * mainline-3-arg prototype misaligns everything after pte and faults.
+ * Proven by an el1_da panic (PAN fault on userspace VA as ctx). */
+static int mile_pte_cb(void *pte, unsigned long token, unsigned long addr,
+                       void *data)
 {
     struct mile_pte_op *ctx = (struct mile_pte_op *)data;
     uint64_t *p = (uint64_t *)pte;
+    (void)token;
     (void)addr;
     if (ctx->out_val)
         *ctx->out_val = *p;
@@ -183,6 +188,82 @@ static long kfmile_control0(const char *args, char *__user out_msg,
             hook_unwrap(p_do_mem_abort_addr, (void *)mile_before,
                         (void *)mile_after);
             pr_info("[kfmile] M7 unhook END\n");
+        }
+        /* M8-M10: mirror ksh_arm's remaining sequence (hole walk, alias
+         * write, UXN write + instant rollback). */
+        {
+            unsigned long base = va & ~0xFFFUL, a, hole = 0;
+            unsigned long probes = 0;
+            void *(*p_find_vma)(void *mm, unsigned long addr) = 0;
+            pr_info("[kfmile] M8 hole walk BEGIN near=0x%llx\n",
+                    (unsigned long long)base);
+            p_find_vma = (typeof(p_find_vma))kallsyms_lookup_name("find_vma");
+            pr_info("[kfmile] M8 find_vma=%p\n", p_find_vma);
+            if (p_find_vma) {
+                for (a = base; a < base + (64UL << 20) && probes < 2048;) {
+                    void *vma = p_find_vma(mm, a);
+                    unsigned long vs = 0;
+                    probes++;
+                    if (vma && !ksh_is_err(vma))
+                        vs = *(unsigned long *)vma; /* vm_start first */
+                    if (!vma || ksh_is_err(vma) || a + 0x1000 <= vs) {
+                        hole = a;
+                        break;
+                    }
+                    a += 0x1000;
+                }
+            }
+            pr_info("[kfmile] M8 hole walk END hole=0x%lx probes=%lu\n",
+                    hole, probes);
+            /* M9: alias-region PTE probe (read-only census, no write). */
+            if (hole) {
+                uint64_t hpte = 0;
+                struct mile_pte_op hop;
+                pr_info("[kfmile] M9 alias probe BEGIN\n");
+                hop.mode = 0;
+                hop.out_val = &hpte;
+                hop.write_val = 0;
+                if (p_apply_to_page_range)
+                    p_apply_to_page_range(mm, hole, 0x1000, mile_pte_cb,
+                                          &hop);
+                pr_info("[kfmile] M9 alias probe END pte=0x%llx\n",
+                        (unsigned long long)hpte);
+            }
+            /* M10: UXN flip + instant rollback on the TARGET page
+             * (proves the exact faulting op safely; window is microseconds,
+             * target sleeps 2s between executions). */
+            {
+                uint64_t tpte = 0;
+                struct mile_pte_op top;
+                pr_info("[kfmile] M10 UXN flip BEGIN\n");
+                top.mode = 0;
+                top.out_val = &tpte;
+                top.write_val = 0;
+                if (p_apply_to_page_range)
+                    p_apply_to_page_range(mm, base, 0x1000, mile_pte_cb,
+                                          &top);
+                if (tpte & 1UL) {
+                    top.mode = 1;
+                    top.out_val = 0;
+                    top.write_val = tpte | (1UL << 54);
+                    if (p_apply_to_page_range)
+                        p_apply_to_page_range(mm, base, 0x1000, mile_pte_cb,
+                                              &top);
+                    __asm__ volatile("dsb ishst\n\t"
+                                     "tlbi vmalle1is\n\t"
+                                     "dsb ish\n\t"
+                                     "isb\n\t" ::: "memory");
+                    top.write_val = tpte; /* rollback immediately */
+                    if (p_apply_to_page_range)
+                        p_apply_to_page_range(mm, base, 0x1000, mile_pte_cb,
+                                              &top);
+                    __asm__ volatile("dsb ishst\n\t"
+                                     "tlbi vmalle1is\n\t"
+                                     "dsb ish\n\t"
+                                     "isb\n\t" ::: "memory");
+                }
+                pr_info("[kfmile] M10 UXN flip END rolled back\n");
+            }
         }
         if (p_mmput)
             p_mmput(mm);
