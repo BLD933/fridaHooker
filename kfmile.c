@@ -41,10 +41,10 @@ static void ksh_strncpy(char *d, const char *s, int n)
 static long ksh_strtol(const char *s)
 {
     long v = 0;
-    int neg = 0;
+    int neg = 0, ndig = 0;
     while (*s == ' ') s++;
     if (*s == '-') { neg = 1; s++; }
-    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
+    while (*s >= '0' && *s <= '9' && ndig < 18) { v = v * 10 + (*s - '0'); s++; ndig++; }
     return neg ? -v : v;
 }
 static uint64_t ksh_strtoull_hex(const char *s)
@@ -311,11 +311,14 @@ static long kfmile_control0(const char *args, char *__user out_msg,
         ksh_strncpy(resp, "ERR: unknown (probe)\n", sizeof(resp));
     }
 send: {
-        int len = ksh_strlen(resp);
-        if (len >= outlen)
-            len = outlen - 1;
-        if (compat_copy_to_user(out_msg, resp, len + 1))
-            return -1;
+        /* Guard like kfrida/kfshade: never fail the command on a bad
+         * reply path (outlen==0 would make len negative below). */
+        if (out_msg && outlen > 0) {
+            int len = ksh_strlen(resp);
+            if (len >= outlen)
+                len = outlen - 1;
+            compat_copy_to_user(out_msg, resp, len + 1);
+        }
         return 0;
     }
 }

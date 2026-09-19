@@ -72,10 +72,14 @@ static void ksh_strncat(char *d, const char *s, int max)
 static long ksh_strtol(const char *s)
 {
     long v = 0;
-    int neg = 0;
+    int neg = 0, ndig = 0;
     while (*s == ' ') s++;
     if (*s == '-') { neg = 1; s++; }
-    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
+    while (*s >= '0' && *s <= '9' && ndig < 18) {
+        v = v * 10 + (*s - '0');
+        s++;
+        ndig++;
+    }
     return neg ? -v : v;
 }
 static uint64_t ksh_strtoull_hex(const char *s)
@@ -120,6 +124,8 @@ static void *(*p_get_task_mm)(void *task) = 0;
 static void (*p_mmput)(void *mm) = 0;
 static int (*p_access_remote_vm)(void *mm, unsigned long addr, void *buf,
                                  int len, unsigned int gup_flags) = 0;
+static long (*p_probe_kernel_read)(void *dst, const void *src,
+                                   unsigned long size) = 0;
 static void *(*p_find_vma)(void *mm, unsigned long addr) = 0;
 static void (*p_rb_erase)(void *node, void *root) = 0;
 static int (*p_apply_to_page_range)(void *mm, unsigned long addr,
@@ -278,8 +284,17 @@ static void ksh_before_abort(hook_fargs6_t *args, void *udata)
     ifsc = esr & 0x3FU;
     if (ifsc < 0x0CU || ifsc > 0x0FU)
         return; /* not permission fault (UXN trap signature) */
-    if (!regs)
+    /* F1: regs comes from hook args — validate readability BEFORE the
+     * pc write. A stale/mismatched regs pointer here faults inside the
+     * abort handler (nested el1_da panic). p_probe_kernel_read is
+     * atomic-safe (fixup-based, no sleep). */
+    if (!regs || !p_probe_kernel_read)
         return;
+    {
+        struct pt_regs tmp;
+        if (p_probe_kernel_read(&tmp, regs, sizeof(tmp)) != 0)
+            return;
+    }
 
     tgid = ksh_current_tgid();
     if (g_dbg_tgid <= 0 || tgid != g_dbg_tgid)
@@ -552,6 +567,11 @@ static int ksh_unarm(unsigned long target_page, char *resp, int rlen)
         void *task = 0, *mm = 0;
         if (!s->active || s->target_page != (target_page & ~0xFFFUL))
             continue;
+        /* H6: page-only key can unarm another target's slot when page
+         * VAs collide (or pid recycled). Require tgid match while an
+         * attach is live. */
+        if (g_dbg_tgid > 0 && s->tgid != g_dbg_tgid)
+            continue;
         /* Best-effort restore (target may be gone; ignore errors).
          * Only touch PTEs if the pinned task still owns this tgid
          * (pid-reuse guard, same lesson as kfrida 2.7.4). */
@@ -727,7 +747,9 @@ static long kfshade_control0(const char *args, char *__user out_msg,
         while (*p && nbytes < (int)sizeof(buf)) {
             int hi, lo;
             char c1 = *p++;
-            char c2 = *p++;
+            /* Odd-length tail: require the second nibble to exist
+             * BEFORE consuming (the old code read 1 past NUL). */
+            char c2 = *p ? *p++ : '\0';
             if (!c2) { ok = 0; break; }
             hi = (c1 >= '0' && c1 <= '9') ? c1 - '0' :
                  (c1 >= 'a' && c1 <= 'f') ? c1 - 'a' + 10 :
@@ -878,6 +900,8 @@ static long kfshade_init(const char *args, const char *event, void *__user r)
     p_mmput = (typeof(p_mmput))kallsyms_lookup_name("mmput");
     p_access_remote_vm =
         (typeof(p_access_remote_vm))kallsyms_lookup_name("access_remote_vm");
+    p_probe_kernel_read =
+        (typeof(p_probe_kernel_read))kallsyms_lookup_name("probe_kernel_read");
     p_find_vma = (typeof(p_find_vma))kallsyms_lookup_name("find_vma");
     p_rb_erase = (typeof(p_rb_erase))kallsyms_lookup_name("rb_erase");
     p_kthread_create_on_node =

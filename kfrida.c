@@ -98,12 +98,16 @@ static long k_strtol(const char *s)
 {
     long val = 0;
     int sign = 1;
+    int ndig = 0;
     while (*s == ' ') s++;
     if (*s == '-') { sign = -1; s++; }
     else if (*s == '+') s++;
-    while (*s >= '0' && *s <= '9') {
+    /* Clamp digits: unbounded val*10 overflows signed long (UB).
+     * 18 digits always fit; anything longer is clamped, not wrapped. */
+    while (*s >= '0' && *s <= '9' && ndig < 18) {
         val = val * 10 + (*s - '0');
         s++;
+        ndig++;
     }
     return val * sign;
 }
@@ -177,9 +181,11 @@ static long k_parse_num(const char *s)
         return neg ? -(long)v : (long)v;
     }
     long v = 0;
-    while (*s >= '0' && *s <= '9') {
+    int ndig = 0;
+    while (*s >= '0' && *s <= '9' && ndig < 18) {
         v = v * 10 + (*s - '0');
         s++;
+        ndig++;
     }
     return neg ? -v : v;
 }
@@ -473,6 +479,8 @@ static unsigned long (*p_vm_mmap)(void *file, unsigned long addr,
  * historically correct borrow API on 4.19 (kthread_* wrappers do not
  * exist pre-5.8). */
 static void (*p_use_mm_k)(void *mm) = 0;
+static void (*p_flush_icache_range)(unsigned long start,
+                                    unsigned long end) = 0;
 static void (*p_unuse_mm_k)(void *mm) = 0;
 static void *(*p_kthread_create_on_node)(int (*threadfn)(void *data),
                                          void *data, int node,
@@ -557,8 +565,22 @@ static int kf_xol_fn(void *data)
             if (br <= 0)
                 wr = br;
         }
+        /* Explicit I-cache invalidate for both written exec ranges while
+         * still borrowing the target mm (VA-keyed flush needs it).
+         * copy_to_user_page is not sufficient on all cores (observed
+         * stale-XOL fetches); best-effort if the symbol resolves. */
+        if (p_flush_icache_range && wr > 0) {
+            p_flush_icache_range((unsigned long)xslot,
+                                 (unsigned long)xslot + 8);
+            if (w->vaddr && w->brk)
+                p_flush_icache_range((unsigned long)w->vaddr,
+                                     (unsigned long)w->vaddr + 4);
+        }
     }
     p_unuse_mm_k(w->mm);
+    if (w->mm && p_mmput)
+        p_mmput(w->mm);
+    w->mm = 0;
     __atomic_store_n(&w->addr, addr, __ATOMIC_RELAXED);
     __atomic_store_n(&w->wres, wr, __ATOMIC_RELAXED);
     __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
@@ -569,6 +591,13 @@ static int kf_xol_fn(void *data)
  * base+i*4. Left mapped on detach (one page, harmless, documented). */
 static uint64_t g_xol_base = 0;
 static pid_t g_xol_tgid = 0;
+/* U3/U4: worker work-struct lives in BSS (never CTL stack: a timed-out
+ * CTL return must not invalidate memory the worker still writes), one
+ * flight at a time (busy flag), and the worker owns its own mm ref
+ * (taken in CTL, released at worker end) so caller teardown can't
+ * free the mm mid-worker. */
+static struct kf_xol_work xol_static;
+static int xol_busy = 0;
 
 /* IS_ERR equivalent without linux/err.h dependency. */
 static inline int kf_is_err(const void *ptr)
@@ -625,40 +654,56 @@ static inline uint64_t kf_xol_slot(int slot)
  * executions before the first trap, then garbage-XOL execution).
  * Sleepable CTL context only. Returns 0 on success, -1 when helpers
  * are unresolvable, the thread fails, or mapping/writes fail. The
- * worker is straight-line; kthread_stop reaps it before we touch
- * stack results, so no UAF on any path. */
+ * worker runs on static storage with its OWN mm ref (U3/U4): a timed-out
+ * CTL return is always safe, and caller teardown can't free the mm
+ * mid-worker. */
 static void *hw_target_mm(void *task);
 static inline void hw_release_mm(void *mm);
 static int xol_plant(void *task, void *mm, int slot, uint64_t vaddr,
                      uint32_t brk, uint32_t orig)
 {
-    struct kf_xol_work work;
+    struct kf_xol_work *work = &xol_static;
     void *th;
+    void *wmm = 0;
     unsigned long tries = 20000000UL;
     unsigned long addr;
     int wres;
     if (!task || !mm || !p_vm_mmap || !p_kthread_create_on_node ||
         !p_wake_up_process || !p_kthread_stop || !p_use_mm_k ||
-        !p_unuse_mm_k || !p_schedule || !p_filp_open || !p_access_remote_vm)
+        !p_unuse_mm_k || !p_schedule || !p_filp_open || !p_access_remote_vm ||
+        !p_get_task_mm || !p_mmput)
         return -1;
-    work.mm = mm;
-    work.slot = slot;
-    work.base = (g_xol_base && g_xol_tgid == g_target_tgid) ?
+    if (__atomic_exchange_n(&xol_busy, 1, __ATOMIC_ACQUIRE)) {
+        pr_info("[kfrida] XOL worker busy, hook refused (serialize arms)\n");
+        return -1;
+    }
+    /* Extra mm ref owned by the worker (released at worker end). */
+    wmm = p_get_task_mm(task);
+    if (!wmm || kf_is_err(wmm)) {
+        __atomic_store_n(&xol_busy, 0, __ATOMIC_RELEASE);
+        return -1;
+    }
+    work->mm = wmm;
+    work->slot = slot;
+    work->base = (g_xol_base && g_xol_tgid == g_target_tgid) ?
                 g_xol_base : 0;
-    work.vaddr = vaddr;
-    work.brk = brk;
-    work.img0 = orig;
-    work.img1 = KF_XOL_CANARY;
-    work.addr = 0;
-    work.wres = -1;
-    work.done = 0;
-    th = p_kthread_create_on_node(kf_xol_fn, &work, -1, "kfrida_xol");
+    work->vaddr = vaddr;
+    work->brk = brk;
+    work->img0 = orig;
+    work->img1 = KF_XOL_CANARY;
+    work->addr = 0;
+    work->wres = -1;
+    work->done = 0;
+    th = p_kthread_create_on_node(kf_xol_fn, work, -1, "kfrida_xol");
     if (!th || kf_is_err(th)) {
         pr_info("[kfrida] XOL kthread create failed\n");
+        if (p_mmput)
+            p_mmput(wmm);
+        __atomic_store_n(&xol_busy, 0, __ATOMIC_RELEASE);
         return -1;
     }
     p_wake_up_process(th);
-    while (!__atomic_load_n(&work.done, __ATOMIC_ACQUIRE)) {
+    while (!__atomic_load_n(&work->done, __ATOMIC_ACQUIRE)) {
         if (!tries--)
             break;
         if ((tries & 0xFFUL) == 0)
@@ -668,16 +713,17 @@ static int xol_plant(void *task, void *mm, int slot, uint64_t vaddr,
     }
     /* #8: NEVER kthread_stop a live worker. Stop on a thread wedged in
      * D-state (disk reclaim on a 24MB-free phone) hangs CTL forever in
-     * D -> hung-task watchdog -> panic -> reboot. Reap only a finished
-     * worker (returns immediately); a stuck one is leaked LOUDLY instead
-     * of hanging the phone (it self-reaps if it ever completes). */
-    if (!__atomic_load_n(&work.done, __ATOMIC_ACQUIRE)) {
-        pr_info("[kfrida] XOL worker stuck (leaked, NOT stopped: stop would D-hang), hook refused\n");
+     * D -> hung-task watchdog -> panic -> reboot. work is STATIC so a
+     * timeout return is memory-safe; the worker owns its mm ref and
+     * completes into static storage whenever it unblocks. */
+    if (!__atomic_load_n(&work->done, __ATOMIC_ACQUIRE)) {
+        pr_info("[kfrida] XOL worker stuck (static work: safe, hook refused)\n");
         return -1;
     }
     p_kthread_stop(th);
-    addr = __atomic_load_n(&work.addr, __ATOMIC_RELAXED);
-    wres = __atomic_load_n(&work.wres, __ATOMIC_RELAXED);
+    __atomic_store_n(&xol_busy, 0, __ATOMIC_RELEASE);
+    addr = __atomic_load_n(&work->addr, __ATOMIC_RELAXED);
+    wres = __atomic_load_n(&work->wres, __ATOMIC_RELAXED);
     if (!addr || kf_is_err((const void *)addr)) {
         pr_info("[kfrida] XOL vm_mmap failed (%lx)\n", addr);
         return -1;
@@ -686,7 +732,7 @@ static int xol_plant(void *task, void *mm, int slot, uint64_t vaddr,
         pr_info("[kfrida] XOL plant writes failed (%d)\n", wres);
         return -1;
     }
-    if (!work.base)
+    if (!work->base)
         pr_info("[kfrida] XOL page at 0x%llx for tgid %d\n",
                 (unsigned long long)addr, (int)g_target_tgid);
     g_xol_base = (uint64_t)addr;
@@ -864,16 +910,22 @@ static int hw_unarm(uint64_t vaddr)
 {
     for (int i = 0; i < MAX_HW_HOOKS; i++) {
         if (g_hw_rules[i].active && g_hw_rules[i].vaddr == vaddr) {
-            /* Best-effort restore (target may be gone; ignore errors). */
+            /* Best-effort restore (target may be gone; ignore errors).
+             * H1: verify the live mm is our PINNED mm, not an innocent
+             * recycled pid's. Writing orig bytes into the wrong process
+             * corrupts/crashes it. */
             if (g_target_tgid > 0 && p_find_get_task_by_vpid) {
                 void *task = p_find_get_task_by_vpid((int)g_target_tgid);
                 if (task && !kf_is_err(task)) {
                     void *mm = hw_target_mm(task);
-                    if (mm) {
+                    if (mm && g_target_mm && mm == g_target_mm) {
                         uint32_t orig = g_hw_rules[i].orig_insn;
                         hw_remote_write(mm, vaddr, &orig, 4);
-                        hw_release_mm(mm);
+                    } else if (mm) {
+                        pr_info("[kfrida] unarm skipped: tgid %d mm mismatch (recycled?), no write\n",
+                                (int)g_target_tgid);
                     }
+                    hw_release_mm(mm);
                     if (p_put_task_struct)
                         p_put_task_struct(task);
                 }
@@ -890,15 +942,22 @@ static int hw_unarm(uint64_t vaddr)
 static void hw_clear_all_rules(void)
 {
     void *task = 0, *mm = 0;
+    int mm_ok = 0;
     if (g_target_tgid > 0 && p_find_get_task_by_vpid) {
         task = p_find_get_task_by_vpid((int)g_target_tgid);
         if (task && kf_is_err(task))
             task = 0;
         if (task)
             mm = hw_target_mm(task);
+        /* H1: only restore into the PINNED mm. A recycled pid's mm
+         * must never receive our orig bytes. */
+        mm_ok = (mm && g_target_mm && mm == g_target_mm);
+        if (mm && !mm_ok)
+            pr_info("[kfrida] clear skipped restores: tgid %d mm mismatch (recycled?)\n",
+                    (int)g_target_tgid);
     }
     for (int i = 0; i < MAX_HW_HOOKS; i++) {
-        if (g_hw_rules[i].active && mm) {
+        if (g_hw_rules[i].active && mm_ok) {
             uint32_t orig = g_hw_rules[i].orig_insn;
             hw_remote_write(mm, g_hw_rules[i].vaddr, &orig, 4);
         }
@@ -1033,6 +1092,7 @@ static int (*p_unregister_die_notifier)(void *nb) = 0;
  * NOTIFY_OK lets later notifiers (kgdb/kdump/lockdep) run. */
 #define KF_NOTIFY_OK 1
 static struct kf_notifier_block g_die_nb;
+static int die_nb_on = 0;
 static int kf_die_callback(struct kf_notifier_block *nb, unsigned long val,
                            void *data)
 {
@@ -1211,16 +1271,30 @@ static int perf_arm(uint64_t vaddr, int nargs)
 static int perf_slot_task_live(void *slot_tsk)
 {
     void *cur;
-    int same;
+    void *mm = 0;
+    int live = 0;
     if (!slot_tsk || !p_find_get_task_by_vpid || g_target_tgid <= 0)
         return 0;
     cur = p_find_get_task_by_vpid((int)g_target_tgid);
     if (!cur || kf_is_err(cur))
         return 0;
-    same = (cur == slot_tsk);
+    /* U1: pointer identity is NOT liveness — find_get_task_by_vpid
+     * returns zombies (until reaped). A zombie passed the old check and
+     * unregister ran on a kernel-freed event (heap UAF -> el1_da).
+     * Zombies dropped their mm at exit_mm, live tasks never have NULL
+     * mm here: require identity AND a live mm. Residual race
+     * (live-at-check, dead-before-unregister) is microseconds wide and
+     * accepted; the zombie window (seconds-to-infinite) is closed. */
+    if (cur == slot_tsk && p_get_task_mm) {
+        mm = p_get_task_mm(cur);
+        if (mm && !kf_is_err(mm))
+            live = 1;
+        if (mm && p_mmput)
+            p_mmput(mm);
+    }
     if (p_put_task_struct)
         p_put_task_struct(cur);
-    return same;
+    return live;
 }
 
 static void perf_slot_release(int i)
@@ -1425,10 +1499,17 @@ static void before_do_debug(hook_fargs6_t *args, void *udata)
     /* args HW layout (proven on-device via DIAG): args[0] = fault address
      * scalar, args[1] = esr, args[2] = pt_regs *. There is NO valid
      * fallback: args[0] is an integer, dereferencing it as pt_regs would
-     * panic the kernel. If args[2] is bad, bail out untouched. */
+     * panic the kernel. F3: probe before ANY deref — is_bad_address
+     * proves range, not mappedness; a stale/freed regs pointer faults
+     * here inside debug context (nested-debug panic). */
     regs = (struct pt_regs *)(uintptr_t)args->args[2];
     if (!regs || is_bad_address(regs))
         return;
+    if (p_probe_kernel_read) {
+        struct pt_regs tmp;
+        if (p_probe_kernel_read(&tmp, regs, sizeof(tmp)) != 0)
+            return;
+    }
     esr = (unsigned int)args->args[1];
     ec = (esr >> 26) & 0x3FU;
 
@@ -1634,9 +1715,16 @@ static void before_syscall(hook_fargs6_t *args, void *udata)
     } else if (nr == __NR_kill || nr == __NR_tkill || nr == __NR_tgkill) {
         /* Kill family: log signal number + userspace caller LR so a
          * self-destruct attempt hands us the wrapper address.
-         * (For syscall hooks KP stores user pt_regs in fargs->args[0].) */
+         * (For syscall hooks KP stores user pt_regs in fargs->args[0].)
+         * F2: probe before deref — args[0] may be a scalar on some
+         * KP/kernel combos, and a raw deref is an el1_da panic. */
         struct pt_regs *ur = (struct pt_regs *)(uintptr_t)args->args[0];
-        uint64_t clr = (!ur || is_bad_address(ur)) ? 0 : ur->regs[30];
+        uint64_t clr = 0;
+        if (ur && !is_bad_address(ur) && p_probe_kernel_read) {
+            struct pt_regs tmp;
+            if (p_probe_kernel_read(&tmp, ur, sizeof(tmp)) == 0)
+                clr = tmp.regs[30];
+        }
         /* Signal is regs[1] for kill/tkill (2-arg), regs[2] for tgkill. */
         uint64_t ksig = (nr == __NR_tgkill) ? a2 : a1;
         k_strncpy(note, "kill", sizeof(note));
@@ -1742,11 +1830,38 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
         if (pid <= 0) {
             k_strncpy(resp, "ERR: invalid pid\n", sizeof(resp));
         } else {
-            /* #1: release a previous mm pin first — re-attach without
-             * detach would otherwise leak the old mm_users ref. */
-            if (g_target_mm && p_mmput)
-                p_mmput(g_target_mm);
-            g_target_tgid = (pid_t)pid;
+            /* H2: refuse dead pids instead of success-lying (which
+             * downgrades matching to tgid-only and hijacks recycled
+             * pids). H4/H5: a switch implies detach-cleanup first so
+             * the old target keeps no orphaned BRKs/perf/syscalls. */
+            void *ntask = 0;
+            if (p_find_get_task_by_vpid) {
+                ntask = p_find_get_task_by_vpid((int)pid);
+                if (ntask && kf_is_err(ntask))
+                    ntask = 0;
+            }
+            if (!ntask) {
+                k_strncpy(resp, "ERR: no such task (dead pid?)\n",
+                          sizeof(resp));
+            } else {
+                if (p_put_task_struct)
+                    p_put_task_struct(ntask);
+                if (g_target_tgid != 0 && g_target_tgid != (pid_t)pid) {
+                    pr_info("[kfrida] attach switch: cleaning previous target %d first\n",
+                            (int)g_target_tgid);
+                    hw_clear_all_rules();
+                    perf_clear_all();
+                    remove_all_syscall_hooks();
+                    if (g_target_mm && p_mmput)
+                        p_mmput(g_target_mm);
+                    g_target_mm = 0;
+                    g_target_tgid = 0;
+                }
+                /* #1: release a previous mm pin first — re-attach without
+                 * detach would otherwise leak the old mm_users ref. */
+                if (g_target_mm && p_mmput)
+                    p_mmput(g_target_mm);
+                g_target_tgid = (pid_t)pid;
             g_target_mm = 0;
             reuse_warned = 0;
             if (p_find_get_task_by_vpid && p_get_task_mm && p_mmput) {
@@ -1767,6 +1882,7 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
             k_strncat(resp, nbuf, sizeof(resp));
             k_strncat(resp, "\n", sizeof(resp));
             pr_info("[kfrida] attached to TGID %ld\n", pid);
+            }
         }
     } else if (!k_strcmp(args, "detach")) {
         pid_t old = g_target_tgid;
@@ -1777,6 +1893,9 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
         perf_clear_all();
         dbg_hook_remove();
         remove_all_syscall_hooks();
+        /* L4: MDSCR was enabled system-wide by the first hook_hw; detach
+         * leaves no users, so restore now (not only at unload). */
+        kf_mdscr_restore_all();
         if (g_target_mm && p_mmput)
             p_mmput(g_target_mm);
         g_target_mm = 0;
@@ -1790,6 +1909,12 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
         pr_info("[kfrida] detached from process\n");
     } else if (!k_strncmp(args, "hook_sc ", 8)) {
         long nr = k_strtol(args + 8);
+        /* arm64 Linux has ~450 syscalls; reject garbage that would make
+         * the backend walk out of bounds. */
+        if (nr < 0 || nr > 1024) {
+            k_strncpy(resp, "ERR: syscall nr out of range\n", sizeof(resp));
+            goto send_resp;
+        }
         int rc = install_syscall_hook((int)nr, 4);
         if (rc == 0) {
             char nbuf[32];
@@ -1941,15 +2066,22 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
         uint64_t vaddr = k_strtoull_hex(args + 12);
         if (!vaddr) {
             k_strncpy(resp, "ERR: invalid hex address\n", sizeof(resp));
-        } else if (hw_unarm(vaddr) == 0 || perf_unarm(vaddr) == 0) {
-            char hbuf[32];
-            k_utoa_hex(vaddr, hbuf);
-            k_strncpy(resp, "OK: unhooked hw breakpoint at ", sizeof(resp));
-            k_strncat(resp, hbuf, sizeof(resp));
-            k_strncat(resp, "\n", sizeof(resp));
-            pr_info("[kfrida] unhooked HW hook at 0x%llx\n", (unsigned long long)vaddr);
         } else {
-            k_strncpy(resp, "ERR: hw address not hooked\n", sizeof(resp));
+            /* U2: try BOTH engines, no short-circuit — a VA armed via
+             * hook_func AND hook_hw must release both, else the perf
+             * slot (task ref + live event + debug register) leaks. */
+            int r1 = hw_unarm(vaddr);
+            int r2 = perf_unarm(vaddr);
+            if (r1 == 0 || r2 == 0) {
+                char hbuf[32];
+                k_utoa_hex(vaddr, hbuf);
+                k_strncpy(resp, "OK: unhooked hw breakpoint at ", sizeof(resp));
+                k_strncat(resp, hbuf, sizeof(resp));
+                k_strncat(resp, "\n", sizeof(resp));
+                pr_info("[kfrida] unhooked HW hook at 0x%llx\n", (unsigned long long)vaddr);
+            } else {
+                k_strncpy(resp, "ERR: hw address not hooked\n", sizeof(resp));
+            }
         }
     } else if (!k_strncmp(args, "spoof_func ", 11)) {
         const char *p = args + 11;
@@ -2264,6 +2396,11 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
         (typeof(p_put_cpu))kallsyms_lookup_name("put_cpu");
     p_vm_mmap =
         (typeof(p_vm_mmap))kallsyms_lookup_name("vm_mmap");
+    /* Best-effort I-cache maintenance for exec writes (NULL-safe callers).
+     * Resolves on most arm64 kernels; absence just keeps the old
+     * copy_to_user_page-only behavior. */
+    p_flush_icache_range =
+        (typeof(p_flush_icache_range))kallsyms_lookup_name("flush_icache_range");
     p_use_mm_k =
         (typeof(p_use_mm_k))kallsyms_lookup_name("use_mm");
     p_unuse_mm_k =
@@ -2299,13 +2436,14 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
     /* #11: register ONLY if unregister also resolved. Otherwise the
      * notifier stays live after module unload -> next die event jumps
      * into freed code -> panic. */
-    if (p_register_die_notifier && p_unregister_die_notifier) {
+    if (p_register_die_notifier && p_unregister_die_notifier && !die_nb_on) {
         g_die_nb.notifier_call = kf_die_callback;
         g_die_nb.next = 0;
         g_die_nb.priority = 1;
         p_register_die_notifier(&g_die_nb);
+        die_nb_on = 1;
         pr_info("[kfrida] DIE notifier registered (delivery-path probe)\n");
-    } else {
+    } else if (!p_register_die_notifier || !p_unregister_die_notifier) {
         pr_info("[kfrida] DIE notifier skipped (reg=%p unreg=%p)\n",
                 p_register_die_notifier, p_unregister_die_notifier);
     }
@@ -2342,8 +2480,10 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
 static long kfrida_exit(void *__user reserved)
 {
     (void)reserved;
-    if (p_unregister_die_notifier)
+    if (die_nb_on && p_unregister_die_notifier) {
         p_unregister_die_notifier(&g_die_nb);
+        die_nb_on = 0;
+    }
     remove_all_syscall_hooks();
     dbg_hook_remove();
     hw_clear_all_rules();
