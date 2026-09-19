@@ -673,14 +673,19 @@ static int xol_plant(void *task, void *mm, int slot, uint64_t vaddr,
         !p_unuse_mm_k || !p_schedule || !p_filp_open || !p_access_remote_vm ||
         !p_get_task_mm || !p_mmput)
         return -1;
-    if (__atomic_exchange_n(&xol_busy, 1, __ATOMIC_ACQUIRE)) {
+    /* NOTE: plain ops, NOT __atomic_exchange_n: the toolchain lowers
+     * 4-byte exchange to a libgcc __aarch64_swp4_acq call, which the
+     * kernel module loader cannot resolve (load fails). Check-then-set
+     * is safe because KernelPatch dispatches CTL commands serially. */
+    if (xol_busy) {
         pr_info("[kfrida] XOL worker busy, hook refused (serialize arms)\n");
         return -1;
     }
+    xol_busy = 1;
     /* Extra mm ref owned by the worker (released at worker end). */
     wmm = p_get_task_mm(task);
     if (!wmm || kf_is_err(wmm)) {
-        __atomic_store_n(&xol_busy, 0, __ATOMIC_RELEASE);
+            xol_busy = 0; /* plain store: keep LSE helpers out (see NOTE) */
         return -1;
     }
     work->mm = wmm;
@@ -699,7 +704,7 @@ static int xol_plant(void *task, void *mm, int slot, uint64_t vaddr,
         pr_info("[kfrida] XOL kthread create failed\n");
         if (p_mmput)
             p_mmput(wmm);
-        __atomic_store_n(&xol_busy, 0, __ATOMIC_RELEASE);
+        xol_busy = 0; /* plain store: keep LSE helpers out (see NOTE) */
         return -1;
     }
     p_wake_up_process(th);
@@ -721,7 +726,7 @@ static int xol_plant(void *task, void *mm, int slot, uint64_t vaddr,
         return -1;
     }
     p_kthread_stop(th);
-    __atomic_store_n(&xol_busy, 0, __ATOMIC_RELEASE);
+    xol_busy = 0; /* plain store: keep LSE helpers out (see NOTE) */
     addr = __atomic_load_n(&work->addr, __ATOMIC_RELAXED);
     wres = __atomic_load_n(&work->wres, __ATOMIC_RELAXED);
     if (!addr || kf_is_err((const void *)addr)) {
