@@ -395,7 +395,9 @@ static struct sc_rule g_sc_rules[MAX_SC_HOOKS];
 struct hw_rule {
     uint32_t magic;     /* KF_RULE_MAGIC when armed; hit path verifies */
     int active;
-    uint64_t vaddr;
+    uint64_t vaddr;     /* PATCH site: where the BRK lives (== fault pc) */
+    uint64_t paddr;     /* P-side VA for shade (Q-alias) hooks; 0 = classic
+                         * hook where patch site == logical address */
     int nargs;
     int skip_origin;
     long spoof_retval;
@@ -766,10 +768,15 @@ static int xol_plant(void *task, void *mm, int slot, uint64_t vaddr,
 static struct hw_rule *hw_find_rule(uint64_t vaddr)
 {
     for (int i = 0; i < MAX_HW_HOOKS; i++) {
-        if (g_hw_rules[i].active && g_hw_rules[i].vaddr == vaddr)
+        if (!g_hw_rules[i].active)
+            continue;
+        /* Dual-key: match patch site (fault pc) or P-side VA so
+         * spoof/skip/unhook/list accept either address. */
+        if (g_hw_rules[i].vaddr == vaddr ||
+            (g_hw_rules[i].paddr && g_hw_rules[i].paddr == vaddr))
             return &g_hw_rules[i];
     }
-    return NULL;
+    return 0;
 }
 
 /* Get the attached target's mm. TAKES an mm_users ref (get_task_mm
@@ -819,16 +826,22 @@ static int target_is_current(pid_t tgid)
 }
 
 /* Arm a slot; existing vaddr entry is updated in place.
+ * hw_arm_at separates the READ site (pristine P VA, where orig is
+ * sampled) from the PATCH site (where the BRK lands). Classic hooks
+ * pass the same address for both; shade (Q-alias) hooks read P and
+ * patch Q so the scanner never sees the BRK.
  * Returns slot >= 0, -1 when the registry is full, -2 when the
  * remote patch failed (API missing / bad address / target gone),
  * -3 when the first instruction is not XOL-safe (hook refused). */
-static int hw_arm(uint64_t vaddr, int nargs)
+static int hw_arm_at(uint64_t paddr, uint64_t qaddr, int nargs)
 {
-    struct hw_rule *exist = hw_find_rule(vaddr);
+    struct hw_rule *exist = hw_find_rule(qaddr);
     void *task, *mm;
     uint32_t orig = 0, brk = 0;
     uint64_t xslot;
     int slot = -1;
+    if (!qaddr)
+        return -2;
     if (exist) {
         exist->nargs = nargs;
         return (int)(exist - g_hw_rules);
@@ -849,9 +862,9 @@ static int hw_arm(uint64_t vaddr, int nargs)
             p_put_task_struct(task);
         return -2;
     }
-    if (hw_remote_read(mm, vaddr, &orig) <= 0) {
+    if (hw_remote_read(mm, paddr, &orig) <= 0) {
         pr_info("[kfrida] remote read of 0x%llx failed\n",
-                (unsigned long long)vaddr);
+                (unsigned long long)paddr);
         hw_release_mm(mm);
         if (p_put_task_struct)
             p_put_task_struct(task);
@@ -860,7 +873,7 @@ static int hw_arm(uint64_t vaddr, int nargs)
     enum kf_cls cls = kf_classify(orig);
     if (!kf_is_hookable(cls)) {
         pr_info("[kfrida] REFUSE hook at 0x%llx: first insn 0x%08x class=%d\n",
-                (unsigned long long)vaddr, orig, (int)cls);
+                (unsigned long long)paddr, orig, (int)cls);
         hw_release_mm(mm);
         if (p_put_task_struct)
             p_put_task_struct(task);
@@ -871,8 +884,9 @@ static int hw_arm(uint64_t vaddr, int nargs)
 
     if (cls == KF_CLS_STRAIGHT) {
         /* All planting (XOL slot fill + BRK + I-cache maintenance) happens
-         * inside the worker with the target mm borrowed. */
-        if (xol_plant(task, mm, slot, vaddr, brk, orig)) {
+         * inside the worker with the target mm borrowed. BRK lands at
+         * the PATCH site (Q for shade hooks). */
+        if (xol_plant(task, mm, slot, qaddr, brk, orig)) {
             hw_release_mm(mm);
             if (p_put_task_struct)
                 p_put_task_struct(task);
@@ -881,9 +895,9 @@ static int hw_arm(uint64_t vaddr, int nargs)
         xslot = kf_xol_slot(slot);
     } else {
         /* Simulated instruction: no XOL slot needed, zero stepping needed */
-        if (hw_remote_write(mm, vaddr, &brk, 4) <= 0) {
+        if (hw_remote_write(mm, qaddr, &brk, 4) <= 0) {
             pr_info("[kfrida] remote patch of 0x%llx failed\n",
-                    (unsigned long long)vaddr);
+                    (unsigned long long)qaddr);
             hw_release_mm(mm);
             if (p_put_task_struct)
                 p_put_task_struct(task);
@@ -898,7 +912,8 @@ static int hw_arm(uint64_t vaddr, int nargs)
 
     g_hw_rules[slot].magic = KF_RULE_MAGIC;
     g_hw_rules[slot].active = 1;
-    g_hw_rules[slot].vaddr = vaddr;
+    g_hw_rules[slot].vaddr = qaddr;
+    g_hw_rules[slot].paddr = (paddr != qaddr) ? paddr : 0;
     g_hw_rules[slot].nargs = nargs;
     g_hw_rules[slot].skip_origin = 0;
     g_hw_rules[slot].spoof_retval = 0;
@@ -906,42 +921,55 @@ static int hw_arm(uint64_t vaddr, int nargs)
     g_hw_rules[slot].orig_insn = orig;
     g_hw_rules[slot].cls = (uint32_t)cls;
 
-    pr_info("[kfrida] ARM slot=%d vaddr=0x%llx xol=0x%llx cls=%d\n",
-            slot, (unsigned long long)vaddr, (unsigned long long)xslot, (int)cls);
+    pr_info("[kfrida] ARM slot=%d patch=0x%llx porig=0x%llx xol=0x%llx cls=%d\n",
+            slot, (unsigned long long)qaddr, (unsigned long long)paddr,
+            (unsigned long long)xslot, (int)cls);
     return slot;
+}
+
+/* Classic hook: read site == patch site. */
+static int hw_arm(uint64_t vaddr, int nargs)
+{
+    return hw_arm_at(vaddr, vaddr, nargs);
+}
+
+/* Shade (Q-alias) hook: sample orig at P, plant BRK at Q. */
+static int hw_arm_q(uint64_t paddr, uint64_t qaddr, int nargs)
+{
+    return hw_arm_at(paddr, qaddr, nargs);
 }
 
 static int hw_unarm(uint64_t vaddr)
 {
-    for (int i = 0; i < MAX_HW_HOOKS; i++) {
-        if (g_hw_rules[i].active && g_hw_rules[i].vaddr == vaddr) {
-            /* Best-effort restore (target may be gone; ignore errors).
-             * H1: verify the live mm is our PINNED mm, not an innocent
-             * recycled pid's. Writing orig bytes into the wrong process
-             * corrupts/crashes it. */
-            if (g_target_tgid > 0 && p_find_get_task_by_vpid) {
-                void *task = p_find_get_task_by_vpid((int)g_target_tgid);
-                if (task && !kf_is_err(task)) {
-                    void *mm = hw_target_mm(task);
-                    if (mm && g_target_mm && mm == g_target_mm) {
-                        uint32_t orig = g_hw_rules[i].orig_insn;
-                        hw_remote_write(mm, vaddr, &orig, 4);
-                    } else if (mm) {
-                        pr_info("[kfrida] unarm skipped: tgid %d mm mismatch (recycled?), no write\n",
-                                (int)g_target_tgid);
-                    }
-                    hw_release_mm(mm);
-                    if (p_put_task_struct)
-                        p_put_task_struct(task);
-                }
+    struct hw_rule *r = hw_find_rule(vaddr);
+    uint64_t patch;
+    if (!r)
+        return -1;
+    patch = r->vaddr;
+    /* Best-effort restore at the PATCH site (Q for shade hooks;
+     * P was never touched). H1: verify the live mm is our PINNED
+     * mm, not an innocent recycled pid's. */
+    if (g_target_tgid > 0 && p_find_get_task_by_vpid) {
+        void *task = p_find_get_task_by_vpid((int)g_target_tgid);
+        if (task && !kf_is_err(task)) {
+            void *mm = hw_target_mm(task);
+            if (mm && g_target_mm && mm == g_target_mm) {
+                uint32_t orig = r->orig_insn;
+                hw_remote_write(mm, patch, &orig, 4);
+            } else if (mm) {
+                pr_info("[kfrida] unarm skipped: tgid %d mm mismatch (recycled?), no write\n",
+                        (int)g_target_tgid);
             }
-            g_hw_rules[i].magic = 0;
-            g_hw_rules[i].active = 0;
-            g_hw_rules[i].vaddr = 0;
-            return 0;
+            hw_release_mm(mm);
+            if (p_put_task_struct)
+                p_put_task_struct(task);
         }
     }
-    return -1;
+    r->magic = 0;
+    r->active = 0;
+    r->vaddr = 0;
+    r->paddr = 0;
+    return 0;
 }
 
 static void hw_clear_all_rules(void)
@@ -969,6 +997,7 @@ static void hw_clear_all_rules(void)
         g_hw_rules[i].magic = 0;
         g_hw_rules[i].active = 0;
         g_hw_rules[i].vaddr = 0;
+        g_hw_rules[i].paddr = 0;
     }
     g_xol_base = 0; /* page itself stays mapped in the old target: harmless */
     g_xol_tgid = 0;
@@ -2033,6 +2062,46 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
                 k_strncat(resp, "\n", sizeof(resp));
                 pr_info("[kfrida] armed HW hook slot %d at 0x%llx nargs=%d\n",
                         slot, (unsigned long long)vaddr, nargs);
+            }
+        }
+    } else if (!k_strncmp(args, "hook_q ", 7)) {
+        /* Shade (Q-alias) hook: "hook_q <p_hex> <q_hex> [nargs]".
+         * Sample orig at P (stays pristine for the scanner), plant the
+         * BRK at Q (the executable alias the UXN redirect serves).
+         * Requires a kfshade shade-arm on P->Q first so fetch reaches Q. */
+        const char *p = args + 7;
+        uint64_t paddr = k_strtoull_hex(p);
+        uint64_t qaddr = 0;
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        qaddr = k_strtoull_hex(p);
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        int nargs = 4;
+        if (*p) {
+            nargs = (int)k_parse_num(p);
+            if (nargs < 0) nargs = 0;
+            if (nargs > 8) nargs = 8;
+        }
+        if (!paddr || !qaddr) {
+            k_strncpy(resp, "ERR: usage hook_q <p_hex> <q_hex> [nargs]\n", sizeof(resp));
+        } else {
+            int slot = hw_arm_q(paddr, qaddr, nargs);
+            if (slot == -1) {
+                k_strncpy(resp, "ERR: hw slots full\n", sizeof(resp));
+            } else if (slot == -2) {
+                k_strncpy(resp, "ERR: kernel refused hw breakpoint (remote patch failed)\n", sizeof(resp));
+            } else if (slot == -3) {
+                k_strncpy(resp, "ERR: first instruction not XOL-safe (branch/pc-rel/PAC/atomic/SIMD?)\n", sizeof(resp));
+            } else {
+                char hbuf[32];
+                k_utoa_hex(qaddr, hbuf);
+                k_strncpy(resp, "OK: armed shade hook slot at Q ", sizeof(resp));
+                k_strncat(resp, hbuf, sizeof(resp));
+                k_strncat(resp, "\n", sizeof(resp));
+                pr_info("[kfrida] armed SHADE hook slot %d P=0x%llx Q=0x%llx nargs=%d\n",
+                        slot, (unsigned long long)paddr,
+                        (unsigned long long)qaddr, nargs);
             }
         }
     } else if (!k_strncmp(args, "hook_hw ", 8)) {
