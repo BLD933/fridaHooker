@@ -1516,6 +1516,13 @@ static void perf_clear_all(void)
 static void *g_dbg_except_addr = 0;
 static int g_dbg_hooked = 0;
 
+/* Per-hit printk cap: a hot hook fires 100k+/sec; an uncapped pr_info
+ * from debug context storms the console lock and hangs/panics the
+ * phone (observed). All per-hit logs go through this (first 32 per
+ * boot); counters (hits) and the event ring stay exact. */
+static int kf_log_n = 0;
+#define KF_LOG_CAP 32
+
 static void before_do_debug(hook_fargs6_t *args, void *udata);
 static void after_do_debug(hook_fargs6_t *args, void *udata);
 
@@ -1564,8 +1571,11 @@ static void before_do_debug(hook_fargs6_t *args, void *udata)
     if (ec == KF_ESR_EC_STEP_LOW || ec == KF_ESR_EC_STEP_CUR) {
         /* XOL step completion: redirect back to vaddr+4 */
         uint64_t pc = regs->pc;
-        pr_info("[kfrida] STEP_EXC pc=0x%llx xol_base=0x%llx\n",
-                (unsigned long long)pc, (unsigned long long)g_xol_base);
+        if (kf_log_n < KF_LOG_CAP) {
+            kf_log_n++;
+            pr_info("[kfrida] STEP_EXC pc=0x%llx xol_base=0x%llx\n",
+                    (unsigned long long)pc, (unsigned long long)g_xol_base);
+        }
         for (int i = 0; i < MAX_HW_HOOKS; i++) {
             if (g_hw_rules[i].active && g_xol_base) {
                 uint64_t slot_start = kf_xol_slot(i);
@@ -1592,8 +1602,11 @@ static void before_do_debug(hook_fargs6_t *args, void *udata)
                 }
             }
         }
-        pr_info("[kfrida] UNMATCHED STEP pc=0x%llx, consuming to protect target\n",
-                (unsigned long long)pc);
+        if (kf_log_n < KF_LOG_CAP) {
+            kf_log_n++;
+            pr_info("[kfrida] UNMATCHED STEP pc=0x%llx, consuming to protect target\n",
+                    (unsigned long long)pc);
+        }
         p_user_disable_single_step((void *)current);
         regs->pstate &= ~KF_PSTATE_SS_BIT;
         args->skip_origin = 1;
@@ -1656,10 +1669,13 @@ static void before_do_debug(hook_fargs6_t *args, void *udata)
 
         r->hits++;
         push_func_enter(tgid, pc, x0, x1, x2, x3, lr, "call");
-        pr_info("[kfrida] FUNC_ENTER addr=0x%llx x0=0x%llx lr=0x%llx [tgid: %d] hits=%llu skip=%d spoof=%ld\n",
-                (unsigned long long)pc, (unsigned long long)x0,
-                (unsigned long long)lr, (int)tgid, (unsigned long long)r->hits,
-                r->skip_origin, r->spoof_retval);
+        if (kf_log_n < KF_LOG_CAP) {
+            kf_log_n++;
+            pr_info("[kfrida] FUNC_ENTER addr=0x%llx x0=0x%llx lr=0x%llx [tgid: %d] hits=%llu skip=%d spoof=%ld\n",
+                    (unsigned long long)pc, (unsigned long long)x0,
+                    (unsigned long long)lr, (int)tgid, (unsigned long long)r->hits,
+                    r->skip_origin, r->spoof_retval);
+        }
 
         /* From here on the exception is OURS: consume it so the kernel's
          * own BRK handling (SIGTRAP) never runs. */
@@ -1670,8 +1686,11 @@ static void before_do_debug(hook_fargs6_t *args, void *udata)
             regs->regs[0] = (uint64_t)r->spoof_retval;
             regs->pc = lr;
             push_func_leave(tgid, pc, r->spoof_retval);
-            pr_info("[kfrida] FUNC skip applied at 0x%llx, ret=%ld\n",
-                    (unsigned long long)pc, r->spoof_retval);
+            if (kf_log_n < KF_LOG_CAP) {
+                kf_log_n++;
+                pr_info("[kfrida] FUNC skip applied at 0x%llx, ret=%ld\n",
+                        (unsigned long long)pc, r->spoof_retval);
+            }
             return;
         }
         if (r->spoof_retval != 0) {
