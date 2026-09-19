@@ -32,7 +32,7 @@
 #include <asm/ptrace.h>
 
 KPM_NAME("kfshade");
-KPM_VERSION("0.1.0");
+KPM_VERSION("0.2.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("kfrida");
 KPM_DESCRIPTION("PTE split-view shadow execution");
@@ -121,10 +121,11 @@ static void (*p_mmput)(void *mm) = 0;
 static int (*p_access_remote_vm)(void *mm, unsigned long addr, void *buf,
                                  int len, unsigned int gup_flags) = 0;
 static void *(*p_find_vma)(void *mm, unsigned long addr) = 0;
+static void (*p_rb_erase)(void *node, void *root) = 0;
 static int (*p_apply_to_page_range)(void *mm, unsigned long addr,
                                     unsigned long size,
-                                    int (*fn)(void *pte, unsigned long addr,
-                                              void *data),
+                                    int (*fn)(void *pte, unsigned long token,
+                                              unsigned long addr, void *data),
                                     void *data) = 0;
 static void *p_do_mem_abort_addr = 0;
 #define KSH_FOLL_WRITE 0x01u
@@ -147,10 +148,12 @@ struct ksh_pte_op {
     uint64_t *out_val;
     uint64_t write_val;
 };
-static int ksh_pte_op_cb(void *pte, unsigned long addr, void *data)
+static int ksh_pte_op_cb(void *pte, unsigned long token, unsigned long addr,
+                         void *data)
 {
     struct ksh_pte_op *ctx = (struct ksh_pte_op *)data;
     uint64_t *p = (uint64_t *)pte;
+    (void)token;
     (void)addr;
     if (ctx->out_val)
         *ctx->out_val = *p;
@@ -334,15 +337,43 @@ static unsigned long ksh_find_hole(void *mm, unsigned long near,
 static void *ksh_dbg_hook = 0;
 static int ksh_hook_installed = 0;
 
+/* VMA hide (unlink list+rbtree, keep PTEs). 4.19 == 5.4 offsets here
+ * (verified empirically: pointer returned by find_vma must cover the
+ * queried VA, else REFUSE). Leaves map_count stale (conservative side),
+ * pages unreclaimable while hidden (fine: ghost must stay resident). */
+static int ksh_hide_vma(void *mm, unsigned long va)
+{
+    void *vma, *prev, *next;
+    unsigned long vs, ve;
+    if (!p_find_vma || !p_rb_erase)
+        return -1;
+    vma = p_find_vma(mm, va);
+    if (!vma || ksh_is_err(vma))
+        return -1;
+    vs = *(unsigned long *)vma;
+    ve = *((unsigned long *)vma + 1);
+    if (!(vs <= va && va < ve))
+        return -2; /* layout mismatch: refuse rather than corrupt */
+    p_rb_erase((char *)vma + 0x20, (char *)mm + 0x08);
+    prev = *(void **)((char *)vma + 0x18);
+    next = *(void **)((char *)vma + 0x10);
+    if (prev)
+        *(void **)((char *)prev + 0x10) = next;
+    else
+        *(void **)((char *)mm + 0x00) = next;
+    if (next)
+        *(void **)((char *)next + 0x18) = prev;
+    return 0;
+}
+
 static int ksh_arm(pid_t tgid, unsigned long target_page,
                    unsigned long q_page, char *resp, int rlen)
 {
     void *task = 0, *mm = 0;
-    uint64_t q_pte = 0, t_pte = 0, alias = 0;
-    uint64_t alias_pte;
+    uint64_t q_pte = 0, t_pte = 0;
     int slot = -1, i;
     if (tgid <= 0 || !p_find_get_task_by_vpid || !p_get_task_mm ||
-        !p_apply_to_page_range)
+        !p_apply_to_page_range || !p_rb_erase)
         return -1;
     for (i = 0; i < KSH_MAX_SLOTS; i++) {
         if (!g_slots[i].active && slot < 0)
@@ -350,6 +381,8 @@ static int ksh_arm(pid_t tgid, unsigned long target_page,
     }
     if (slot < 0)
         return -1;
+    target_page &= ~0xFFFUL;
+    q_page &= ~0xFFFUL;
     task = p_find_get_task_by_vpid((int)tgid);
     if (!task || ksh_is_err(task))
         return -2;
@@ -359,7 +392,6 @@ static int ksh_arm(pid_t tgid, unsigned long target_page,
             p_put_task_struct(task);
         return -2;
     }
-    /* Q page must be present + readable: PFN is ground truth for alias. */
     q_pte = ksh_pte_read(mm, q_page);
     if (!(q_pte & KSH_PTE_VALID) || !(q_pte & (1UL << 10))) {
         pr_info("[kfshade] Q page not present (pte=0x%llx), fault it in first\n",
@@ -371,32 +403,21 @@ static int ksh_arm(pid_t tgid, unsigned long target_page,
         pr_info("[kfshade] target page not present\n");
         goto fail;
     }
-    /* Alias VA: VMA-less hole near target (keeps BL range tight). */
-    alias = ksh_find_hole(mm, target_page, 512UL << 20);
-    if (!alias) {
-        pr_info("[kfshade] no VMA hole near 0x%lx\n", target_page);
+    /* Hide Q's VMA (PTEs stay; page becomes unreclaimable = resident). */
+    if (ksh_hide_vma(mm, q_page)) {
+        pr_info("[kfshade] hide-vma failed for 0x%lx\n", q_page);
         goto fail;
     }
-    alias_pte = ksh_pte_read(mm, alias);
-    if (alias_pte & KSH_PTE_VALID) {
-        pr_info("[kfshade] alias VA occupied (0x%llx)\n",
-                (unsigned long long)alias_pte);
+    /* Flip Q executable in place (clear UXN only; PFN/perms untouched).
+     * SELinux execmem checks live on the mmap/mprotect path, not on
+     * PTE faults, so this stays silent. */
+    if (ksh_pte_write(mm, q_page, q_pte & ~KSH_PTE_UXN)) {
+        pr_info("[kfshade] Q exec flip failed\n");
         goto fail;
-    }
-    /* Alias PTE = target's r-xp template with Q's PFN (executable,
-     * accessed; UXN clear). */
-    {
-        uint64_t prot = t_pte & ~KSH_PTE_PFN_MASK;
-        prot &= ~KSH_PTE_UXN;
-        prot |= (1UL << 10); /* AF: avoid access-flag fault */
-        if (ksh_pte_write(mm, alias, (q_pte & KSH_PTE_PFN_MASK) | prot)) {
-            pr_info("[kfshade] alias PTE install failed\n");
-            goto fail;
-        }
     }
     /* UXN-set the target page (reads keep original PFN+bytes). */
     if (ksh_pte_write(mm, target_page, t_pte | KSH_PTE_UXN)) {
-        ksh_pte_write(mm, alias, 0);
+        ksh_pte_write(mm, q_page, q_pte);
         goto fail;
     }
     ksh_tlb_flush_all();
@@ -404,11 +425,11 @@ static int ksh_arm(pid_t tgid, unsigned long target_page,
     g_slots[slot].active = 1;
     g_slots[slot].tgid = tgid;
     g_slots[slot].mm = mm; /* pinned ref; released on unarm */
-    g_slots[slot].target_page = target_page & ~0xFFFUL;
+    g_slots[slot].target_page = target_page;
     g_slots[slot].target_orig_pte = t_pte;
-    g_slots[slot].alias_va = alias;
-    g_slots[slot].alias_orig_pte = 0;
-    g_slots[slot].exec_base = alias;
+    g_slots[slot].alias_va = q_page;
+    g_slots[slot].alias_orig_pte = q_pte;
+    g_slots[slot].exec_base = q_page;
     g_slots[slot].hits = 0;
     g_slots[slot].pass3_refused = 0;
     if (p_put_task_struct)
@@ -429,14 +450,13 @@ static int ksh_arm(pid_t tgid, unsigned long target_page,
     }
     {
         char hbuf[32];
-        ksh_utoa_hex(alias, hbuf);
-        ksh_strncpy(resp, "OK: shade armed alias=", rlen);
+        ksh_utoa_hex(q_page, hbuf);
+        ksh_strncpy(resp, "OK: shade armed exec=", rlen);
         ksh_strncat(resp, hbuf, rlen);
         ksh_strncat(resp, "\n", rlen);
     }
-    pr_info("[kfshade] armed slot=%d tgid=%d page=0x%lx alias=0x%lx qpfn=0x%llx\n",
-            slot, (int)tgid, target_page & ~0xFFFUL, alias,
-            (unsigned long long)((q_pte & KSH_PTE_PFN_MASK) >> 12));
+    pr_info("[kfshade] armed slot=%d tgid=%d page=0x%lx exec=0x%lx\n",
+            slot, (int)tgid, target_page, q_page);
     return 0;
 fail:
     if (mm && p_mmput)
@@ -466,7 +486,10 @@ static int ksh_unarm(unsigned long target_page, char *resp, int rlen)
                     if (mm == s->mm) {
                         ksh_pte_write(mm, s->target_page,
                                       s->target_orig_pte);
-                        ksh_pte_write(mm, s->alias_va, 0);
+                        /* restore Q's exact saved PTE (VMA stays hidden:
+                         * one leaked page per hook, freed on exit) */
+                        ksh_pte_write(mm, s->alias_va,
+                                      s->alias_orig_pte);
                         ksh_tlb_flush_all();
                     }
                     if (p_mmput)
@@ -578,16 +601,17 @@ static long kfshade_init(const char *args, const char *event, void *__user r)
     p_access_remote_vm =
         (typeof(p_access_remote_vm))kallsyms_lookup_name("access_remote_vm");
     p_find_vma = (typeof(p_find_vma))kallsyms_lookup_name("find_vma");
+    p_rb_erase = (typeof(p_rb_erase))kallsyms_lookup_name("rb_erase");
     p_apply_to_page_range =
         (typeof(p_apply_to_page_range))kallsyms_lookup_name("apply_to_page_range");
     p_do_mem_abort_addr = (void *)kallsyms_lookup_name("do_mem_abort");
-    pr_info("[kfshade] 0.1.0 init: pidns=%p find=%p mm=%p arm=%p findvma=%p apr=%p abort=%p\n",
+    pr_info("[kfshade] 0.1.0 init: pidns=%p find=%p mm=%p arm=%p findvma=%p apr=%p rberase=%p abort=%p\n",
             p_task_pid_nr_ns, p_find_get_task_by_vpid, p_get_task_mm,
             p_access_remote_vm, p_find_vma, p_apply_to_page_range,
-            p_do_mem_abort_addr);
+            p_rb_erase, p_do_mem_abort_addr);
     if (!p_task_pid_nr_ns || !p_find_get_task_by_vpid || !p_get_task_mm ||
         !p_access_remote_vm || !p_find_vma || !p_apply_to_page_range ||
-        !p_do_mem_abort_addr) {
+        !p_rb_erase || !p_do_mem_abort_addr) {
         pr_info("[kfshade] missing symbols, shading unavailable\n");
         return -1;
     }
