@@ -236,7 +236,7 @@ static inline pid_t get_current_pid(void)
 #define KFRIDA_EVENT_FUNC_ENTER 3
 #define KFRIDA_EVENT_FUNC_LEAVE 4
 
-#define EVENT_RING_SIZE 32
+#define EVENT_RING_SIZE 512
 
 struct kfrida_event {
     uint32_t type;
@@ -1570,10 +1570,20 @@ static void before_do_debug(hook_fargs6_t *args, void *udata)
             if (g_hw_rules[i].active && g_xol_base) {
                 uint64_t slot_start = kf_xol_slot(i);
                 if (pc >= slot_start && pc <= slot_start + 8) {
+                    /* S1: shade (Q-alias) hooks resume the P-side VA,
+                     * not Q directly. The P fetch re-traps (UXN) and
+                     * rides the trace-verified kfshade redirect into Q.
+                     * Direct Q resume died silently every time (SIGSEGV
+                     * ~40-100ms later, no tombstone); the P+redirect
+                     * path is the proven one. Classic hooks (paddr=0)
+                     * resume vaddr+4 exactly as before. */
+                    uint64_t rbase = g_hw_rules[i].paddr ?
+                                     g_hw_rules[i].paddr :
+                                     g_hw_rules[i].vaddr;
                     pr_info("[kfrida] XOL step done slot=%d pc=0x%llx -> 0x%llx\n",
                             i, (unsigned long long)pc,
-                            (unsigned long long)(g_hw_rules[i].vaddr + 4));
-                    regs->pc = g_hw_rules[i].vaddr + 4;
+                            (unsigned long long)(rbase + 4));
+                    regs->pc = rbase + 4;
                     p_user_disable_single_step((void *)current);
                     regs->pstate &= ~KF_PSTATE_SS_BIT;
                     args->skip_origin = 1;
@@ -1714,59 +1724,11 @@ static void dbg_hook_remove(void)
     g_dbg_hooked = 0;
 }
 
-/* TEMP-DBG (Q-death hunt): log-only do_page_fault tracer. Catches the
- * fault address of the SIGSEGV that follows the shade redirect
- * (~40-100ms later, no tombstone). Gated to the attached tgid, capped,
- * NEVER skips (pure observer). Opt-in via "pf_trace on". */
-static void *g_pf_addr = 0;
-static int g_pf_hooked = 0;
-
-static void before_do_pf(hook_fargs6_t *args, void *udata);
-static void after_do_pf(hook_fargs6_t *args, void *udata)
-{
-    (void)args;
-    (void)udata;
-}
-
-static void before_do_pf(hook_fargs6_t *args, void *udata)
-{
-    static int pf_n = 0;
-    pid_t tgid;
-    (void)udata;
-    tgid = get_current_tgid();
-    if (!target_is_current(tgid))
-        return;
-    if (pf_n >= 24)
-        return;
-    pf_n++;
-    /* do_page_fault(far, esr, regs): log fault addr + ESR, touch nothing. */
-    pr_info("[kfrida] PF-TRACE far=0x%llx esr=0x%llx tgid=%d\n",
-            (unsigned long long)args->args[0],
-            (unsigned long long)args->args[1], (int)tgid);
-}
-
-static void pf_hook_ensure(void)
-{
-    hook_err_t err;
-    if (g_pf_hooked || !g_pf_addr)
-        return;
-    err = hook_wrap(g_pf_addr, 3, (void *)before_do_pf,
-                    (void *)after_do_pf, 0);
-    if (!err) {
-        g_pf_hooked = 1;
-        pr_info("[kfrida] pf-trace hooked do_page_fault at %p\n", g_pf_addr);
-    } else {
-        pr_info("[kfrida] hook_wrap(do_page_fault) failed: %d\n", (int)err);
-    }
-}
-
-static void pf_hook_remove(void)
-{
-    if (!g_pf_hooked || !g_pf_addr)
-        return;
-    hook_unwrap(g_pf_addr, (void *)before_do_pf, (void *)after_do_pf);
-    g_pf_hooked = 0;
-}
+/* do_page_fault tracer REMOVED (was pf_trace): wrapping the hottest
+ * kernel fault path on a kernel whose wrap machinery already BUGs
+ * (traps.c:543 boot-loop, no our code loaded) is not worth the datum.
+ * Post-mortem init-log scraping ("Untracked pid ... signal 11") gives
+ * the death timing with zero added wrap risk. */
 
 static void before_syscall(hook_fargs6_t *args, void *udata);
 static void after_syscall(hook_fargs6_t *args, void *udata);
@@ -2481,17 +2443,6 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
         k_strncat(resp, "\n  BP Slots Free (X): ", sizeof(resp));
         k_strncat(resp, xbuf, sizeof(resp));
         k_strncat(resp, "\n", sizeof(resp));
-    } else if (!k_strncmp(args, "pf_trace ", 9)) {
-        /* TEMP-DBG: "pf_trace on" installs the log-only do_page_fault
-         * hook (target-gated); "pf_trace off" removes it. */
-        if (!k_strcmp(args + 9, "on")) {
-            pf_hook_ensure();
-            k_strncpy(resp, g_pf_hooked ? "OK: pf-trace on\n" : "ERR: pf hook failed (see dmesg)\n",
-                      sizeof(resp));
-        } else {
-            pf_hook_remove();
-            k_strncpy(resp, "OK: pf-trace off\n", sizeof(resp));
-        }
     } else {
         k_strncpy(resp, "ERR: unknown command\n", sizeof(resp));
     }
@@ -2587,9 +2538,6 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
                 p_register_die_notifier, p_unregister_die_notifier);
     }
     g_dbg_except_addr = (void *)kallsyms_lookup_name("do_debug_exception");
-    /* TEMP-DBG: do_page_fault tracer (opt-in, never gates the engine). */
-    g_pf_addr = (void *)kallsyms_lookup_name("do_page_fault");
-    pr_info("[kfrida] pf-trace addr=%p\n", g_pf_addr);
     /* NOTE: no copy_to_user resolution needed — the KPM compat table
      * already provides compat_copy_to_user ("copy_to_user" itself is an
      * arch inline, absent from kallsyms). */
@@ -2628,7 +2576,6 @@ static long kfrida_exit(void *__user reserved)
     }
     remove_all_syscall_hooks();
     dbg_hook_remove();
-    pf_hook_remove(); /* TEMP-DBG */
     hw_clear_all_rules();
     perf_clear_all();
     kf_mdscr_restore_all();
