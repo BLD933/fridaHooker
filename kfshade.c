@@ -316,6 +316,24 @@ static void ksh_before_abort(hook_fargs6_t *args, void *udata)
         if (off >= 0x1000)
             continue;
         /* Pass-2 exact redirect into the executable alias view. */
+        /* TEMP-DBG (redirect-death hunt): trace every redirect. */
+        {
+            static int ksh_dbg_n = 0;
+            if (ksh_dbg_n < 8) {
+                unsigned long long pc_before = 0;
+                ksh_dbg_n++;
+                if (!p_probe_kernel_read ||
+                    p_probe_kernel_read(&pc_before,
+                        (const void *)pc_ptr, 8) != 0)
+                    pc_before = 0xBAD0ULL;
+                pr_info("[kfshade] REDIRECT far=0x%lx esr=0x%x pc_reg=0x%llx resume=0x%lx slot_page=0x%llx exec=0x%llx off=0x%llx\n",
+                        far, esr, pc_before,
+                        (unsigned long)(s->exec_base + off),
+                        (unsigned long long)s->target_page,
+                        (unsigned long long)s->exec_base,
+                        (unsigned long long)off);
+            }
+        }
         *pc_ptr = (unsigned long)(s->exec_base + off);
         args->skip_origin = 1;
         s->hits++;
@@ -414,6 +432,26 @@ static int ksh_map_fn(void *data)
     p_use_mm_k(w->mm);
     a = p_vm_mmap(0, 0, w->len, KSH_PROT_RW,
                   KSH_MAP_PRIVATE | KSH_MAP_ANON, 0);
+    if (a && !ksh_is_err((const void *)a) && p_find_vma) {
+        /* Pin the Q page against reclaim: the shade hides Q's VMA
+         * from the rbtree, so an evicted Q could never fault back
+         * in (find_vma fails -> SIGSEGV ~45ms after arm on a
+         * thrashing phone). VM_LOCKED (bit 25) makes resident pages
+         * unevictable; later faults mlock on arrival.
+         * vm_area_struct (4.19, 64-bit): start+0 end+8 next+0x10
+         * prev+0x18 rb+0x20 gap+0x38 mm+0x40 prot+0x48 flags+0x50. */
+        void *vma = p_find_vma(w->mm, a);
+        if (vma && !ksh_is_err(vma)) {
+            unsigned long *fl = (unsigned long *)((char *)vma + 0x50);
+            unsigned long before = *fl;
+            *fl |= 0x02000000UL;
+            /* TEMP-DBG: verify the lock write sticks. */
+            pr_info("[kfshade] QLOCK vma=%p flags_before=0x%lx flags_after=0x%lx\n",
+                    vma, before, *fl);
+        } else {
+            pr_info("[kfshade] QLOCK find_vma failed vma=%p\n", vma);
+        }
+    }
     p_unuse_mm_k(w->mm);
 out:
     __atomic_store_n(&w->addr, a, __ATOMIC_RELEASE);
@@ -504,6 +542,10 @@ static int ksh_arm(pid_t tgid, unsigned long target_page,
     /* Flip Q executable in place (clear UXN only; PFN/perms untouched).
      * SELinux execmem checks live on the mmap/mprotect path, not on
      * PTE faults, so this stays silent. */
+    /* TEMP-DBG: log both PTEs across the flip. */
+    pr_info("[kfshade] FLIP tpage=0x%lx t_pte=0x%llx qpage=0x%lx q_pte=0x%llx\n",
+            target_page, (unsigned long long)t_pte,
+            q_page, (unsigned long long)q_pte);
     if (ksh_pte_write(mm, q_page, q_pte & ~KSH_PTE_UXN)) {
         pr_info("[kfshade] Q exec flip failed\n");
         goto fail;
