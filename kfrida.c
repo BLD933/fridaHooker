@@ -45,7 +45,7 @@ static inline int k_strlen(const char *s)
 
 static inline int k_strcmp(const char *s1, const char *s2)
 {
-    if (!s1 || !s2) return -1;
+    if (!s1 || !s2) return (s1 ? 1 : 0) - (s2 ? 1 : 0);
     while (*s1 && (*s1 == *s2)) {
         s1++;
         s2++;
@@ -725,6 +725,9 @@ static int xol_plant(void *task, void *mm, int slot, uint64_t vaddr,
      * completes into static storage whenever it unblocks. */
     if (!__atomic_load_n(&work->done, __ATOMIC_ACQUIRE)) {
         pr_info("[kfrida] XOL worker stuck (static work: safe, hook refused)\n");
+        xol_busy = 0; /* BUGFIX: timeout must release the gate, else every
+                       * future hook_func/hook_q is refused until reload.
+                       * Safe: worker only touches static work fields. */
         return -1;
     }
     p_kthread_stop(th);
@@ -1149,13 +1152,11 @@ static int kf_die_callback(struct kf_notifier_block *nb, unsigned long val,
         if (!r || is_bad_address(r) || !p_probe_kernel_read ||
             p_probe_kernel_read(&tmp, r, sizeof(tmp)) != 0) {
             pr_info("[kfrida] DIE-NOTIFY val=%lu regs unreadable\n", val);
-        } else if (r) {
+        } else {
+            /* r provably non-NULL here (first condition excluded it). */
             pr_info("[kfrida] DIE-NOTIFY val=%lu pc=0x%llx x0=0x%llx tgid=%d\n",
                     val, (unsigned long long)r->pc,
                     (unsigned long long)r->regs[0], (int)get_current_tgid());
-        } else {
-            pr_info("[kfrida] DIE-NOTIFY val=%lu regs=NULL tgid=%d\n",
-                    val, (int)get_current_tgid());
         }
     }
     return KF_NOTIFY_OK;
@@ -2295,10 +2296,15 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
     } else if (!k_strcmp(args, "poll_events")) {
         int count = 0;
         k_strncpy(resp, "EVENTS:\n", sizeof(resp));
-        while (kf_ring_tail() != kf_ring_head() && k_strlen(resp) < 400) {
-            uint32_t tail = kf_ring_tail();
+        /* BUGFIX: single-load tail. The old code re-loaded kf_ring_tail()
+         * inside the loop after comparing it in the while condition; a
+         * producer (overflow-drop path) advancing tail between the two
+         * loads made the consumer read a slot being overwritten. */
+        uint32_t tail = kf_ring_tail();
+        while (tail != kf_ring_head() && k_strlen(resp) < 400) {
             struct kfrida_event *ev = &g_events[tail];
             kf_ring_set_tail((tail + 1) % EVENT_RING_SIZE);
+            tail = (tail + 1) % EVENT_RING_SIZE;
             count++;
 
             if (ev->type == KFRIDA_EVENT_FUNC_ENTER) {
@@ -2451,7 +2457,7 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
         k_ltoa(perf_count, pbuf);
         k_ltoa(slots_x, xbuf);
 
-        k_strncpy(resp, "kFrida v2.5 (Online)\n  Target TGID: ", sizeof(resp));
+        k_strncpy(resp, "kFrida v2.8.6 (Online)\n  Target TGID: ", sizeof(resp));
         k_strncat(resp, tbuf, sizeof(resp));
         k_strncat(resp, "\n  Syscall Hooks: ", sizeof(resp));
         k_strncat(resp, scbuf, sizeof(resp));
