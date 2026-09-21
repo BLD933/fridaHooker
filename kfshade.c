@@ -144,14 +144,17 @@ static void (*p_use_mm_k)(void *mm) = 0;
 static void (*p_unuse_mm_k)(void *mm) = 0;
 static void (*p_schedule)(void) = 0;
 static unsigned long (*p_vm_mmap)(void *file, unsigned long addr,
-                                  unsigned long len, unsigned long prot,
-                                  unsigned long flag,
-                                  unsigned long offset) = 0;
+                                   unsigned long len, unsigned long prot,
+                                   unsigned long flag,
+                                   unsigned long offset) = 0;
+static void (*p_flush_icache_range)(unsigned long start,
+                                    unsigned long end) = 0;
 #define KSH_FOLL_WRITE 0x01u
 #define KSH_FOLL_FORCE 0x10u
 #define KSH_PROT_RW 0x3u
 #define KSH_MAP_ANON 0x20u
 #define KSH_MAP_PRIVATE 0x02u
+#define KSH_MAP_FIXED_NOREPLACE 0x100000u
 
 static inline pid_t ksh_current_tgid(void)
 {
@@ -421,6 +424,7 @@ struct ksh_map_work {
     void *mm;
     unsigned long len;
     unsigned long addr; /* result */
+    unsigned long hint; /* 0 = anywhere; else preferred VA (no FIXED) */
     int done;
 };
 static int ksh_map_fn(void *data)
@@ -430,7 +434,7 @@ static int ksh_map_fn(void *data)
     if (!w || !w->mm || !p_use_mm_k || !p_unuse_mm_k || !p_vm_mmap)
         goto out;
     p_use_mm_k(w->mm);
-    a = p_vm_mmap(0, 0, w->len, KSH_PROT_RW,
+    a = p_vm_mmap(0, w->hint, w->len, KSH_PROT_RW,
                   KSH_MAP_PRIVATE | KSH_MAP_ANON, 0);
     if (a && !ksh_is_err((const void *)a) && p_find_vma) {
         /* Pin the Q page against reclaim: the shade hides Q's VMA
@@ -470,6 +474,7 @@ static unsigned long ksh_map_page(void *task, void *mm)
     work.mm = mm;
     work.len = 0x1000;
     work.addr = 0;
+    work.hint = 0;
     work.done = 0;
     th = p_kthread_create_on_node(ksh_map_fn, &work, -1, "kfshade_map");
     if (!th || ksh_is_err(th))
@@ -495,6 +500,219 @@ static unsigned long ksh_map_page(void *task, void *mm)
             return 0;
         return a;
     }
+}
+
+/* mmap one RW page in target near hint (for ±1MB ADR/literal pages:
+ * a Q within 1MB of P makes the whole page fixable). Falls back to
+ * anywhere if the hint is occupied; caller must check distance. */
+static int ksh_map_near_fn(void *data)
+{
+    struct ksh_map_work *w = (struct ksh_map_work *)data;
+    unsigned long a = 0;
+    int k;
+    if (!w || !w->mm || !p_use_mm_k || !p_unuse_mm_k || !p_vm_mmap)
+        goto out;
+    p_use_mm_k(w->mm);
+    /* Swipe FIXED_NOREPLACE outward from hint: exact placement or
+     * nothing per attempt; ±1MB keeps ADR/literals fixable. */
+    for (k = 1; k <= 256; k++) {
+        unsigned long cand = w->hint + (unsigned long)k * 0x1000UL;
+        a = p_vm_mmap(0, cand, w->len, KSH_PROT_RW,
+                      KSH_MAP_PRIVATE | KSH_MAP_ANON |
+                      KSH_MAP_FIXED_NOREPLACE, 0);
+        if (a && !ksh_is_err((const void *)a))
+            break;
+        a = 0;
+        if (w->hint < (unsigned long)k * 0x1000UL)
+            continue;
+        cand = w->hint - (unsigned long)k * 0x1000UL;
+        a = p_vm_mmap(0, cand, w->len, KSH_PROT_RW,
+                      KSH_MAP_PRIVATE | KSH_MAP_ANON |
+                      KSH_MAP_FIXED_NOREPLACE, 0);
+        if (a && !ksh_is_err((const void *)a))
+            break;
+        a = 0;
+    }
+    p_unuse_mm_k(w->mm);
+out:
+    __atomic_store_n(&w->addr, a, __ATOMIC_RELEASE);
+    __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+static unsigned long ksh_map_page_near(void *task, void *mm,
+                                       unsigned long hint)
+{
+    struct ksh_map_work work;
+    void *th;
+    unsigned long tries = 20000000UL;
+    if (!task || !mm || !p_kthread_create_on_node || !p_wake_up_process ||
+        !p_kthread_stop || !p_schedule)
+        return 0;
+    work.mm = mm;
+    work.len = 0x1000;
+    work.addr = 0;
+    work.hint = hint & ~0xFFFUL;
+    work.done = 0;
+    th = p_kthread_create_on_node(ksh_map_near_fn, &work, -1, "kfshade_map");
+    if (!th || ksh_is_err(th))
+        return 0;
+    p_wake_up_process(th);
+    while (!__atomic_load_n(&work.done, __ATOMIC_ACQUIRE)) {
+        if (!tries--)
+            break;
+        if ((tries & 0xFFUL) == 0)
+            p_schedule();
+        else
+            __asm__ volatile("yield" ::: "memory");
+    }
+    if (!__atomic_load_n(&work.done, __ATOMIC_ACQUIRE)) {
+        pr_info("[kfshade] map-near worker stuck (leaked, not stopped)\n");
+        return 0;
+    }
+    p_kthread_stop(th);
+    {
+        unsigned long a = __atomic_load_n(&work.addr, __ATOMIC_RELAXED);
+        if (!a || ksh_is_err((void *)a))
+            return 0;
+        return a;
+    }
+}
+
+/* ---- Pass-3: pc-relative fixup + refuse (killer-B fix).
+ *
+ * A Q copy executes at a different VA than P. Offset-based insns
+ * (B/BL/CBZ/TBZ/branches, register ldr/str, movz/movk) are copy-safe.
+ * Page-based insns break and must be handled per class:
+ *  - ADRP (±4GB): REWRITABLE at any distance. new = old + (P-Q) pages.
+ *  - ADR / LDR-literal (all widths) / PRFM-literal (±1MB): rewritable
+ *    only when |Q-P| < 1MB (near-Q allocation); else REFUSE the copy.
+ * Both pages are page-aligned so deltas are exact.
+ * NOTE: linear sweep cannot tell code from literal pools; a data word
+ * shaped like ADRP would be "fixed". The copy response reports the
+ * fixup count so the operator can sanity-check; pages that then
+ * misbehave should be dumped and inspected, not blindly armed. */
+static int ksh_fixup_pcrel(unsigned char *pg, unsigned long src_page,
+                           unsigned long dst_page, int *n_adrp, int *ref_off)
+{
+    long dpages = ((long)src_page - (long)dst_page) >> 12;
+    long dbytes = (long)src_page - (long)dst_page;
+    uint32_t *w = (uint32_t *)pg;
+    int i, adrp = 0;
+    for (i = 0; i < 1024; i++) {
+        uint32_t ins = w[i];
+        if ((ins & 0x9F000000u) == 0x90000000u) { /* ADRP */
+            unsigned int rd = ins & 31u;
+            long imm = (long)(((ins >> 5) & 0x7FFFFu) << 2 |
+                              ((ins >> 29) & 3u));
+            long nm;
+            uint32_t nu;
+            if (imm & 0x100000L)
+                imm -= 0x200000L; /* sign-extend 21 */
+            nm = imm + dpages;
+            if (nm >= 0x100000L || nm < -0x100000L) {
+                *ref_off = i * 4;
+                return -2; /* ADRP out of ±4GB: refuse */
+            }
+            nu = (uint32_t)(nm & 0x1FFFFFL);
+            w[i] = 0x90000000u | ((nu & 3u) << 29) |
+                   (((nu >> 2) & 0x7FFFFu) << 5) | rd;
+            adrp++;
+        } else if ((ins & 0x9F000000u) == 0x10000000u || /* ADR */
+                   (ins & 0xFF000000u) == 0x58000000u || /* LDR lit64 */
+                   (ins & 0xFF000000u) == 0x18000000u || /* LDR lit32 */
+                   (ins & 0xFF000000u) == 0x98000000u || /* LDRSW lit */
+                   (ins & 0xFF000000u) == 0xD8000000u || /* PRFM lit */
+                   (ins & 0xFF000000u) == 0x1C000000u || /* LDR lit S */
+                   (ins & 0xFF000000u) == 0x5C000000u || /* LDR lit D */
+                   (ins & 0xFF000000u) == 0x9C000000u) { /* LDR lit Q */
+            /* ±1MB class: same target from Q needs off' = off + (P-Q).
+             * In range only for near-Q; else refuse. */
+            long off, noff;
+            unsigned int rd = ins & 31u;
+            if ((ins & 0x9F000000u) == 0x10000000u) { /* ADR: imm21 */
+                off = (long)(((ins >> 5) & 0x7FFFFu) << 2 |
+                             ((ins >> 29) & 3u));
+                if (off & 0x100000L)
+                    off -= 0x200000L;
+                noff = off + dbytes;
+                if (noff >= 0x100000L || noff < -0x100000L) {
+                    *ref_off = i * 4;
+                    return -1;
+                }
+                w[i] = 0x10000000u | (((uint32_t)(noff & 0x1FFFFFL) & 3u) << 29) |
+                       ((((uint32_t)(noff & 0x1FFFFFL)) >> 2 & 0x7FFFFu) << 5) | rd;
+            } else { /* literal loads: SXT(imm19)*4 */
+                off = (long)((ins >> 5) & 0x7FFFFu);
+                if (off & 0x40000L)
+                    off -= 0x80000L;
+                off <<= 2;
+                noff = off + dbytes;
+                if (noff >= 0x100000L || noff < -0x100000L ||
+                    (noff & 3L)) {
+                    *ref_off = i * 4;
+                    return -1;
+                }
+                w[i] = (ins & 0xFF000000u) |
+                       ((((uint32_t)(noff >> 2)) & 0x7FFFFu) << 5) | rd;
+            }
+            adrp++; /* counts as a fixed pc-rel insn */
+        }
+    }
+    *n_adrp = adrp;
+    return 0;
+}
+
+/* I-cache flush borrowed on the target mm (flush_icache_range is
+ * VA-keyed to current->mm; CTL context borrows via use_mm worker,
+ * same pattern as ksh_map_fn). access_remote_vm alone leaves stale
+ * I-lines (proven by the XOL engine: kfrida.c kf_xol_fn). */
+struct ksh_flush_work {
+    void *mm;
+    unsigned long s, e;
+    int done;
+};
+static int ksh_flush_fn(void *data)
+{
+    struct ksh_flush_work *w = (struct ksh_flush_work *)data;
+    if (!w || !w->mm || !p_use_mm_k || !p_unuse_mm_k || !p_flush_icache_range)
+        goto out;
+    p_use_mm_k(w->mm);
+    p_flush_icache_range(w->s, w->e);
+    p_unuse_mm_k(w->mm);
+out:
+    __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+/* Flush [s,e) I-cache on mm. mm must be held by the caller across
+ * the synchronous worker. Returns 0 on flushed, -1 otherwise. */
+static int ksh_flush_icache(void *mm, unsigned long s, unsigned long e)
+{
+    struct ksh_flush_work work;
+    void *th;
+    unsigned long tries = 20000000UL;
+    if (!mm || !p_kthread_create_on_node || !p_wake_up_process ||
+        !p_kthread_stop || !p_schedule || !p_flush_icache_range)
+        return -1;
+    work.mm = mm;
+    work.s = s;
+    work.e = e;
+    work.done = 0;
+    th = p_kthread_create_on_node(ksh_flush_fn, &work, -1, "kfshade_flush");
+    if (!th || ksh_is_err(th))
+        return -1;
+    p_wake_up_process(th);
+    while (!__atomic_load_n(&work.done, __ATOMIC_ACQUIRE)) {
+        if (!tries--)
+            break;
+        if ((tries & 0xFFUL) == 0)
+            p_schedule();
+        else
+            __asm__ volatile("yield" ::: "memory");
+    }
+    if (!__atomic_load_n(&work.done, __ATOMIC_ACQUIRE))
+        return -1; /* worker leaked; never stop a live one */
+    p_kthread_stop(th);
+    return 0;
 }
 
 static int ksh_arm(pid_t tgid, unsigned long target_page,
@@ -728,6 +946,46 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                     p_put_task_struct(task);
             }
         }
+    } else if (!ksh_strncmp(args, "shade-mmap-near ", 16)) {
+        /* shade-mmap-near <tgid> <hexhint>: mmap one RW page in target
+         * preferring VA near hint (for ±1MB ADR/literal pages). Prints
+         * the VA; caller checks |Q-P| and refuses ADR pages if >1MB. */
+        const char *p = args + 16;
+        long tgid = ksh_strtol(p);
+        uint64_t hint;
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        hint = ksh_strtoull_hex(p);
+        if (tgid <= 0 || !hint || !p_find_get_task_by_vpid ||
+            !p_get_task_mm) {
+            ksh_strncpy(resp, "ERR: usage shade-mmap-near <tgid> <hexhint>\n",
+                        sizeof(resp));
+        } else {
+            void *task = p_find_get_task_by_vpid((int)tgid);
+            if (!task || ksh_is_err(task)) {
+                ksh_strncpy(resp, "ERR: no task\n", sizeof(resp));
+            } else {
+                void *mm = p_get_task_mm(task);
+                if (!mm || ksh_is_err(mm)) {
+                    ksh_strncpy(resp, "ERR: no mm\n", sizeof(resp));
+                } else {
+                    unsigned long a = ksh_map_page_near(task, mm,
+                                                        (unsigned long)hint);
+                    char hbuf[32];
+                    ksh_utoa_hex(a, hbuf);
+                    ksh_strncpy(resp, a ? "OK: mmap " : "ERR: mmap failed ",
+                                sizeof(resp));
+                    ksh_strncat(resp, hbuf, sizeof(resp));
+                    ksh_strncat(resp, "\n", sizeof(resp));
+                    pr_info("[kfshade] shade-mmap-near tgid=%ld hint=0x%llx va=0x%lx\n",
+                            tgid, (unsigned long long)hint, a);
+                    if (p_mmput)
+                        p_mmput(mm);
+                }
+                if (p_put_task_struct)
+                    p_put_task_struct(task);
+            }
+        }
     } else if (!ksh_strncmp(args, "shade-read ", 11)) {
         /* shade-read <tgid> <hexaddr> <len>: hex-dump remote bytes
          * (≤224B per call; loop with offsets for pages). */
@@ -870,21 +1128,61 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                     static unsigned char pg[0x1000];
                     int r = p_access_remote_vm(mm, (unsigned long)src, pg,
                                                0x1000, 0);
-                    int w = -1;
-                    if (r == 0x1000)
+                    int w = -1, fx = -9, n_adrp = 0, ref_off = 0, fl = -1;
+                    if (r == 0x1000 && (src & 0xFFFUL) == 0 &&
+                        (dst & 0xFFFUL) == 0)
+                        /* Pass-3 on the buffer BEFORE it touches Q. */
+                        fx = ksh_fixup_pcrel(pg, (unsigned long)src,
+                                             (unsigned long)dst,
+                                             &n_adrp, &ref_off);
+                    if (r == 0x1000 && fx == 0)
                         w = p_access_remote_vm(mm, (unsigned long)dst, pg,
                                                0x1000, KSH_FOLL_WRITE |
                                                         KSH_FOLL_FORCE);
+                    if (w == 0x1000)
+                        /* H2: make the new bytes fetchable (borrowed
+                         * on target mm inside the worker). */
+                        fl = ksh_flush_icache(mm, (unsigned long)dst,
+                                              (unsigned long)dst + 0x1000);
                     if (p_mmput)
                         p_mmput(mm);
-                    if (r != 0x1000 || w != 0x1000) {
+                    if (r != 0x1000) {
+                        ksh_strncpy(resp, "ERR: copy failed\n",
+                                    sizeof(resp));
+                    } else if ((src & 0xFFFUL) || (dst & 0xFFFUL)) {
+                        ksh_strncpy(resp, "ERR: copy addrs must be page-aligned\n",
+                                    sizeof(resp));
+                    } else if (fx == -1) {
+                        char obuf[32];
+                        ksh_strncpy(resp, "ERR: refuse ADR/literal at +",
+                                    sizeof(resp));
+                        ksh_utoa_hex((uint64_t)ref_off, obuf);
+                        ksh_strncat(resp, obuf, sizeof(resp));
+                        ksh_strncat(resp, " (Q too far)\n", sizeof(resp));
+                    } else if (fx == -2) {
+                        char obuf[32];
+                        ksh_strncpy(resp, "ERR: refuse ADRP out of range at +",
+                                    sizeof(resp));
+                        ksh_utoa_hex((uint64_t)ref_off, obuf);
+                        ksh_strncat(resp, obuf, sizeof(resp));
+                        ksh_strncat(resp, "\n", sizeof(resp));
+                    } else if (w != 0x1000) {
                         ksh_strncpy(resp, "ERR: copy failed\n",
                                     sizeof(resp));
                     } else {
-                        ksh_strncpy(resp, "OK: page copied\n", sizeof(resp));
+                        char nbuf[32];
+                        ksh_strncpy(resp, "OK: page copied (fixup ",
+                                    sizeof(resp));
+                        ksh_utoa_hex((uint64_t)n_adrp, nbuf);
+                        ksh_strncat(resp, nbuf, sizeof(resp));
+                        ksh_strncat(resp, " adrp, icache ",
+                                    sizeof(resp));
+                        ksh_strncat(resp, fl == 0 ? "ok" : "SKIP",
+                                    sizeof(resp));
+                        ksh_strncat(resp, ")\n", sizeof(resp));
                     }
-                    pr_info("[kfshade] shade-copy tgid=%ld r=%d w=%d\n",
-                            tgid, r, w);
+                    pr_info("[kfshade] shade-copy tgid=%ld r=%d w=%d fixup=%d nadpr=%d refoff=0x%x flush=%d\n",
+                            tgid, r, w, fx, n_adrp, ref_off, fl);
                 }
                 if (p_put_task_struct)
                     p_put_task_struct(task);
@@ -967,6 +1265,8 @@ static long kfshade_init(const char *args, const char *event, void *__user r)
     p_unuse_mm_k = (typeof(p_unuse_mm_k))kallsyms_lookup_name("unuse_mm");
     p_schedule = (typeof(p_schedule))kallsyms_lookup_name("schedule");
     p_vm_mmap = (typeof(p_vm_mmap))kallsyms_lookup_name("vm_mmap");
+    p_flush_icache_range =
+        (typeof(p_flush_icache_range))kallsyms_lookup_name("flush_icache_range");
     p_apply_to_page_range =
         (typeof(p_apply_to_page_range))kallsyms_lookup_name("apply_to_page_range");
     p_do_mem_abort_addr = (void *)kallsyms_lookup_name("do_mem_abort");
