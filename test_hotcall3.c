@@ -22,7 +22,7 @@ int main(void)
         printf("mmap failed\n");
         return 1;
     }
-    P[0] = 0x94004000u; /* bl 0x7000010000 (off 0x10000, cross-page) */
+    P[0] = 0x94003FFFu; /* bl H+0: tgt=(P+4)+(0x3FFF<<2)=0x7000010000 */
     P[1] = 0xD65F03C0u; /* ret */
     H[0] = 0x52800840u; /* mov w0, #0x42 */
     H[1] = 0xD65F03C0u; /* ret */
