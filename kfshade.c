@@ -1552,6 +1552,7 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                                                 &nbr, &ncc);
                     }
                     if (fx == 0 && br == 0) {
+                        int fl1 = -99, fl2 = -99;
                         w1 = p_access_remote_vm(mm, (unsigned long)dst,
                                                 pg, 0x1000,
                                                 KSH_FOLL_WRITE |
@@ -1563,11 +1564,13 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                                                 KSH_FOLL_TOUCH |
                                                 KSH_FOLL_FORCE);
                         if (w1 == 0x1000)
-                            ksh_flush_icache(mm, (unsigned long)dst,
-                                             (unsigned long)dst + 0x1000);
+                            fl1 = ksh_flush_icache(mm, (unsigned long)dst,
+                                                   (unsigned long)dst + 0x1000);
                         if (w2 == 0x1000)
-                            ksh_flush_icache(mm, (unsigned long)aux,
-                                             (unsigned long)aux + 0x1000);
+                            fl2 = ksh_flush_icache(mm, (unsigned long)aux,
+                                                   (unsigned long)aux + 0x1000);
+                        pr_info("[kfshade] copy-tramp tgid=%ld flush1=%d flush2=%d\n",
+                                tgid, fl1, fl2);
                     }
                     if (p_mmput)
                         p_mmput(mm);
