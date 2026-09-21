@@ -1218,10 +1218,18 @@ static void kf_die_on(void)
 }
 static void kf_die_off(void)
 {
-    if (!die_nb_on || !p_unregister_die_notifier)
+    /* Test-and-clear FIRST: a concurrent detach/exit must not double-
+     * unregister (chain corruption) nor double-pay synchronize_rcu.
+     * CAS keeps this LL/SC (loadable: no outline-atomics libcalls). */
+    int expect = 1;
+    if (!p_unregister_die_notifier) {
+        die_nb_on = 0;
+        return;
+    }
+    if (!__atomic_compare_exchange_n(&die_nb_on, &expect, 0, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
         return;
     p_unregister_die_notifier(&g_die_nb);
-    die_nb_on = 0;
 }
 static int kf_die_callback(struct kf_notifier_block *nb, unsigned long val,
                             void *data)
@@ -2024,7 +2032,6 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
                     hw_clear_all_rules();
                     perf_clear_all();
                     remove_all_syscall_hooks();
-                    kf_die_off();
                     if (g_target_mm && p_mmput)
                         p_mmput(g_target_mm);
                     g_target_mm = 0;
@@ -2055,7 +2062,6 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
             k_strncat(resp, nbuf, sizeof(resp));
             k_strncat(resp, "\n", sizeof(resp));
             pr_info("[kfrida] attached to TGID %d (requested %ld)\n", (int)real, pid);
-            kf_die_on();
             }
         }
     } else if (!k_strcmp(args, "detach")) {
@@ -2067,7 +2073,6 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
         perf_clear_all();
         dbg_hook_remove();
         remove_all_syscall_hooks();
-        kf_die_off();
         /* L4: MDSCR was enabled system-wide by the first hook_hw; detach
          * leaves no users, so restore now (not only at unload). */
         kf_mdscr_restore_all();
@@ -2082,6 +2087,23 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
         k_strncat(resp, nbuf, sizeof(resp));
         k_strncat(resp, "\n", sizeof(resp));
         pr_info("[kfrida] detached from process\n");
+    } else if (!k_strncmp(args, "die_watch", 9)) {
+        /* Death-watch is OPT-IN (default off): unregister implies
+         * synchronize_rcu, which wedges for minutes on sick hardware
+         * (caught live in _synchronize_rcu_expedited). "die_watch 1"
+         * enables, "die_watch 0" disables (may stall), bare
+         * "die_watch" reports state. */
+        const char *p = args + 9;
+        while (*p == ' ') p++;
+        if (*p == '1') {
+            kf_die_on();
+            k_strncpy(resp, die_nb_on ? "OK: die_watch on\n" : "ERR: die_watch unavailable\n", sizeof(resp));
+        } else if (*p == '0') {
+            kf_die_off();
+            k_strncpy(resp, "OK: die_watch off\n", sizeof(resp));
+        } else {
+            k_strncpy(resp, die_nb_on ? "die_watch: on\n" : "die_watch: off\n", sizeof(resp));
+        }
     } else if (!k_strncmp(args, "hook_sc ", 8)) {
         long nr = k_strtol(args + 8);
         /* arm64 Linux has ~450 syscalls; reject garbage that would make
