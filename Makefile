@@ -13,7 +13,7 @@ ANDROID_CC ?= $(NDK_BIN)/aarch64-linux-android33-clang
 INCLUDE_DIRS := . include patch/include linux/include linux/arch/arm64/include linux/tools/arch/arm64/include
 INCLUDE_FLAGS := $(foreach dir,$(INCLUDE_DIRS),-I$(KP_DIR)/kernel/$(dir))
 
-KPM_CFLAGS := -O2 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-common -mgeneral-regs-only -fno-builtin
+KPM_CFLAGS := -O2 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-common -mgeneral-regs-only -fno-builtin -mno-outline-atomics
 
 all: kfrida.kpm test_target kfrida_cli arm64_bins
 
