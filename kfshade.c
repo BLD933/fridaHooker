@@ -721,6 +721,24 @@ static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
     return 0;
 }
 
+/* Clear UXN on an aux page (trampolines, XOL-style scratch) WITHOUT
+ * creating a redirect rule. One-way; the page stays executable until
+ * unmapped. Needed because fresh anon RW pages fault on fetch. */
+static int ksh_make_exec(void *mm, unsigned long page)
+{
+    uint64_t pte;
+    if (!mm || !p_apply_to_page_range)
+        return -1;
+    page &= ~0xFFFUL;
+    pte = ksh_pte_read(mm, page);
+    if (!(pte & KSH_PTE_VALID))
+        return -2;
+    if (ksh_pte_write(mm, page, pte & ~KSH_PTE_UXN))
+        return -3;
+    ksh_tlb_flush_all();
+    return 0;
+}
+
 /* ---- Pass-3: pc-relative fixup + refuse (killer-B fix).
  *
  * A Q copy executes at a different VA than P. Register-offset loads,
@@ -1133,6 +1151,37 @@ static long kfshade_control0(const char *args, char *__user out_msg,
     } else if (!ksh_strncmp(args, "shade-reap", 11)) {
         /* shade-reap: drop slots whose owner task/mm is gone */
         ksh_reap(resp, sizeof(resp));
+    } else if (!ksh_strncmp(args, "shade-exec ", 11)) {
+        /* shade-exec <tgid> <hexpage>: clear UXN on an aux page (e.g.
+         * trampoline Q2) with no redirect rule. One-way. */
+        const char *p = args + 11;
+        long tgid = ksh_parse_tgid(p);
+        uint64_t page;
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        page = ksh_strtoull_hex(p);
+        if (tgid <= 0 || !page || (page & 0xFFFUL) ||
+            !p_find_get_task_by_vpid || !p_get_task_mm) {
+            ksh_strncpy(resp, "ERR: usage shade-exec <tgid> <hexpage>\n",
+                        sizeof(resp));
+        } else {
+            void *task = p_find_get_task_by_vpid((int)tgid);
+            if (!task || ksh_is_err(task)) {
+                ksh_strncpy(resp, "ERR: no task\n", sizeof(resp));
+            } else {
+                void *mm = p_get_task_mm(task);
+                int rc = -1;
+                if (mm && !ksh_is_err(mm)) {
+                    rc = ksh_make_exec(mm, (unsigned long)page);
+                    if (p_mmput)
+                        p_mmput(mm);
+                }
+                if (p_put_task_struct)
+                    p_put_task_struct(task);
+                ksh_strncpy(resp, rc == 0 ? "OK: exec set\n" : "ERR: exec failed\n",
+                            sizeof(resp));
+            }
+        }
     } else if (!ksh_strncmp(args, "shade-mmap ", 11)) {
         /* shade-mmap <tgid>: mmap one RW page in target, print VA */
         long tgid = ksh_parse_tgid(args + 11);
