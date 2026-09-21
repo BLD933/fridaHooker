@@ -1686,14 +1686,18 @@ static long kfshade_init(const char *args, const char *event, void *__user r)
     p_vm_mmap = (typeof(p_vm_mmap))kallsyms_lookup_name("vm_mmap");
     p_flush_icache_range =
         (typeof(p_flush_icache_range))kallsyms_lookup_name("flush_icache_range");
-    if (!p_flush_icache_range)
-        p_flush_icache_range = (typeof(p_flush_icache_range))
-            kallsyms_lookup_name("__flush_icache_range");
+    pr_info("[kfshade] resolve try flush_icache_range=%p\n",
+            p_flush_icache_range);
     if (!p_flush_icache_range)
         p_flush_icache_range = (typeof(p_flush_icache_range))
             kallsyms_lookup_name("flush_icache_user_range");
-    pr_info("[kfshade] resolve flush_icache_range=%p use_mm=%p schedule=%p\n",
-            p_flush_icache_range, p_use_mm_k, p_schedule);
+    pr_info("[kfshade] resolve try flush_icache_user_range=%p\n",
+            p_flush_icache_range);
+    if (!p_flush_icache_range)
+        p_flush_icache_range = (typeof(p_flush_icache_range))
+            kallsyms_lookup_name("__flush_icache_range");
+    pr_info("[kfshade] resolve try __flush_icache_range=%p\n",
+            p_flush_icache_range);
     p_apply_to_page_range =
         (typeof(p_apply_to_page_range))kallsyms_lookup_name("apply_to_page_range");
     p_do_mem_abort_addr = (void *)kallsyms_lookup_name("do_mem_abort");
