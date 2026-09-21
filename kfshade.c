@@ -715,7 +715,7 @@ static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
             long nm = dp;
             uint32_t nu;
             long so = (long)slot - (long)(qpc + 4); /* hop b PC = qpc+4 */
-            long bo = (long)qnext - (long)(slot + 24 + 4); /* tail b PC */
+            long bo = (long)qnext - (long)(slot + 24); /* tail b at slot+20, PC=slot+24 */
             if (so >= 0x8000000L || so < -0x8000000L)
                 return -2;
             if (nm >= 0x100000L || nm < -0x100000L)
