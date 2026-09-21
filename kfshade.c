@@ -150,6 +150,7 @@ static unsigned long (*p_vm_mmap)(void *file, unsigned long addr,
 static void (*p_flush_icache_range)(unsigned long start,
                                     unsigned long end) = 0;
 #define KSH_FOLL_WRITE 0x01u
+#define KSH_FOLL_TOUCH 0x02u
 #define KSH_FOLL_FORCE 0x10u
 #define KSH_PROT_RW 0x3u
 #define KSH_MAP_ANON 0x20u
@@ -513,9 +514,9 @@ static int ksh_map_near_fn(void *data)
     if (!w || !w->mm || !p_use_mm_k || !p_unuse_mm_k || !p_vm_mmap)
         goto out;
     p_use_mm_k(w->mm);
-    /* Swipe FIXED_NOREPLACE outward from hint: exact placement or
-     * nothing per attempt; ±1MB keeps ADR/literals fixable. */
-    for (k = 1; k <= 256; k++) {
+    /* k=0: the exact hint (gap planting). k>=1: swipe outward.
+     * FIXED_NOREPLACE gives exact placement or nothing per attempt. */
+    for (k = 0; k <= 256; k++) {
         unsigned long cand = w->hint + (unsigned long)k * 0x1000UL;
         a = p_vm_mmap(0, cand, w->len, KSH_PROT_RW,
                       KSH_MAP_PRIVATE | KSH_MAP_ANON |
@@ -660,6 +661,31 @@ static int ksh_fixup_pcrel(unsigned char *pg, unsigned long src_page,
     }
     *n_adrp = adrp;
     return 0;
+}
+
+/* Report-only sweep: count adrp / adr+literal without modifying.
+ * Lets the operator pick shadowable pages (clean or adrp-only with
+ * Q in range) before spending slots. */
+static void ksh_scan_pcrel(unsigned char *pg, int *n_adrp, int *n_near)
+{
+    uint32_t *w = (uint32_t *)pg;
+    int i, a = 0, n = 0;
+    for (i = 0; i < 1024; i++) {
+        uint32_t ins = w[i];
+        if ((ins & 0x9F000000u) == 0x90000000u)
+            a++;
+        else if ((ins & 0x9F000000u) == 0x10000000u ||
+                 (ins & 0xFF000000u) == 0x58000000u ||
+                 (ins & 0xFF000000u) == 0x18000000u ||
+                 (ins & 0xFF000000u) == 0x98000000u ||
+                 (ins & 0xFF000000u) == 0xD8000000u ||
+                 (ins & 0xFF000000u) == 0x1C000000u ||
+                 (ins & 0xFF000000u) == 0x5C000000u ||
+                 (ins & 0xFF000000u) == 0x9C000000u)
+            n++;
+    }
+    *n_adrp = a;
+    *n_near = n;
 }
 
 /* I-cache flush borrowed on the target mm (flush_icache_range is
@@ -880,6 +906,53 @@ static int ksh_unarm(unsigned long target_page, char *resp, int rlen)
     return -1;
 }
 
+/* Reap slots whose owner is gone (task dead or pid recycled to a
+ * different mm). Dead tables need no PTE restore; just drop the pin.
+ * Frees slots for reuse; run before a fresh arming session. */
+static int ksh_reap(char *resp, int rlen)
+{
+    int i, n = 0;
+    char nbuf[32];
+    if (!p_find_get_task_by_vpid || !p_get_task_mm)
+        return -1;
+    for (i = 0; i < KSH_MAX_SLOTS; i++) {
+        struct ksh_slot *s = &g_slots[i];
+        void *task = 0, *mm = 0;
+        int dead;
+        if (!s->active)
+            continue;
+        task = p_find_get_task_by_vpid((int)s->tgid);
+        if (task && !ksh_is_err(task)) {
+            mm = p_get_task_mm(task);
+            if (mm && !ksh_is_err(mm) && mm == s->mm) {
+                /* owner alive: keep */
+                if (p_mmput)
+                    p_mmput(mm);
+                if (p_put_task_struct)
+                    p_put_task_struct(task);
+                continue;
+            }
+            if (mm && !ksh_is_err(mm) && p_mmput)
+                p_mmput(mm);
+            if (p_put_task_struct)
+                p_put_task_struct(task);
+        }
+        dead = 1;
+        (void)dead;
+        if (s->mm && p_mmput)
+            p_mmput(s->mm);
+        s->active = 0;
+        s->mm = 0;
+        n++;
+        pr_info("[kfshade] reaped slot=%d ex-tgid=%d\n", i, (int)s->tgid);
+    }
+    ksh_strncpy(resp, "OK: reaped ", rlen);
+    ksh_utoa_hex((uint64_t)n, nbuf);
+    ksh_strncat(resp, nbuf, rlen);
+    ksh_strncat(resp, " slots\n", rlen);
+    return 0;
+}
+
 static long kfshade_control0(const char *args, char *__user out_msg,
                              int outlen)
 {
@@ -916,6 +989,9 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                         sizeof(resp));
         else
             ksh_unarm((unsigned long)tpage, resp, sizeof(resp));
+    } else if (!ksh_strncmp(args, "shade-reap", 11)) {
+        /* shade-reap: drop slots whose owner task/mm is gone */
+        ksh_reap(resp, sizeof(resp));
     } else if (!ksh_strncmp(args, "shade-mmap ", 11)) {
         /* shade-mmap <tgid>: mmap one RW page in target, print VA */
         long tgid = ksh_strtol(args + 11);
@@ -1138,6 +1214,7 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                     if (r == 0x1000 && fx == 0)
                         w = p_access_remote_vm(mm, (unsigned long)dst, pg,
                                                0x1000, KSH_FOLL_WRITE |
+                                                        KSH_FOLL_TOUCH |
                                                         KSH_FOLL_FORCE);
                     if (w == 0x1000)
                         /* H2: make the new bytes fetchable (borrowed
@@ -1183,6 +1260,53 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                     }
                     pr_info("[kfshade] shade-copy tgid=%ld r=%d w=%d fixup=%d nadpr=%d refoff=0x%x flush=%d\n",
                             tgid, r, w, fx, n_adrp, ref_off, fl);
+                }
+                if (p_put_task_struct)
+                    p_put_task_struct(task);
+            }
+        }
+    } else if (!ksh_strncmp(args, "shade-scan ", 11)) {
+        /* shade-scan <tgid> <hexpage>: report adrp/adr+lit counts so the
+         * operator picks shadowable pages before spending slots. */
+        const char *p = args + 11;
+        long tgid = ksh_strtol(p);
+        uint64_t page;
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        page = ksh_strtoull_hex(p);
+        if (tgid <= 0 || !page || (page & 0xFFFUL) ||
+            !p_find_get_task_by_vpid || !p_get_task_mm ||
+            !p_access_remote_vm) {
+            ksh_strncpy(resp, "ERR: usage shade-scan <tgid> <hexpage>\n",
+                        sizeof(resp));
+        } else {
+            void *task = p_find_get_task_by_vpid((int)tgid);
+            if (!task || ksh_is_err(task)) {
+                ksh_strncpy(resp, "ERR: no task\n", sizeof(resp));
+            } else {
+                void *mm = p_get_task_mm(task);
+                if (!mm || ksh_is_err(mm)) {
+                    ksh_strncpy(resp, "ERR: no mm\n", sizeof(resp));
+                } else {
+                    static unsigned char pg[0x1000];
+                    int r = p_access_remote_vm(mm, (unsigned long)page,
+                                               pg, 0x1000, 0);
+                    int na = 0, nn = 0;
+                    char abuf[32], nbuf[32];
+                    if (r == 0x1000)
+                        ksh_scan_pcrel(pg, &na, &nn);
+                    ksh_strncpy(resp, r == 0x1000 ? "OK: adrp=" : "ERR: read failed ",
+                                sizeof(resp));
+                    if (r == 0x1000) {
+                        ksh_utoa_hex((uint64_t)na, abuf);
+                        ksh_utoa_hex((uint64_t)nn, nbuf);
+                        ksh_strncat(resp, abuf, sizeof(resp));
+                        ksh_strncat(resp, " near=", sizeof(resp));
+                        ksh_strncat(resp, nbuf, sizeof(resp));
+                        ksh_strncat(resp, "\n", sizeof(resp));
+                    }
+                    if (p_mmput)
+                        p_mmput(mm);
                 }
                 if (p_put_task_struct)
                     p_put_task_struct(task);
@@ -1267,6 +1391,14 @@ static long kfshade_init(const char *args, const char *event, void *__user r)
     p_vm_mmap = (typeof(p_vm_mmap))kallsyms_lookup_name("vm_mmap");
     p_flush_icache_range =
         (typeof(p_flush_icache_range))kallsyms_lookup_name("flush_icache_range");
+    if (!p_flush_icache_range)
+        p_flush_icache_range = (typeof(p_flush_icache_range))
+            kallsyms_lookup_name("__flush_icache_range");
+    if (!p_flush_icache_range)
+        p_flush_icache_range = (typeof(p_flush_icache_range))
+            kallsyms_lookup_name("flush_icache_user_range");
+    pr_info("[kfshade] resolve flush_icache_range=%p use_mm=%p schedule=%p\n",
+            p_flush_icache_range, p_use_mm_k, p_schedule);
     p_apply_to_page_range =
         (typeof(p_apply_to_page_range))kallsyms_lookup_name("apply_to_page_range");
     p_do_mem_abort_addr = (void *)kallsyms_lookup_name("do_mem_abort");
