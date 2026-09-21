@@ -661,16 +661,20 @@ static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
         }
         if (tgt >= src_p && tgt < src_p + 0x1000UL)
             continue; /* intra-page: safe as-is */
-        if (nslots * 24 + 24 > 4096)
+        if (nslots * 32 + 32 > 4096)
             return -2;
-        /* Uniform 24B stride (6 words): B uses words 0-2 (+3 nop),
-         * BL uses all 6 (lr saved across the call), cond uses word 0. */
+        /* Uniform 32B stride (8 words). LR PROTOCOL (the whole game):
+         * the Q1->slot hop is ALWAYS `b` (never `bl`), so the caller's
+         * return address (lr at redirect time) survives the entire chain.
+         * B slot: adrp/add/br (ends inside T, no return).
+         * BL slot: str lr; adrp/add; blr; ldr lr; b Q1next (resume Q1
+         *   AFTER the rewritten branch with lr intact).
+         * cond slot: b T. */
         if (cls == 1 && !is_bl) {
-            /* 12B slot: adrp x16,Tpage; add x16,x16,#lo12; br x16.
-             * B carries no return address: safe. */
+            /* B slot ends inside T: lr never touched. */
             unsigned long tpage = tgt & ~0xFFFUL;
             unsigned int lo12 = (unsigned int)(tgt & 0xFFFUL);
-            unsigned long slot = q2 + (unsigned long)nslots * 24;
+            unsigned long slot = q2 + (unsigned long)nslots * 32;
             long dp = ((long)tpage - (long)(slot & ~0xFFFUL)) >> 12;
             long nm = dp; /* T expressed from slot page; imm was 0-based */
             uint32_t nu;
@@ -682,50 +686,61 @@ static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
             if (nm >= 0x100000L || nm < -0x100000L)
                 return -2;
             nu = (uint32_t)(nm & 0x1FFFFFL);
-            /* B keeps lr intact (b, not bl). */
+            /* B hop preserves lr (b, never bl). */
             w[i] = 0x14000000u | ((((uint32_t)(so >> 2)) & 0x3FFFFFFu));
-            t[nslots * 6 + 0] = 0x90000000u | ((nu & 3u) << 29) |
+            t[nslots * 8 + 0] = 0x90000000u | ((nu & 3u) << 29) |
                                 (((nu >> 2) & 0x7FFFFu) << 5) | 16u;
-            t[nslots * 6 + 1] = 0x91000000u | ((uint32_t)lo12 << 10) |
+            t[nslots * 8 + 1] = 0x91000000u | ((uint32_t)lo12 << 10) |
                                 (16u << 5) | 16u;
-            t[nslots * 6 + 2] = 0xD61F0200u; /* br x16 */
-            t[nslots * 6 + 3] = 0xD503201Fu; /* nop */
-            t[nslots * 6 + 4] = 0xD503201Fu; /* nop */
-            t[nslots * 6 + 5] = 0xD503201Fu; /* nop */
+            t[nslots * 8 + 2] = 0xD61F0200u; /* br x16 */
+            t[nslots * 8 + 3] = 0xD503201Fu; /* nop */
+            t[nslots * 8 + 4] = 0xD503201Fu; /* nop */
+            t[nslots * 8 + 5] = 0xD503201Fu; /* nop */
+            t[nslots * 8 + 6] = 0xD503201Fu; /* nop */
+            t[nslots * 8 + 7] = 0xD503201Fu; /* nop */
             nslots++;
             nbr++;
         } else if (cls == 1) {
-            /* 24B linked slot for BL: lr is OURS (Q1+4) on entry but the
-             * blr below would clobber it, stranding the callee's ret.
-             * Spill lr, call, restore, ret to Q1+4:
+            /* 28B linked slot for BL (stride 32):
              *   str x30,[sp,#-16]!; adrp x16,Tpage; add x16,x16,#lo;
-             *   blr x16; ldr x30,[sp],#16; ret */
+             *   blr x16; ldr x30,[sp],#16; b Q1next; nop
+             * Q1next = qpc+4 (the insn after the rewritten BL). lr is
+             * the CALLER's (M+4) on entry (hop was `b`) and still is at
+             * Q1next: the chain returns to main through Q1's own rets. */
             unsigned long tpage = tgt & ~0xFFFUL;
             unsigned int lo12 = (unsigned int)(tgt & 0xFFFUL);
-            unsigned long slot = q2 + (unsigned long)nslots * 24;
+            unsigned long slot = q2 + (unsigned long)nslots * 32;
+            unsigned long qnext = qpc + 4;
             long dp = ((long)tpage - (long)(slot & ~0xFFFUL)) >> 12;
             long nm = dp;
             uint32_t nu;
-            long so = (long)slot - (long)(qpc + 4); /* bl PC = qpc+4 */
+            long so = (long)slot - (long)(qpc + 4); /* hop b PC = qpc+4 */
+            long bo = (long)qnext - (long)(slot + 24 + 4); /* tail b PC */
             if (so >= 0x8000000L || so < -0x8000000L)
                 return -2;
             if (nm >= 0x100000L || nm < -0x100000L)
                 return -2;
+            if (bo >= 0x8000000L || bo < -0x8000000L)
+                return -2;
             nu = (uint32_t)(nm & 0x1FFFFFL);
-            w[i] = 0x94000000u | ((((uint32_t)(so >> 2)) & 0x3FFFFFFu));
-            t[nslots * 6 + 0] = 0xF81F0FFEu; /* str x30,[sp,#-16]! */
-            t[nslots * 6 + 1] = 0x90000000u | ((nu & 3u) << 29) |
+            w[i] = 0x14000000u | ((((uint32_t)(so >> 2)) & 0x3FFFFFFu));
+            t[nslots * 8 + 0] = 0xF81F0FFEu; /* str x30,[sp,#-16]! */
+            t[nslots * 8 + 1] = 0x90000000u | ((nu & 3u) << 29) |
                                 (((nu >> 2) & 0x7FFFFu) << 5) | 16u;
-            t[nslots * 6 + 2] = 0x91000000u | ((uint32_t)lo12 << 10) |
+            t[nslots * 8 + 2] = 0x91000000u | ((uint32_t)lo12 << 10) |
                                 (16u << 5) | 16u;
-            t[nslots * 6 + 3] = 0xD63F0200u; /* blr x16 */
-            t[nslots * 6 + 4] = 0xF84107FEu; /* ldr x30,[sp],#16 */
-            t[nslots * 6 + 5] = 0xD65F03C0u; /* ret -> Q1+4 */
+            t[nslots * 8 + 3] = 0xD63F0200u; /* blr x16 */
+            t[nslots * 8 + 4] = 0xF84107FEu; /* ldr x30,[sp],#16 */
+            t[nslots * 8 + 5] = 0x14000000u |
+                                ((((uint32_t)(bo >> 2)) & 0x3FFFFFFu));
+            t[nslots * 8 + 6] = 0xD503201Fu; /* nop */
+            t[nslots * 8 + 7] = 0xD503201Fu; /* nop */
             nslots++;
             nbr++;
         } else {
-            /* 4B slot: b T. Retarget cond to slot (±1MB). */
-            unsigned long slot = q2 + (unsigned long)nslots * 24;
+            /* 4B slot: b T. Retarget cond to slot (±1MB). Hop is `b`:
+             * lr untouched, depth-safe. */
+            unsigned long slot = q2 + (unsigned long)nslots * 32;
             long so = (long)slot - (long)(qpc + 4); /* cond PC = qpc+4 */
             long to = (long)tgt - (long)(slot + 4); /* slot-b PC = slot+4 */
             uint32_t ccw;
@@ -744,13 +759,15 @@ static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
                 ccw = (ins & 0xFFF0001Fu) | (imm << 5);
             }
             w[i] = ccw;
-            t[nslots * 6 + 0] = 0x14000000u |
+            t[nslots * 8 + 0] = 0x14000000u |
                                 ((((uint32_t)(to >> 2)) & 0x3FFFFFFu));
-            t[nslots * 6 + 1] = 0xD503201Fu; /* nop */
-            t[nslots * 6 + 2] = 0xD503201Fu; /* nop */
-            t[nslots * 6 + 3] = 0xD503201Fu; /* nop */
-            t[nslots * 6 + 4] = 0xD503201Fu; /* nop */
-            t[nslots * 6 + 5] = 0xD503201Fu; /* nop */
+            t[nslots * 8 + 1] = 0xD503201Fu; /* nop */
+            t[nslots * 8 + 2] = 0xD503201Fu; /* nop */
+            t[nslots * 8 + 3] = 0xD503201Fu; /* nop */
+            t[nslots * 8 + 4] = 0xD503201Fu; /* nop */
+            t[nslots * 8 + 5] = 0xD503201Fu; /* nop */
+            t[nslots * 8 + 6] = 0xD503201Fu; /* nop */
+            t[nslots * 8 + 7] = 0xD503201Fu; /* nop */
             nslots++;
             ncc++;
         }
