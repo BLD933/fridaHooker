@@ -1201,6 +1201,8 @@ static int (*p_unregister_die_notifier)(void *nb) = 0;
 #define KF_NOTIFY_OK 1
 static struct kf_notifier_block g_die_nb;
 static int die_nb_on = 0;
+static int kf_die_callback(struct kf_notifier_block *nb, unsigned long val,
+                           void *data);
 /* Lazy die-watch: registered at attach, unregistered at detach (both
  * sleepable CTL). Kept out of load/unload so unload never pays
  * synchronize_rcu. */
