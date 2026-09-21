@@ -625,35 +625,35 @@ static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
             off = (long)((ins & 0x3FFFFFFu) << 2);
             if (off & 0x8000000L)
                 off -= 0x10000000L;
-            tgt = (unsigned long)((long)pc + 4 + off);
+            tgt = (unsigned long)((long)pc + off);
             is_b = 1;
             cls = 1;
         } else if ((ins & 0xFC000000u) == 0x94000000u) { /* BL */
             off = (long)((ins & 0x3FFFFFFu) << 2);
             if (off & 0x8000000L)
                 off -= 0x10000000L;
-            tgt = (unsigned long)((long)pc + 4 + off);
+            tgt = (unsigned long)((long)pc + off);
             is_bl = 1;
             cls = 1;
         } else if ((ins & 0xFF000010u) == 0x54000000u) { /* B.cond */
             long o = (long)(((ins >> 5) & 0x7FFFFu) << 2);
             if (o & 0x100000L)
                 o -= 0x200000L;
-            tgt = (unsigned long)((long)pc + 4 + o);
+            tgt = (unsigned long)((long)pc + o);
             is_cc = 1;
             cls = 2;
         } else if ((ins & 0x7F000000u) == 0x34000000u) { /* CBZ/CBNZ */
             long o = (long)(((ins >> 5) & 0x7FFFFu) << 2);
             if (o & 0x100000L)
                 o -= 0x200000L;
-            tgt = (unsigned long)((long)pc + 4 + o);
+            tgt = (unsigned long)((long)pc + o);
             is_cc = 1;
             cls = 3;
         } else if ((ins & 0x7F000000u) == 0x36000000u) { /* TBZ/TBNZ */
             long o = (long)(((ins >> 5) & 0x3FFFu) << 2);
             if (o & 0x8000L)
                 o -= 0x10000L;
-            tgt = (unsigned long)((long)pc + 4 + o);
+            tgt = (unsigned long)((long)pc + o);
             is_cc = 1;
             cls = 4;
         } else {
@@ -678,7 +678,7 @@ static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
             long dp = ((long)tpage - (long)(slot & ~0xFFFUL)) >> 12;
             long nm = dp; /* T expressed from slot page; imm was 0-based */
             uint32_t nu;
-            long so = (long)slot - (long)(qpc + 4); /* b PC = qpc+4 */
+            long so = (long)slot - (long)qpc; /* AArch64 B target = insn addr + off (no +4) */
             /* NOTE: adrp imm here is absolute-from-slot, not adjusted
              * from an original: nm = (Tpage - slotpage) pages. */
             if (so >= 0x8000000L || so < -0x8000000L)
@@ -714,8 +714,8 @@ static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
             long dp = ((long)tpage - (long)(slot & ~0xFFFUL)) >> 12;
             long nm = dp;
             uint32_t nu;
-            long so = (long)slot - (long)(qpc + 4); /* hop b PC = qpc+4 */
-            long bo = (long)qnext - (long)(slot + 24); /* tail b at slot+20, PC=slot+24 */
+            long so = (long)slot - (long)qpc; /* hop b: target = insn addr + off */
+            long bo = (long)qnext - (long)(slot + 20); /* tail b sits at slot+20 */
             if (so >= 0x8000000L || so < -0x8000000L)
                 return -2;
             if (nm >= 0x100000L || nm < -0x100000L)
@@ -739,10 +739,10 @@ static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
             nbr++;
         } else {
             /* 4B slot: b T. Retarget cond to slot (±1MB). Hop is `b`:
-             * lr untouched, depth-safe. */
+             * lr untouched, depth-safe. AArch64: target = insn addr + off. */
             unsigned long slot = q2 + (unsigned long)nslots * 32;
-            long so = (long)slot - (long)(qpc + 4); /* cond PC = qpc+4 */
-            long to = (long)tgt - (long)(slot + 4); /* slot-b PC = slot+4 */
+            long so = (long)slot - (long)qpc;
+            long to = (long)tgt - (long)slot; /* slot-b sits at slot */
             uint32_t ccw;
             if (so >= 0x100000L || so < -0x100000L)
                 return -2;
