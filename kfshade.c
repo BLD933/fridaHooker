@@ -82,6 +82,18 @@ static long ksh_strtol(const char *s)
     }
     return neg ? -v : v;
 }
+/* Strict tgid parse: the token must be non-empty digits. Prevents
+ * empty/missing args from resolving to a neighboring number (e.g.
+ * "shade-mmap  4096" must NOT attach to pid 4096). Returns tgid or -1. */
+static long ksh_parse_tgid(const char *s)
+{
+    long v;
+    while (*s == ' ') s++;
+    if (*s < '0' || *s > '9')
+        return -1;
+    v = ksh_strtol(s);
+    return v > 0 ? v : -1;
+}
 static uint64_t ksh_strtoull_hex(const char *s)
 {
     uint64_t v = 0;
@@ -515,8 +527,10 @@ static int ksh_map_near_fn(void *data)
         goto out;
     p_use_mm_k(w->mm);
     /* k=0: the exact hint (gap planting). k>=1: swipe outward.
-     * FIXED_NOREPLACE gives exact placement or nothing per attempt. */
-    for (k = 0; k <= 256; k++) {
+     * FIXED_NOREPLACE gives exact placement or nothing per attempt.
+     * ±2048 pages (±8MB): top-down mmap zones are densely packed up
+     * close; the free frontier is usually a few MB out. */
+    for (k = 0; k <= 2048; k++) {
         unsigned long cand = w->hint + (unsigned long)k * 0x1000UL;
         a = p_vm_mmap(0, cand, w->len, KSH_PROT_RW,
                       KSH_MAP_PRIVATE | KSH_MAP_ANON |
@@ -579,11 +593,138 @@ static unsigned long ksh_map_page_near(void *task, void *mm,
     }
 }
 
+/* ---- Pass-4: cross-page branch trampolines (killer-C fix).
+ *
+ * B/BL are offset-based: safe INTRA-page, but a branch whose target
+ * lies OUTSIDE the page mirrors into the void from Q (Q+off instead
+ * of P+off). Same for far B.cond/CBZ/TBZ. Fix: rewrite far branches
+ * in Q1 to bounce through trampolines in an adjacent aux page Q2:
+ *  - far B/BL -> bl Q2slot; slot: adrp x16,Tpage; add x16,x16,#lo12;
+ *    br/blr x16 (12B). Preserves link semantics (blr sets lr).
+ *  - far B.cond/CBZ/TBZ -> same cond to Q2slot; slot: b T (4B).
+ *    Taken-path bounces to the true target; fall-through stays in Q1.
+ * Returns 0 with counts, -2 no room in Q2. buf2 must be zeroed.
+ * src_p is the ORIGINAL page VA (branch targets are decoded from it);
+ * q1 is where the rewritten copy executes (bl offsets computed to it). */
+static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
+                              unsigned long q1,
+                              unsigned char *b2, unsigned long q2,
+                              int *n_br, int *n_cc)
+{
+    uint32_t *w = (uint32_t *)b1;
+    uint32_t *t = (uint32_t *)b2;
+    int i, nslots = 0, nbr = 0, ncc = 0;
+    for (i = 0; i < 1024; i++) {
+        uint32_t ins = w[i];
+        unsigned long pc = src_p + (unsigned long)i * 4; /* ORIGIN */
+        unsigned long qpc = q1 + (unsigned long)i * 4; /* rewrite site */
+        long off = 0;
+        unsigned long tgt = 0;
+        int is_bl = 0, is_b = 0, is_cc = 0, cls = 0;
+        if ((ins & 0xFC000000u) == 0x14000000u) { /* B */
+            off = (long)((ins & 0x3FFFFFFu) << 2);
+            if (off & 0x8000000L)
+                off -= 0x10000000L;
+            tgt = (unsigned long)((long)pc + off);
+            is_b = 1;
+            cls = 1;
+        } else if ((ins & 0xFC000000u) == 0x94000000u) { /* BL */
+            off = (long)((ins & 0x3FFFFFFu) << 2);
+            if (off & 0x8000000L)
+                off -= 0x10000000L;
+            tgt = (unsigned long)((long)pc + off);
+            is_bl = 1;
+            cls = 1;
+        } else if ((ins & 0xFF000010u) == 0x54000000u) { /* B.cond */
+            long o = (long)(((ins >> 5) & 0x7FFFFu) << 2);
+            if (o & 0x100000L)
+                o -= 0x200000L;
+            tgt = (unsigned long)((long)pc + o);
+            is_cc = 1;
+            cls = 2;
+        } else if ((ins & 0x7F000000u) == 0x34000000u) { /* CBZ/CBNZ */
+            long o = (long)(((ins >> 5) & 0x7FFFFu) << 2);
+            if (o & 0x100000L)
+                o -= 0x200000L;
+            tgt = (unsigned long)((long)pc + o);
+            is_cc = 1;
+            cls = 3;
+        } else if ((ins & 0x7F000000u) == 0x36000000u) { /* TBZ/TBNZ */
+            long o = (long)(((ins >> 5) & 0x3FFFu) << 2);
+            if (o & 0x8000L)
+                o -= 0x10000L;
+            tgt = (unsigned long)((long)pc + o);
+            is_cc = 1;
+            cls = 4;
+        } else {
+            continue;
+        }
+        if (tgt >= src_p && tgt < src_p + 0x1000UL)
+            continue; /* intra-page: safe as-is */
+        if (nslots * 12 + 12 > 4096)
+            return -2;
+        if (cls == 1) {
+            /* 12B slot: adrp x16,Tpage; add x16,x16,#lo12; br/blr x16 */
+            unsigned long tpage = tgt & ~0xFFFUL;
+            unsigned int lo12 = (unsigned int)(tgt & 0xFFFUL);
+            unsigned long slot = q2 + (unsigned long)nslots * 12;
+            long dp = ((long)tpage - (long)(slot & ~0xFFFUL)) >> 12;
+            long nm = dp; /* T expressed from slot page; imm was 0-based */
+            uint32_t nu;
+            long so = (long)slot - (long)qpc;
+            /* NOTE: adrp imm here is absolute-from-slot, not adjusted
+             * from an original: nm = (Tpage - slotpage) pages. */
+            if (so >= 0x8000000L || so < -0x8000000L)
+                return -2;
+            if (nm >= 0x100000L || nm < -0x100000L)
+                return -2;
+            nu = (uint32_t)(nm & 0x1FFFFFL);
+            /* B keeps lr intact (b, not bl); BL links through blr. */
+            w[i] = (is_bl ? 0x94000000u : 0x14000000u) |
+                   ((((uint32_t)(so >> 2)) & 0x3FFFFFFu));
+            t[nslots * 3 + 0] = 0x90000000u | ((nu & 3u) << 29) |
+                                (((nu >> 2) & 0x7FFFFu) << 5) | 16u;
+            t[nslots * 3 + 1] = 0x91000000u | ((uint32_t)lo12 << 10) |
+                                (16u << 5) | 16u;
+            t[nslots * 3 + 2] = is_bl ? 0xD63F0200u : 0xD61F0200u;
+            nslots++;
+            nbr++;
+        } else {
+            /* 4B slot: b T. Retarget cond to slot (±1MB). */
+            unsigned long slot = q2 + (unsigned long)nslots * 12;
+            long so = (long)slot - (long)qpc;
+            long to = (long)tgt - (long)slot;
+            uint32_t ccw;
+            if (so >= 0x100000L || so < -0x100000L)
+                return -2;
+            if (to >= 0x8000000L || to < -0x8000000L)
+                return -2;
+            if (cls == 2) {
+                uint32_t imm = ((uint32_t)(so >> 2)) & 0x7FFFFu;
+                ccw = (ins & 0xFF00001Fu) | (imm << 5);
+            } else if (cls == 3) {
+                uint32_t imm = ((uint32_t)(so >> 2)) & 0x7FFFFu;
+                ccw = (ins & 0xFF00001Fu) | (imm << 5);
+            } else {
+                uint32_t imm = ((uint32_t)(so >> 2)) & 0x3FFFu;
+                ccw = (ins & 0xFFF0001Fu) | (imm << 5);
+            }
+            w[i] = ccw;
+            t[nslots * 3 + 0] = 0x14000000u |
+                                ((((uint32_t)(to >> 2)) & 0x3FFFFFFu));
+            nslots++;
+            ncc++;
+        }
+    }
+    *n_br = nbr;
+    *n_cc = ncc;
+    return 0;
+}
+
 /* ---- Pass-3: pc-relative fixup + refuse (killer-B fix).
  *
- * A Q copy executes at a different VA than P. Offset-based insns
- * (B/BL/CBZ/TBZ/branches, register ldr/str, movz/movk) are copy-safe.
- * Page-based insns break and must be handled per class:
+ * A Q copy executes at a different VA than P. Register-offset loads,
+ * movz/movk, and INTRA-page branches are copy-safe. Three classes break:
  *  - ADRP (±4GB): REWRITABLE at any distance. new = old + (P-Q) pages.
  *  - ADR / LDR-literal (all widths) / PRFM-literal (±1MB): rewritable
  *    only when |Q-P| < 1MB (near-Q allocation); else REFUSE the copy.
@@ -965,7 +1106,7 @@ static long kfshade_control0(const char *args, char *__user out_msg,
     if (!ksh_strncmp(args, "shade-arm ", 10)) {
         /* shade-arm <tgid> <target_page_hex> <q_page_hex> */
         const char *p = args + 10;
-        long tgid = ksh_strtol(p);
+        long tgid = ksh_parse_tgid(p);
         while (*p && *p != ' ') p++;
         if (*p == ' ') p++;
         uint64_t tpage = ksh_strtoull_hex(p);
@@ -994,7 +1135,7 @@ static long kfshade_control0(const char *args, char *__user out_msg,
         ksh_reap(resp, sizeof(resp));
     } else if (!ksh_strncmp(args, "shade-mmap ", 11)) {
         /* shade-mmap <tgid>: mmap one RW page in target, print VA */
-        long tgid = ksh_strtol(args + 11);
+        long tgid = ksh_parse_tgid(args + 11);
         if (tgid <= 0 || !p_find_get_task_by_vpid || !p_get_task_mm) {
             ksh_strncpy(resp, "ERR: usage shade-mmap <tgid>\n", sizeof(resp));
         } else {
@@ -1027,7 +1168,7 @@ static long kfshade_control0(const char *args, char *__user out_msg,
          * preferring VA near hint (for ±1MB ADR/literal pages). Prints
          * the VA; caller checks |Q-P| and refuses ADR pages if >1MB. */
         const char *p = args + 16;
-        long tgid = ksh_strtol(p);
+        long tgid = ksh_parse_tgid(p);
         uint64_t hint;
         while (*p && *p != ' ') p++;
         if (*p == ' ') p++;
@@ -1066,7 +1207,7 @@ static long kfshade_control0(const char *args, char *__user out_msg,
         /* shade-read <tgid> <hexaddr> <len>: hex-dump remote bytes
          * (≤224B per call; loop with offsets for pages). */
         const char *p = args + 11;
-        long tgid = ksh_strtol(p);
+        long tgid = ksh_parse_tgid(p);
         uint64_t vaddr;
         long len;
         while (*p && *p != ' ') p++;
@@ -1121,7 +1262,7 @@ static long kfshade_control0(const char *args, char *__user out_msg,
          * (≤64B; bytes given MS-first per byte, LE words need reversal —
          * same convention as kfrida write-mem). */
         const char *p = args + 12;
-        long tgid = ksh_strtol(p);
+        long tgid = ksh_parse_tgid(p);
         uint64_t vaddr;
         unsigned char buf[64];
         int nbytes = 0;
@@ -1180,7 +1321,7 @@ static long kfshade_control0(const char *args, char *__user out_msg,
          * (all in-kernel: one CTL instead of ~80 read/write round trips).
          * Used to clone the target page into Q before arming. */
         const char *p = args + 11;
-        long tgid = ksh_strtol(p);
+        long tgid = ksh_parse_tgid(p);
         uint64_t dst, src;
         while (*p && *p != ' ') p++;
         if (*p == ' ') p++;
@@ -1269,7 +1410,7 @@ static long kfshade_control0(const char *args, char *__user out_msg,
         /* shade-scan <tgid> <hexpage>: report adrp/adr+lit counts so the
          * operator picks shadowable pages before spending slots. */
         const char *p = args + 11;
-        long tgid = ksh_strtol(p);
+        long tgid = ksh_parse_tgid(p);
         uint64_t page;
         while (*p && *p != ' ') p++;
         if (*p == ' ') p++;
@@ -1307,6 +1448,111 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                     }
                     if (p_mmput)
                         p_mmput(mm);
+                }
+                if (p_put_task_struct)
+                    p_put_task_struct(task);
+            }
+        }
+    } else if (!ksh_strncmp(args, "shade-copy-tramp ", 17)) {
+        /* shade-copy-tramp <tgid> <dst_q1> <src_p> <aux_q2>:
+         * Pass-3 (adrp) + Pass-4 (cross-page branches via Q2
+         * trampolines). Q2 should be adjacent to Q1 (same hole). */
+        const char *p = args + 17;
+        long tgid = ksh_parse_tgid(p);
+        uint64_t dst, src, aux;
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        dst = ksh_strtoull_hex(p);
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        src = ksh_strtoull_hex(p);
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        aux = ksh_strtoull_hex(p);
+        if (tgid <= 0 || !dst || !src || !aux ||
+            (dst & 0xFFFUL) || (src & 0xFFFUL) || (aux & 0xFFFUL) ||
+            !p_find_get_task_by_vpid || !p_get_task_mm ||
+            !p_access_remote_vm) {
+            ksh_strncpy(resp, "ERR: usage shade-copy-tramp <tgid> <dst> <src> <aux>\n",
+                        sizeof(resp));
+        } else {
+            void *task = p_find_get_task_by_vpid((int)tgid);
+            if (!task || ksh_is_err(task)) {
+                ksh_strncpy(resp, "ERR: no task\n", sizeof(resp));
+            } else {
+                void *mm = p_get_task_mm(task);
+                if (!mm || ksh_is_err(mm)) {
+                    ksh_strncpy(resp, "ERR: no mm\n", sizeof(resp));
+                } else {
+                    static unsigned char pg[0x1000];
+                    static unsigned char pg2[0x1000];
+                    int r = p_access_remote_vm(mm, (unsigned long)src, pg,
+                                               0x1000, 0);
+                    int fx = -9, br = -9, n_adrp = 0, ref_off = 0;
+                    int nbr = 0, ncc = 0, w1 = -1, w2 = -1, i;
+                    if (r == 0x1000)
+                        fx = ksh_fixup_pcrel(pg, (unsigned long)src,
+                                             (unsigned long)dst,
+                                             &n_adrp, &ref_off);
+                    if (fx == 0) {
+                        for (i = 0; i < 0x1000; i++)
+                            pg2[i] = 0;
+                        br = ksh_fixup_branches(pg, (unsigned long)src,
+                                                (unsigned long)dst,
+                                                pg2, (unsigned long)aux,
+                                                &nbr, &ncc);
+                    }
+                    if (fx == 0 && br == 0) {
+                        w1 = p_access_remote_vm(mm, (unsigned long)dst,
+                                                pg, 0x1000,
+                                                KSH_FOLL_WRITE |
+                                                KSH_FOLL_TOUCH |
+                                                KSH_FOLL_FORCE);
+                        w2 = p_access_remote_vm(mm, (unsigned long)aux,
+                                                pg2, 0x1000,
+                                                KSH_FOLL_WRITE |
+                                                KSH_FOLL_TOUCH |
+                                                KSH_FOLL_FORCE);
+                        if (w1 == 0x1000)
+                            ksh_flush_icache(mm, (unsigned long)dst,
+                                             (unsigned long)dst + 0x1000);
+                        if (w2 == 0x1000)
+                            ksh_flush_icache(mm, (unsigned long)aux,
+                                             (unsigned long)aux + 0x1000);
+                    }
+                    if (p_mmput)
+                        p_mmput(mm);
+                    if (r != 0x1000) {
+                        ksh_strncpy(resp, "ERR: copy failed\n",
+                                    sizeof(resp));
+                    } else if (fx == -1) {
+                        ksh_strncpy(resp, "ERR: refuse ADR/literal (Q too far)\n",
+                                    sizeof(resp));
+                    } else if (fx == -2) {
+                        ksh_strncpy(resp, "ERR: refuse ADRP out of range\n",
+                                    sizeof(resp));
+                    } else if (br == -2) {
+                        ksh_strncpy(resp, "ERR: tramp no room/range\n",
+                                    sizeof(resp));
+                    } else if (w1 != 0x1000 || w2 != 0x1000) {
+                        ksh_strncpy(resp, "ERR: tramp write failed\n",
+                                    sizeof(resp));
+                    } else {
+                        char ab[32], bb[32], cb[32];
+                        ksh_strncpy(resp, "OK: tramp copied (",
+                                    sizeof(resp));
+                        ksh_utoa_hex((uint64_t)n_adrp, ab);
+                        ksh_utoa_hex((uint64_t)nbr, bb);
+                        ksh_utoa_hex((uint64_t)ncc, cb);
+                        ksh_strncat(resp, ab, sizeof(resp));
+                        ksh_strncat(resp, " adrp, ", sizeof(resp));
+                        ksh_strncat(resp, bb, sizeof(resp));
+                        ksh_strncat(resp, " br, ", sizeof(resp));
+                        ksh_strncat(resp, cb, sizeof(resp));
+                        ksh_strncat(resp, " cc)\n", sizeof(resp));
+                    }
+                    pr_info("[kfshade] copy-tramp tgid=%ld r=%d fx=%d br=%d adrp=%d nbr=%d ncc=%d w=%d/%d\n",
+                            tgid, r, fx, br, n_adrp, nbr, ncc, w1, w2);
                 }
                 if (p_put_task_struct)
                     p_put_task_struct(task);
