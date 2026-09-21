@@ -258,21 +258,27 @@ struct kfrida_event {
 static struct kfrida_event g_events[EVENT_RING_SIZE];
 static uint32_t g_event_head = 0;
 static uint32_t g_event_tail = 0;
+/* MPSC hardening: producers CAS-claim exclusive slots; per-slot seq
+ * (bumped post-write) + ready flag let the consumer detect a slot
+ * rewritten mid-copy and drop it instead of consuming torn data.
+ * Overflow still drops oldest (lossy telemetry contract kept). */
+static uint32_t g_ev_ready[EVENT_RING_SIZE];
+static uint32_t g_ev_seq[EVENT_RING_SIZE];
 
 /* Lock-free index access (GCC exclusive-load/store codegen, no kernel
  * symbols needed). Producers run in syscall AND debug-exception context
- * on any CPU; the consumer runs in CTL context. Atomic indices prevent
- * torn reads/writes. Two racing producers can still claim the same slot
- * (one dropped event, benign + documented) — full serialization would
- * need a sleeping lock, which exception context forbids. A producer
- * racing the poll drain can likewise duplicate or skip an event.
- * Indices stay % EVENT_RING_SIZE bounded on all paths: no OOB possible,
- * worst case is a garbled/duplicated diagnostic line. Deliberately
- * unfixed (a lock here risks deadlock in atomic contexts). */
+ * on any CPU; the consumer runs in CTL context. Producers CAS-claim
+ * exclusive slots (no two producers share a slot); per-slot seq +
+ * ready let the consumer detect a slot rewritten mid-copy and drop
+ * it instead of consuming torn data. Overflow still drops oldest
+ * (lossy telemetry contract kept). Indices stay % EVENT_RING_SIZE
+ * bounded on all paths: no OOB possible. */
 static inline uint32_t kf_ring_head(void)
 {
     return __atomic_load_n(&g_event_head, __ATOMIC_ACQUIRE);
 }
+
+static inline void kf_ring_set_tail(uint32_t v);
 
 static inline uint32_t kf_ring_tail(void)
 {
@@ -284,6 +290,38 @@ static inline void kf_ring_set_head(uint32_t v)
     __atomic_store_n(&g_event_head, v, __ATOMIC_RELEASE);
 }
 
+/* Claim an exclusive ring slot (CAS). Returns slot or -1 if the ring
+ * stayed full after one oldest-drop. Safe in atomic context (bounded
+ * spin, no sleep). */
+static int kf_ring_claim(void)
+{
+    uint32_t head = kf_ring_head();
+    for (;;) {
+        uint32_t tail = kf_ring_tail();
+        uint32_t next = (head + 1) % EVENT_RING_SIZE;
+        if (next == tail) {
+            __atomic_store_n(&g_ev_ready[tail], 0, __ATOMIC_RELAXED);
+            kf_ring_set_tail((tail + 1) % EVENT_RING_SIZE);
+            tail = kf_ring_tail();
+            next = (head + 1) % EVENT_RING_SIZE;
+            if (next == tail)
+                return -1;
+        }
+        if (__atomic_compare_exchange_n(&g_event_head, &head, next, 0,
+                                        __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED))
+            return (int)head;
+    }
+}
+
+/* Publish a claimed slot: seq bump (release-ordered after the field
+ * writes) then ready. Consumer gates on ready + revalidates seq. */
+static inline void kf_ring_publish(int slot)
+{
+    __atomic_fetch_add(&g_ev_seq[slot], 1, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&g_ev_ready[slot], 1, __ATOMIC_RELEASE);
+}
+
 static inline void kf_ring_set_tail(uint32_t v)
 {
     __atomic_store_n(&g_event_tail, v, __ATOMIC_RELEASE);
@@ -291,12 +329,11 @@ static inline void kf_ring_set_tail(uint32_t v)
 
 static void push_event(uint32_t type, int sc_nr, pid_t tgid, uint64_t a0, uint64_t a1, long retval, const char *note)
 {
-    uint32_t head = kf_ring_head();
-    uint32_t next = (head + 1) % EVENT_RING_SIZE;
-    if (next == kf_ring_tail()) {
-        kf_ring_set_tail((kf_ring_tail() + 1) % EVENT_RING_SIZE);
-    }
-    struct kfrida_event *ev = &g_events[head];
+    int slot = kf_ring_claim();
+    struct kfrida_event *ev;
+    if (slot < 0)
+        return;
+    ev = &g_events[slot];
     ev->type = type;
     ev->sc_nr = sc_nr;
     ev->tgid = tgid;
@@ -314,18 +351,17 @@ static void push_event(uint32_t type, int sc_nr, pid_t tgid, uint64_t a0, uint64
     } else {
         ev->note[0] = '\0';
     }
-    kf_ring_set_head(next);
+    kf_ring_publish(slot);
 }
 
 static void push_func_enter(pid_t tgid, uint64_t func_addr, uint64_t x0, uint64_t x1,
                             uint64_t x2, uint64_t x3, uint64_t lr, const char *note)
 {
-    uint32_t head = kf_ring_head();
-    uint32_t next = (head + 1) % EVENT_RING_SIZE;
-    if (next == kf_ring_tail()) {
-        kf_ring_set_tail((kf_ring_tail() + 1) % EVENT_RING_SIZE);
-    }
-    struct kfrida_event *ev = &g_events[head];
+    int slot = kf_ring_claim();
+    struct kfrida_event *ev;
+    if (slot < 0)
+        return;
+    ev = &g_events[slot];
     ev->type = KFRIDA_EVENT_FUNC_ENTER;
     ev->sc_nr = 0;
     ev->tgid = tgid;
@@ -343,17 +379,16 @@ static void push_func_enter(pid_t tgid, uint64_t func_addr, uint64_t x0, uint64_
     } else {
         ev->note[0] = '\0';
     }
-    kf_ring_set_head(next);
+    kf_ring_publish(slot);
 }
 
 static void push_func_leave(pid_t tgid, uint64_t func_addr, long retval)
 {
-    uint32_t head = kf_ring_head();
-    uint32_t next = (head + 1) % EVENT_RING_SIZE;
-    if (next == kf_ring_tail()) {
-        kf_ring_set_tail((kf_ring_tail() + 1) % EVENT_RING_SIZE);
-    }
-    struct kfrida_event *ev = &g_events[head];
+    int slot = kf_ring_claim();
+    struct kfrida_event *ev;
+    if (slot < 0)
+        return;
+    ev = &g_events[slot];
     ev->type = KFRIDA_EVENT_FUNC_LEAVE;
     ev->sc_nr = 0;
     ev->tgid = tgid;
@@ -367,7 +402,7 @@ static void push_func_leave(pid_t tgid, uint64_t func_addr, long retval)
     ev->fx3 = 0;
     ev->flr = 0;
     ev->note[0] = '\0';
-    kf_ring_set_head(next);
+    kf_ring_publish(slot);
 }
 
 /* =========================================================================
@@ -496,9 +531,11 @@ static void (*p_schedule)(void) = 0;
  * futile: su SID lacks execmem too). So the XOL page is a MAP_PRIVATE
  * PROT_EXEC mapping of libc.so: needs only file map rights, and COW
  * gives private executable bytes (the same mechanism the BRK patch
- * already relies on). File ref deliberately leaked, one per attach. */
+ * already relies on). Our file ref is closed right after vm_mmap
+ * (which pins its own); no leak per map. */
 static void *(*p_filp_open)(const char *filename, int flags,
                             unsigned int mode) = 0;
+static int (*p_filp_close)(void *filp, void *id) = 0;
 /* Blessed single-step lifecycle (replaces raw MDSCR/PSTATE writes):
  * user_enable_single_step sets TIF_SINGLESTEP + the current frame's
  * SPSR.SS eagerly; finish_ret_to_user sets MDSCR.SS lazily on ERET
@@ -549,6 +586,11 @@ static int kf_xol_fn(void *data)
             addr = p_vm_mmap(f, 0, KF_PAGE_SIZE,
                              KF_PROT_READ | KF_PROT_EXEC,
                              KF_MAP_PRIVATE, 0);
+            /* vm_mmap holds its own file ref (vma->vm_file): drop ours
+             * immediately instead of leaking one struct file per map. */
+            if (p_filp_close)
+                p_filp_close(f, 0);
+            f = 0;
         } else {
             pr_info("[kfrida] XOL filp_open failed (%p)\n", f);
         }
@@ -593,12 +635,20 @@ static int kf_xol_fn(void *data)
  * base+i*4. Left mapped on detach (one page, harmless, documented). */
 static uint64_t g_xol_base = 0;
 static pid_t g_xol_tgid = 0;
-/* U3/U4: worker work-struct lives in BSS (never CTL stack: a timed-out
- * CTL return must not invalidate memory the worker still writes), one
- * flight at a time (busy flag), and the worker owns its own mm ref
- * (taken in CTL, released at worker end) so caller teardown can't
- * free the mm mid-worker. */
-static struct kf_xol_work xol_static;
+/* U3/U4: worker work-structs live in BSS (never CTL stack: a timed-out
+ * CTL return must not invalidate memory the worker still writes), and
+ * each worker owns its own mm ref (taken in CTL, released at worker
+ * end) so caller teardown can't free the mm mid-worker.
+ * Overlap hardening: a timed-out worker stays live while a later plant
+ * runs (CTL is serial, but timeouts return early). A single static
+ * struct would let the new plant overwrite mm/slot/addrs under the
+ * still-running worker (wrong-process patch, mm double-put). A ring
+ * of 4 isolates in-flight workers;Claim is a plain increment (CTL
+ * serial). Depth > 4 needs 4 wedged workers at once — practically
+ * impossible (each wedge is a minutes-long D-state stall). */
+#define KF_XOL_RING_N 4
+static struct kf_xol_work xol_ring[KF_XOL_RING_N];
+static int xol_next = 0;
 static int xol_busy = 0;
 
 /* IS_ERR equivalent without linux/err.h dependency. */
@@ -616,6 +666,20 @@ static int hw_remote_write(void *mm, uint64_t vaddr, const void *buf, int len)
         return -1;
     return p_access_remote_vm(mm, (unsigned long)vaddr, (void *)buf, len,
                               KF_FOLL_WRITE | KF_FOLL_FORCE);
+}
+
+/* I-cache maintenance for direct (non-worker) exec writes. The XOL
+ * worker flushes under the borrowed mm; SIM plants, unarm restores
+ * and bulk-clear restores took the no-flush path (delayed hooks /
+ * stale fetches on some cores). Sleepable CTL context only. */
+static void hw_icache_flush_mm(void *mm, uint64_t addr, uint64_t len)
+{
+    if (!mm || !len || !p_flush_icache_range || !p_use_mm_k ||
+        !p_unuse_mm_k)
+        return;
+    p_use_mm_k(mm);
+    p_flush_icache_range((unsigned long)addr, (unsigned long)(addr + len));
+    p_unuse_mm_k(mm);
 }
 
 /* XOL slot canary: 'b .' (infinite self-loop) placed right after the
@@ -656,15 +720,17 @@ static inline uint64_t kf_xol_slot(int slot)
  * executions before the first trap, then garbage-XOL execution).
  * Sleepable CTL context only. Returns 0 on success, -1 when helpers
  * are unresolvable, the thread fails, or mapping/writes fail. The
- * worker runs on static storage with its OWN mm ref (U3/U4): a timed-out
- * CTL return is always safe, and caller teardown can't free the mm
- * mid-worker. */
+ * worker runs on its private ring slot with its OWN mm ref (U3/U4):
+ * a timed-out CTL return is always safe, and caller teardown can't
+ * free the mm mid-worker. A later plant claims the NEXT ring slot,
+ * so it can never overwrite a still-live worker's parameters. */
 static void *hw_target_mm(void *task);
 static inline void hw_release_mm(void *mm);
 static int xol_plant(void *task, void *mm, int slot, uint64_t vaddr,
                      uint32_t brk, uint32_t orig)
 {
-    struct kf_xol_work *work = &xol_static;
+    struct kf_xol_work *work = &xol_ring[xol_next % KF_XOL_RING_N];
+    xol_next++;
     void *th;
     void *wmm = 0;
     unsigned long tries = 20000000UL;
@@ -720,14 +786,14 @@ static int xol_plant(void *task, void *mm, int slot, uint64_t vaddr,
     }
     /* #8: NEVER kthread_stop a live worker. Stop on a thread wedged in
      * D-state (disk reclaim on a 24MB-free phone) hangs CTL forever in
-     * D -> hung-task watchdog -> panic -> reboot. work is STATIC so a
-     * timeout return is memory-safe; the worker owns its mm ref and
-     * completes into static storage whenever it unblocks. */
+     * D -> hung-task watchdog -> panic -> reboot. Each worker owns its
+     * private ring slot, so a timeout return is memory-safe; the worker
+     * owns its mm ref and completes into its own storage whenever it
+     * unblocks. */
     if (!__atomic_load_n(&work->done, __ATOMIC_ACQUIRE)) {
-        pr_info("[kfrida] XOL worker stuck (static work: safe, hook refused)\n");
+        pr_info("[kfrida] XOL worker stuck (private ring slot: safe, hook refused)\n");
         xol_busy = 0; /* BUGFIX: timeout must release the gate, else every
-                       * future hook_func/hook_q is refused until reload.
-                       * Safe: worker only touches static work fields. */
+                        * future hook_func/hook_q is refused until reload. */
         return -1;
     }
     p_kthread_stop(th);
@@ -906,6 +972,9 @@ static int hw_arm_at(uint64_t paddr, uint64_t qaddr, int nargs)
                 p_put_task_struct(task);
             return -2;
         }
+        /* Direct exec write: explicit I-cache maintenance (the worker
+         * path does this under the borrowed mm; SIM skipped it). */
+        hw_icache_flush_mm(mm, qaddr, 4);
         xslot = 0;
     }
 
@@ -959,6 +1028,7 @@ static int hw_unarm(uint64_t vaddr)
             if (mm && g_target_mm && mm == g_target_mm) {
                 uint32_t orig = r->orig_insn;
                 hw_remote_write(mm, patch, &orig, 4);
+                hw_icache_flush_mm(mm, patch, 4);
             } else if (mm) {
                 pr_info("[kfrida] unarm skipped: tgid %d mm mismatch (recycled?), no write\n",
                         (int)g_target_tgid);
@@ -996,6 +1066,7 @@ static void hw_clear_all_rules(void)
         if (g_hw_rules[i].active && mm_ok) {
             uint32_t orig = g_hw_rules[i].orig_insn;
             hw_remote_write(mm, g_hw_rules[i].vaddr, &orig, 4);
+            hw_icache_flush_mm(mm, g_hw_rules[i].vaddr, 4);
         }
         g_hw_rules[i].magic = 0;
         g_hw_rules[i].active = 0;
@@ -1605,13 +1676,12 @@ static void before_do_debug(hook_fargs6_t *args, void *udata)
         }
         if (kf_log_n < KF_LOG_CAP) {
             kf_log_n++;
-            pr_info("[kfrida] UNMATCHED STEP pc=0x%llx, consuming to protect target\n",
+            pr_info("[kfrida] UNMATCHED STEP pc=0x%llx, not ours: passing through\n",
                     (unsigned long long)pc);
         }
-        p_user_disable_single_step((void *)current);
-        regs->pstate &= ~KF_PSTATE_SS_BIT;
-        args->skip_origin = 1;
-        args->ret = 0;
+        /* Not our XOL slot (foreign debugger/ptrace step or stray):
+         * do NOT consume. Disabling SS / skipping origin here would
+         * swallow legitimate single-step exceptions. */
         return;
     }
 
@@ -1914,9 +1984,19 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
                 k_strncpy(resp, "ERR: no such task (dead pid?)\n",
                           sizeof(resp));
             } else {
+                /* A TID (non-leader) resolves via find_get_task_by_vpid
+                 * but is NOT a valid hook identity: every match compares
+                 * against the real TGID and would silently miss. Store
+                 * PIDTYPE_TGID resolved from the task itself. */
+                pid_t real = (pid_t)pid;
+                if (__task_pid_nr_ns)
+                    real = __task_pid_nr_ns((struct task_struct *)ntask,
+                                            PIDTYPE_TGID, 0);
+                if (real <= 0)
+                    real = (pid_t)pid;
                 if (p_put_task_struct)
                     p_put_task_struct(ntask);
-                if (g_target_tgid != 0 && g_target_tgid != (pid_t)pid) {
+                if (g_target_tgid != 0 && g_target_tgid != real) {
                     pr_info("[kfrida] attach switch: cleaning previous target %d first\n",
                             (int)g_target_tgid);
                     hw_clear_all_rules();
@@ -1931,11 +2011,11 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
                  * detach would otherwise leak the old mm_users ref. */
                 if (g_target_mm && p_mmput)
                     p_mmput(g_target_mm);
-                g_target_tgid = (pid_t)pid;
+                g_target_tgid = real;
             g_target_mm = 0;
             reuse_warned = 0;
             if (p_find_get_task_by_vpid && p_get_task_mm && p_mmput) {
-                void *task = p_find_get_task_by_vpid((int)pid);
+                void *task = p_find_get_task_by_vpid((int)real);
                 if (task && !kf_is_err(task)) {
                     g_target_mm = p_get_task_mm(task);
                     if (kf_is_err(g_target_mm))
@@ -1947,11 +2027,11 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
                 }
             }
             char nbuf[32];
-            k_ltoa(pid, nbuf);
+            k_ltoa(real, nbuf);
             k_strncpy(resp, "OK: attached to TGID ", sizeof(resp));
             k_strncat(resp, nbuf, sizeof(resp));
             k_strncat(resp, "\n", sizeof(resp));
-            pr_info("[kfrida] attached to TGID %ld\n", pid);
+            pr_info("[kfrida] attached to TGID %d (requested %ld)\n", (int)real, pid);
             }
         }
     } else if (!k_strcmp(args, "detach")) {
@@ -2037,7 +2117,14 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
             }
             if (!ok || nbytes == 0) {
                 k_strncpy(resp, "ERR: bad hex bytes (even-length [0-9a-fA-F], max 64 bytes)\n", sizeof(resp));
-            } else if (!p_find_get_task_by_vpid || !p_access_remote_vm) {
+            } else {
+                const char *rest = p;
+                while (*rest == ' ' || *rest == '\t' || *rest == '\n' ||
+                       *rest == '\r')
+                    rest++;
+                if (*rest) {
+                    k_strncpy(resp, "ERR: hex input exceeds 64 bytes (truncated, write refused)\n", sizeof(resp));
+                } else if (!p_find_get_task_by_vpid || !p_access_remote_vm) {
                 k_strncpy(resp, "ERR: remote-write API unavailable\n", sizeof(resp));
             } else {
                 void *task = p_find_get_task_by_vpid((int)g_target_tgid);
@@ -2066,6 +2153,7 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
                                 wr, (unsigned long long)vaddr, (int)g_target_tgid);
                     }
                 }
+            }
             }
         }
     } else if (!k_strncmp(args, "hook_func ", 10)) {
@@ -2302,7 +2390,23 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
          * loads made the consumer read a slot being overwritten. */
         uint32_t tail = kf_ring_tail();
         while (tail != kf_ring_head() && k_strlen(resp) < 400) {
-            struct kfrida_event *ev = &g_events[tail];
+            /* MPSC: only consume published slots; copy to stack BEFORE
+             * advancing tail, then revalidate seq (a producer that
+             * overwrote mid-copy changes it — drop the torn copy). */
+            uint32_t s0;
+            struct kfrida_event cev;
+            struct kfrida_event *ev = &cev;
+            if (!__atomic_load_n(&g_ev_ready[tail], __ATOMIC_ACQUIRE))
+                break;
+            s0 = __atomic_load_n(&g_ev_seq[tail], __ATOMIC_ACQUIRE);
+            cev = g_events[tail];
+            if (__atomic_load_n(&g_ev_seq[tail], __ATOMIC_ACQUIRE) != s0) {
+                __atomic_store_n(&g_ev_ready[tail], 0, __ATOMIC_RELAXED);
+                kf_ring_set_tail((tail + 1) % EVENT_RING_SIZE);
+                tail = (tail + 1) % EVENT_RING_SIZE;
+                continue;
+            }
+            __atomic_store_n(&g_ev_ready[tail], 0, __ATOMIC_RELAXED);
             kf_ring_set_tail((tail + 1) % EVENT_RING_SIZE);
             tail = (tail + 1) % EVENT_RING_SIZE;
             count++;
@@ -2530,6 +2634,8 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
         (typeof(p_schedule))kallsyms_lookup_name("schedule");
     p_filp_open =
         (typeof(p_filp_open))kallsyms_lookup_name("filp_open");
+    p_filp_close =
+        (typeof(p_filp_close))kallsyms_lookup_name("filp_close");
     p_user_enable_single_step =
         (typeof(p_user_enable_single_step))kallsyms_lookup_name("user_enable_single_step");
     p_user_disable_single_step =
@@ -2600,8 +2706,11 @@ static long kfrida_exit(void *__user reserved)
         die_nb_on = 0;
     }
     remove_all_syscall_hooks();
-    dbg_hook_remove();
+    /* Order matters (mirrors detach): restore BRK-patched insns BEFORE
+     * unwrapping the debug handler, else a thread hitting a live BRK
+     * in between takes normal kernel BRK handling (SIGTRAP/crash). */
     hw_clear_all_rules();
+    dbg_hook_remove();
     perf_clear_all();
     kf_mdscr_restore_all();
     if (g_target_mm && p_mmput)
