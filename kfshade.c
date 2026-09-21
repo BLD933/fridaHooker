@@ -661,17 +661,20 @@ static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
         }
         if (tgt >= src_p && tgt < src_p + 0x1000UL)
             continue; /* intra-page: safe as-is */
-        if (nslots * 12 + 12 > 4096)
+        if (nslots * 24 + 24 > 4096)
             return -2;
-        if (cls == 1) {
-            /* 12B slot: adrp x16,Tpage; add x16,x16,#lo12; br/blr x16 */
+        /* Uniform 24B stride (6 words): B uses words 0-2 (+3 nop),
+         * BL uses all 6 (lr saved across the call), cond uses word 0. */
+        if (cls == 1 && !is_bl) {
+            /* 12B slot: adrp x16,Tpage; add x16,x16,#lo12; br x16.
+             * B carries no return address: safe. */
             unsigned long tpage = tgt & ~0xFFFUL;
             unsigned int lo12 = (unsigned int)(tgt & 0xFFFUL);
-            unsigned long slot = q2 + (unsigned long)nslots * 12;
+            unsigned long slot = q2 + (unsigned long)nslots * 24;
             long dp = ((long)tpage - (long)(slot & ~0xFFFUL)) >> 12;
             long nm = dp; /* T expressed from slot page; imm was 0-based */
             uint32_t nu;
-            long so = (long)slot - (long)(qpc + 4); /* bl PC = qpc+4 */
+            long so = (long)slot - (long)(qpc + 4); /* b PC = qpc+4 */
             /* NOTE: adrp imm here is absolute-from-slot, not adjusted
              * from an original: nm = (Tpage - slotpage) pages. */
             if (so >= 0x8000000L || so < -0x8000000L)
@@ -679,19 +682,50 @@ static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
             if (nm >= 0x100000L || nm < -0x100000L)
                 return -2;
             nu = (uint32_t)(nm & 0x1FFFFFL);
-            /* B keeps lr intact (b, not bl); BL links through blr. */
-            w[i] = (is_bl ? 0x94000000u : 0x14000000u) |
-                   ((((uint32_t)(so >> 2)) & 0x3FFFFFFu));
-            t[nslots * 3 + 0] = 0x90000000u | ((nu & 3u) << 29) |
+            /* B keeps lr intact (b, not bl). */
+            w[i] = 0x14000000u | ((((uint32_t)(so >> 2)) & 0x3FFFFFFu));
+            t[nslots * 6 + 0] = 0x90000000u | ((nu & 3u) << 29) |
                                 (((nu >> 2) & 0x7FFFFu) << 5) | 16u;
-            t[nslots * 3 + 1] = 0x91000000u | ((uint32_t)lo12 << 10) |
+            t[nslots * 6 + 1] = 0x91000000u | ((uint32_t)lo12 << 10) |
                                 (16u << 5) | 16u;
-            t[nslots * 3 + 2] = is_bl ? 0xD63F0200u : 0xD61F0200u;
+            t[nslots * 6 + 2] = 0xD61F0200u; /* br x16 */
+            t[nslots * 6 + 3] = 0xD503201Fu; /* nop */
+            t[nslots * 6 + 4] = 0xD503201Fu; /* nop */
+            t[nslots * 6 + 5] = 0xD503201Fu; /* nop */
+            nslots++;
+            nbr++;
+        } else if (cls == 1) {
+            /* 24B linked slot for BL: lr is OURS (Q1+4) on entry but the
+             * blr below would clobber it, stranding the callee's ret.
+             * Spill lr, call, restore, ret to Q1+4:
+             *   str x30,[sp,#-16]!; adrp x16,Tpage; add x16,x16,#lo;
+             *   blr x16; ldr x30,[sp],#16; ret */
+            unsigned long tpage = tgt & ~0xFFFUL;
+            unsigned int lo12 = (unsigned int)(tgt & 0xFFFUL);
+            unsigned long slot = q2 + (unsigned long)nslots * 24;
+            long dp = ((long)tpage - (long)(slot & ~0xFFFUL)) >> 12;
+            long nm = dp;
+            uint32_t nu;
+            long so = (long)slot - (long)(qpc + 4); /* bl PC = qpc+4 */
+            if (so >= 0x8000000L || so < -0x8000000L)
+                return -2;
+            if (nm >= 0x100000L || nm < -0x100000L)
+                return -2;
+            nu = (uint32_t)(nm & 0x1FFFFFL);
+            w[i] = 0x94000000u | ((((uint32_t)(so >> 2)) & 0x3FFFFFFu));
+            t[nslots * 6 + 0] = 0xF81F0FFEu; /* str x30,[sp,#-16]! */
+            t[nslots * 6 + 1] = 0x90000000u | ((nu & 3u) << 29) |
+                                (((nu >> 2) & 0x7FFFFu) << 5) | 16u;
+            t[nslots * 6 + 2] = 0x91000000u | ((uint32_t)lo12 << 10) |
+                                (16u << 5) | 16u;
+            t[nslots * 6 + 3] = 0xD63F0200u; /* blr x16 */
+            t[nslots * 6 + 4] = 0xF84107FEu; /* ldr x30,[sp],#16 */
+            t[nslots * 6 + 5] = 0xD65F03C0u; /* ret -> Q1+4 */
             nslots++;
             nbr++;
         } else {
             /* 4B slot: b T. Retarget cond to slot (±1MB). */
-            unsigned long slot = q2 + (unsigned long)nslots * 12;
+            unsigned long slot = q2 + (unsigned long)nslots * 24;
             long so = (long)slot - (long)(qpc + 4); /* cond PC = qpc+4 */
             long to = (long)tgt - (long)(slot + 4); /* slot-b PC = slot+4 */
             uint32_t ccw;
@@ -710,8 +744,13 @@ static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
                 ccw = (ins & 0xFFF0001Fu) | (imm << 5);
             }
             w[i] = ccw;
-            t[nslots * 3 + 0] = 0x14000000u |
+            t[nslots * 6 + 0] = 0x14000000u |
                                 ((((uint32_t)(to >> 2)) & 0x3FFFFFFu));
+            t[nslots * 6 + 1] = 0xD503201Fu; /* nop */
+            t[nslots * 6 + 2] = 0xD503201Fu; /* nop */
+            t[nslots * 6 + 3] = 0xD503201Fu; /* nop */
+            t[nslots * 6 + 4] = 0xD503201Fu; /* nop */
+            t[nslots * 6 + 5] = 0xD503201Fu; /* nop */
             nslots++;
             ncc++;
         }
