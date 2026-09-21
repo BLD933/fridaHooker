@@ -1201,8 +1201,28 @@ static int (*p_unregister_die_notifier)(void *nb) = 0;
 #define KF_NOTIFY_OK 1
 static struct kf_notifier_block g_die_nb;
 static int die_nb_on = 0;
+/* Lazy die-watch: registered at attach, unregistered at detach (both
+ * sleepable CTL). Kept out of load/unload so unload never pays
+ * synchronize_rcu. */
+static void kf_die_on(void)
+{
+    if (die_nb_on || !p_register_die_notifier || !p_unregister_die_notifier)
+        return;
+    g_die_nb.notifier_call = kf_die_callback;
+    g_die_nb.next = 0;
+    g_die_nb.priority = 1;
+    p_register_die_notifier(&g_die_nb);
+    die_nb_on = 1;
+}
+static void kf_die_off(void)
+{
+    if (!die_nb_on || !p_unregister_die_notifier)
+        return;
+    p_unregister_die_notifier(&g_die_nb);
+    die_nb_on = 0;
+}
 static int kf_die_callback(struct kf_notifier_block *nb, unsigned long val,
-                           void *data)
+                            void *data)
 {
     static int die_n = 0;
     struct kf_die_args *args = (struct kf_die_args *)data;
@@ -2002,6 +2022,7 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
                     hw_clear_all_rules();
                     perf_clear_all();
                     remove_all_syscall_hooks();
+                    kf_die_off();
                     if (g_target_mm && p_mmput)
                         p_mmput(g_target_mm);
                     g_target_mm = 0;
@@ -2032,6 +2053,7 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
             k_strncat(resp, nbuf, sizeof(resp));
             k_strncat(resp, "\n", sizeof(resp));
             pr_info("[kfrida] attached to TGID %d (requested %ld)\n", (int)real, pid);
+            kf_die_on();
             }
         }
     } else if (!k_strcmp(args, "detach")) {
@@ -2043,6 +2065,7 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
         perf_clear_all();
         dbg_hook_remove();
         remove_all_syscall_hooks();
+        kf_die_off();
         /* L4: MDSCR was enabled system-wide by the first hook_hw; detach
          * leaves no users, so restore now (not only at unload). */
         kf_mdscr_restore_all();
@@ -2656,16 +2679,16 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
         (typeof(p_unregister_die_notifier))kallsyms_lookup_name("unregister_die_notifier");
     /* #11: register ONLY if unregister also resolved. Otherwise the
      * notifier stays live after module unload -> next die event jumps
-     * into freed code -> panic. */
-    if (p_register_die_notifier && p_unregister_die_notifier && !die_nb_on) {
-        g_die_nb.notifier_call = kf_die_callback;
-        g_die_nb.next = 0;
-        g_die_nb.priority = 1;
-        p_register_die_notifier(&g_die_nb);
-        die_nb_on = 1;
-        pr_info("[kfrida] DIE notifier registered (delivery-path probe)\n");
-    } else if (!p_register_die_notifier || !p_unregister_die_notifier) {
-        pr_info("[kfrida] DIE notifier skipped (reg=%p unreg=%p)\n",
+     * into freed code -> panic.
+     * LAZY (no register at load): unregister_die_notifier implies
+     * synchronize_rcu, which wedges unload for 90s+ on loaded/sick
+     * hardware (caught live: two tasks parked in
+     * _synchronize_rcu_expedited). The notifier is diagnostic-only,
+     * so register at attach / unregister at detach (both sleepable
+     * CTL, where a stall is visible and attributable); unload keeps
+     * its guarded unregister purely as an attached-unload backstop. */
+    if (!p_register_die_notifier || !p_unregister_die_notifier) {
+        pr_info("[kfrida] DIE notifier unavailable (reg=%p unreg=%p)\n",
                 p_register_die_notifier, p_unregister_die_notifier);
     }
     g_dbg_except_addr = (void *)kallsyms_lookup_name("do_debug_exception");
@@ -2701,10 +2724,10 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
 static long kfrida_exit(void *__user reserved)
 {
     (void)reserved;
-    if (die_nb_on && p_unregister_die_notifier) {
-        p_unregister_die_notifier(&g_die_nb);
-        die_nb_on = 0;
-    }
+    /* Backstop only: the normal flow unregisters at detach (lazy
+     * registration), so this is skipped and unload stays instant.
+     * Unloading while attached still pays synchronize_rcu here. */
+    kf_die_off();
     remove_all_syscall_hooks();
     /* Order matters (mirrors detach): restore BRK-patched insns BEFORE
      * unwrapping the debug handler, else a thread hitting a live BRK
