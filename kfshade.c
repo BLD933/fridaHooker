@@ -1324,6 +1324,42 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                     p_put_task_struct(task);
             }
         }
+    } else if (!ksh_strncmp(args, "shade-pte ", 10)) {
+        /* shade-pte <tgid> <hexaddr>: dump the raw PTE word (bit54=UXN).
+         * Diagnoses exec-permission faults vs stale TLB. */
+        const char *p = args + 10;
+        long tgid = ksh_parse_tgid(p);
+        uint64_t vaddr;
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        vaddr = ksh_strtoull_hex(p);
+        if (tgid <= 0 || !vaddr || !p_find_get_task_by_vpid ||
+            !p_get_task_mm) {
+            ksh_strncpy(resp, "ERR: usage shade-pte <tgid> <addr>\n",
+                        sizeof(resp));
+        } else {
+            void *task = p_find_get_task_by_vpid((int)tgid);
+            if (!task || ksh_is_err(task)) {
+                ksh_strncpy(resp, "ERR: no task\n", sizeof(resp));
+            } else {
+                void *mm = p_get_task_mm(task);
+                if (!mm || ksh_is_err(mm)) {
+                    ksh_strncpy(resp, "ERR: no mm\n", sizeof(resp));
+                } else {
+                    uint64_t pte = ksh_pte_read(mm, vaddr & ~0xFFFUL);
+                    char tmp[32];
+                    ksh_utoa_hex(pte, tmp);
+                    ksh_strncpy(resp, "PTE: ", sizeof(resp));
+                    ksh_strncat(resp, tmp, sizeof(resp));
+                    ksh_strncat(resp, (pte & KSH_PTE_UXN) ? " UXN=set\n" : " UXN=clear\n",
+                                sizeof(resp));
+                    if (p_mmput)
+                        p_mmput(mm);
+                }
+                if (p_put_task_struct)
+                    p_put_task_struct(task);
+            }
+        }
     } else if (!ksh_strncmp(args, "shade-read ", 11)) {
         /* shade-read <tgid> <hexaddr> <len>: hex-dump remote bytes
          * (≤224B per call; loop with offsets for pages). */
