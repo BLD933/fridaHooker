@@ -732,6 +732,14 @@ static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
                 return -2;
             nu = (uint32_t)(nm & 0x1FFFFFL);
             w[i] = 0x14000000u | ((((uint32_t)(so >> 2)) & 0x3FFFFFFu));
+            {
+                static int hop_logged = 0;
+                if (!hop_logged && is_bl) {
+                    hop_logged = 1;
+                    pr_info("[kfshade] first BL hop: i=%d ins=%08x tgt=0x%lx slot=0x%lx qpc=0x%lx so=0x%lx w=0x%x\n",
+                            i, ins, tgt, slot, qpc, (unsigned long)so, w[i]);
+                }
+            }
             t[nslots * 8 + 0] = 0xF81F0FFEu; /* str x30,[sp,#-16]! */
             t[nslots * 8 + 1] = 0x90000000u | ((nu & 3u) << 29) |
                                 (((nu >> 2) & 0x7FFFFu) << 5) | 16u;
