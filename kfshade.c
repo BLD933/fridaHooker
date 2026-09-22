@@ -614,6 +614,14 @@ static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
     uint32_t *w = (uint32_t *)b1;
     uint32_t *t = (uint32_t *)b2;
     int i, nslots = 0, nbr = 0, ncc = 0;
+    {
+        static int fx_args_logged = 0;
+        if (!fx_args_logged) {
+            fx_args_logged = 1;
+            pr_info("[kfshade] fixup_branches entry: src_p=0x%lx q1=0x%lx q2=0x%lx\n",
+                    src_p, q1, q2);
+        }
+    }
     for (i = 0; i < 1024; i++) {
         uint32_t ins = w[i];
         unsigned long pc = src_p + (unsigned long)i * 4; /* ORIGIN */
