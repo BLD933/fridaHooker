@@ -1610,6 +1610,11 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                                                 (unsigned long)dst,
                                                 pg2, (unsigned long)aux,
                                                 &nbr, &ncc);
+                        {
+                            uint32_t *dbg2 = (uint32_t *)pg;
+                            pr_info("[kfshade] copy-tramp post words: %08x %08x nbr=%d ncc=%d\n",
+                                    dbg2[0], dbg2[1], nbr, ncc);
+                        }
                     }
                     if (fx == 0 && br == 0) {
                         int fl1 = -99, fl2 = -99;
