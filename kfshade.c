@@ -1595,10 +1595,14 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                                                0x1000, 0);
                     int fx = -9, br = -9, n_adrp = 0, ref_off = 0;
                     int nbr = 0, ncc = 0, w1 = -1, w2 = -1, i;
-                    if (r == 0x1000)
+                    if (r == 0x1000) {
+                        uint32_t *dbg = (uint32_t *)pg;
+                        pr_info("[kfshade] copy-tramp src words: %08x %08x %08x %08x\n",
+                                dbg[0], dbg[1], dbg[2], dbg[3]);
                         fx = ksh_fixup_pcrel(pg, (unsigned long)src,
                                              (unsigned long)dst,
                                              &n_adrp, &ref_off);
+                    }
                     if (fx == 0) {
                         for (i = 0; i < 0x1000; i++)
                             pg2[i] = 0;
