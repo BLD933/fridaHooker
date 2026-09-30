@@ -145,9 +145,11 @@ static inline void k_ltoa(long val, char *buf)
 {
     char tmp[32];
     int i = 0, j = 0, neg = 0;
-    if (val < 0) { neg = 1; val = -val; }
-    if (!val) { buf[0] = '0'; buf[1] = '\0'; return; }
-    while (val) { tmp[i++] = '0' + (int)(val % 10); val /= 10; }
+    unsigned long uval;
+    if (val < 0) { neg = 1; uval = (unsigned long)(-(val + 1)) + 1UL; }
+    else { uval = (unsigned long)val; }
+    if (!uval) { buf[0] = '0'; buf[1] = '\0'; return; }
+    while (uval) { tmp[i++] = '0' + (int)(uval % 10); uval /= 10; }
     if (neg) buf[j++] = '-';
     while (i) buf[j++] = tmp[--i];
     buf[j] = '\0';
@@ -296,8 +298,13 @@ static long genhook_ctl0(const char *args, char *__user out_msg, int outlen)
         k_strncpy(resp, "OK: unhooked\n", sizeof(resp));
 
     } else if (!k_strncmp(args, "list", 4)) {
-        /* list all slots */
-        resp[0] = '\0';
+        /* list all slots — build into a local buffer first, then copy once.
+         * k_strncat with sizeof(resp) as the limit does NOT stop at the
+         * actual string end; it keeps appending past resp's content into
+         * adjacent stack memory. */
+        char listbuf[1024];
+        listbuf[0] = '\0';
+        int total = 0;
         for (int i = 0; i < MAX_HOOKS; i++) {
             if (!g_slots[i].active) continue;
             char id_buf[16], addr_buf[32], hits_buf[16], nargs_buf[16];
@@ -305,44 +312,51 @@ static long genhook_ctl0(const char *args, char *__user out_msg, int outlen)
             k_utoa_hex((uint64_t)(uintptr_t)g_slots[i].func_addr, addr_buf);
             k_ltoa((long)g_slots[i].hits, hits_buf);
             k_ltoa((long)g_slots[i].nargs, nargs_buf);
-            k_strncat(resp, "slot=", sizeof(resp));
-            k_strncat(resp, id_buf, sizeof(resp));
-            k_strncat(resp, " addr=", sizeof(resp));
-            k_strncat(resp, addr_buf, sizeof(resp));
-            k_strncat(resp, " nargs=", sizeof(resp));
-            k_strncat(resp, nargs_buf, sizeof(resp));
-            k_strncat(resp, " hits=", sizeof(resp));
-            k_strncat(resp, hits_buf, sizeof(resp));
-            k_strncat(resp, "\n", sizeof(resp));
+            k_strncat(listbuf, "slot=", sizeof(listbuf));
+            k_strncat(listbuf, id_buf, sizeof(listbuf));
+            k_strncat(listbuf, " addr=", sizeof(listbuf));
+            k_strncat(listbuf, addr_buf, sizeof(listbuf));
+            k_strncat(listbuf, " nargs=", sizeof(listbuf));
+            k_strncat(listbuf, nargs_buf, sizeof(listbuf));
+            k_strncat(listbuf, " hits=", sizeof(listbuf));
+            k_strncat(listbuf, hits_buf, sizeof(listbuf));
+            k_strncat(listbuf, "\n", sizeof(listbuf));
+            total++;
         }
-        if (resp[0] == '\0') {
+        if (total == 0) {
             k_strncpy(resp, "(no active hooks)\n", sizeof(resp));
+        } else {
+            k_strncpy(resp, listbuf, sizeof(resp) - 1);
+            resp[sizeof(resp) - 1] = '\0';
         }
 
     } else if (!k_strncmp(args, "read ", 5)) {
-        /* read <id> */
+        /* read <id> — same overflow risk as list; use a local buffer */
         int id = (int)k_parse_num(args + 5);
         if (id < 0 || id >= MAX_HOOKS || !g_slots[id].active) {
             k_strncpy(resp, "ERR: invalid slot\n", sizeof(resp));
             goto send;
         }
         struct hook_slot *slot = &g_slots[id];
-        resp[0] = '\0';
+        char readbuf[1024];
+        readbuf[0] = '\0';
         for (int i = 0; i < slot->nargs && i < MAX_ARGS; i++) {
             char idx_buf[16], val_buf[32];
             k_ltoa((long)i, idx_buf);
             k_utoa_hex(slot->last_args[i], val_buf);
-            k_strncat(resp, "arg", sizeof(resp));
-            k_strncat(resp, idx_buf, sizeof(resp));
-            k_strncat(resp, "=0x", sizeof(resp));
-            k_strncat(resp, val_buf, sizeof(resp));
-            k_strncat(resp, "\n", sizeof(resp));
+            k_strncat(readbuf, "arg", sizeof(readbuf));
+            k_strncat(readbuf, idx_buf, sizeof(readbuf));
+            k_strncat(readbuf, "=0x", sizeof(readbuf));
+            k_strncat(readbuf, val_buf, sizeof(readbuf));
+            k_strncat(readbuf, "\n", sizeof(readbuf));
         }
         char ret_buf[32];
         k_utoa_hex(slot->last_ret, ret_buf);
-        k_strncat(resp, "ret=0x", sizeof(resp));
-        k_strncat(resp, ret_buf, sizeof(resp));
-        k_strncat(resp, "\n", sizeof(resp));
+        k_strncat(readbuf, "ret=0x", sizeof(readbuf));
+        k_strncat(readbuf, ret_buf, sizeof(readbuf));
+        k_strncat(readbuf, "\n", sizeof(readbuf));
+        k_strncpy(resp, readbuf, sizeof(resp) - 1);
+        resp[sizeof(resp) - 1] = '\0';
 
     } else if (!k_strncmp(args, "clear ", 6)) {
         /* clear <id> */
@@ -376,8 +390,8 @@ static long genhook_ctl0(const char *args, char *__user out_msg, int outlen)
 send:
     n = k_strlen(resp);
     if (n > outlen - 1) n = outlen - 1;
-    compat_copy_to_user(out_msg, resp, n);
-    out_msg[n] = '\0';
+    /* copy n+1 to include the null terminator; never write to __user directly */
+    compat_copy_to_user(out_msg, resp, n + 1);
     return 0;
 }
 
