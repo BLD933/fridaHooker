@@ -31,6 +31,16 @@
 #define DEFAULT_SUPERKEY "su"
 #define MODULE_NAME "kfrida"
 
+/* kernel's kpm_load_result out-struct for SUPERCALL_KPM_LOAD */
+#define KPM_LOAD_RESULT_MAGIC 0x4b504d52
+#define KPM_LOAD_ERROR_MESSAGE_LEN 160
+struct kpm_load_result {
+    unsigned int magic;
+    unsigned int size;
+    int code;
+    char message[KPM_LOAD_ERROR_MESSAGE_LEN];
+};
+
 static volatile int g_running = 1;
 
 static void sig_handler(int sig)
@@ -911,9 +921,18 @@ int main(int argc, char **argv)
         }
         const char *kpm_path = argv[arg_offset + 1];
         printf("[*] Loading KPM module from '%s'...\n", kpm_path);
-        long ret = syscall(__NR_supercall, superkey, encode_kpm_cmd(SUPERCALL_KPM_LOAD), kpm_path, NULL, NULL);
+        /* SUPERCALL_KPM_LOAD's 3rd arg is an out-pointer to the kernel's
+         * kpm_load_result {u32 magic; u32 size; int code; char msg[160]}. Passing
+         * NULL discards the kernel's actual rejection reason, so every failure
+         * collapses to a bare errno. Ask for it. */
+        struct kpm_load_result res;
+        memset(&res, 0, sizeof(res));
+        long ret = syscall(__NR_supercall, superkey, encode_kpm_cmd(SUPERCALL_KPM_LOAD),
+                            kpm_path, NULL, &res);
         if (ret != 0) {
             fprintf(stderr, "[-] sc_kpm_load failed: %ld (errno=%d: %s)\n", ret, errno, strerror(errno));
+            if (res.magic == KPM_LOAD_RESULT_MAGIC)
+                fprintf(stderr, "[-] kernel says: code=%d msg=\"%s\"\n", res.code, res.message);
             return 1;
         }
         printf("[+] Successfully loaded KPM module '%s'!\n", kpm_path);

@@ -6,24 +6,48 @@ CROSS_COMPILE ?= aarch64-linux-gnu-
 KPM_CC = $(CROSS_COMPILE)gcc
 HOST_CC ?= gcc
 
-# Android NDK Clang for native ARM64 userspace binaries
+# Android NDK Clang for native ARM64 userspace binaries.
+# Optional: if the NDK is absent we skip arm64 userspace binaries rather than
+# failing the whole build (the KPMs and host tools still build).
 NDK_BIN ?= /home/bld/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin
 ANDROID_CC ?= $(NDK_BIN)/aarch64-linux-android33-clang
+HAVE_ANDROID_CC := $(shell $(ANDROID_CC) --version >/dev/null 2>&1 && echo 1 || echo 0)
 
 INCLUDE_DIRS := . include patch/include linux/include linux/arch/arm64/include linux/tools/arch/arm64/include
 INCLUDE_FLAGS := $(foreach dir,$(INCLUDE_DIRS),-I$(KP_DIR)/kernel/$(dir))
 
-KPM_CFLAGS := -O2 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-common -mgeneral-regs-only -fno-builtin -mno-outline-atomics
+# -fno-jump-tables is REQUIRED: jump tables emit R_AARCH64_PREL32 data relocs,
+# which the 0.13.3 KPM loader rejects on value overflow once a KP symbol
+# (logkd etc.) is resolved to a kernel address. Verified on device: with the
+# flag the framework's demo-inlinehook loads and hook_wrap2 fires; without it
+# the loader dies with "overflow in relocation type 261".
+KPM_CFLAGS := -O2 -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-common -mgeneral-regs-only -fno-builtin -mno-outline-atomics -fno-pic -fno-pie -mcmodel=small -fno-jump-tables -fno-stack-protector
 
-all: kfrida.kpm test_target kfrida_cli arm64_bins
+all: kfrida.kpm genhook.kpm test_target kfrida_cli
+ifeq ($(HAVE_ANDROID_CC),1)
+all: arm64_bins
+endif
 
 kfrida.kpm: kfrida.o kpm_compat.o
 	${KPM_CC} -r -o $@ $^
+
+genhook.kpm: genhook.o
+	${KPM_CC} -r -o $@ $^
+
+genhook.o: genhook.c
+	${KPM_CC} $(KPM_CFLAGS) $(INCLUDE_FLAGS) -c -o $@ $<
 
 kfrida.o: kfrida.c
 	${KPM_CC} $(KPM_CFLAGS) $(INCLUDE_FLAGS) -c -o $@ $<
 
 kfshade.kpm: kfshade.o kpm_compat.o
+	${KPM_CC} -r -o $@ $^
+
+KPM_LAB_CFLAGS := ${KPM_CFLAGS} -DKSH_LAB_TASK_LOOKUP
+kfshade_lab.o: kfshade.c
+	${KPM_CC} ${KPM_LAB_CFLAGS} ${INCLUDE_FLAGS} -c -o $@ $<
+
+kfshade_lab.kpm: kfshade_lab.o kpm_compat.o
 	${KPM_CC} -r -o $@ $^
 
 kfmile.kpm: kfmile.o kpm_compat.o
@@ -39,7 +63,7 @@ shade_lab_arm64: shade_lab.c
 	${ANDROID_CC} -O2 -Wall -o $@ $<
 
 kpm_compat.o: kpm_compat.c
-	${KPM_CC} $(KPM_CFLAGS) -c -o $@ $<
+	${KPM_CC} $(KPM_CFLAGS) $(INCLUDE_FLAGS) -c -o $@ $<
 
 test_target: test_target.c
 	${HOST_CC} -O2 -Wall -o $@ $<
@@ -47,9 +71,16 @@ test_target: test_target.c
 kfrida_cli: kfrida_cli.c
 	${HOST_CC} -O2 -Wall -o $@ $<
 
+ifeq ($(HAVE_ANDROID_CC),1)
 arm64_bins: test_target.c kfrida_cli.c
 	${ANDROID_CC} -O2 -Wall -o test_target_arm64 test_target.c
 	${ANDROID_CC} -O2 -Wall -o kfrida_cli_arm64 kfrida_cli.c
+	@echo "[+] arm64 userspace binaries built (NDK present)"
+else
+arm64_bins:
+	@echo "[!] NDK not found at $(NDK_BIN) — skipping arm64 userspace binaries"
+	@echo "[!] KPMs and host tools still build. Set NDK_BIN to rebuild these."
+endif
 
 clean:
 	rm -f *.o *.kpm test_target kfrida_cli test_target_arm64 kfrida_cli_arm64

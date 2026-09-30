@@ -1,25 +1,3 @@
-/* kfshade.c — PTE split-view shadow execution (zero .text writes).
- *
- * Adapted patterns from ptehooker (GPL-2.0, xiaokanghub; Kanxue方案C):
- * fault-driven UXN trap + ghost-exec redirect. Reworked for Samsung 4.19
- * realities discovered on-device:
- *  - NO data-symbol resolution (kallsyms is code-only here): ghost PFN is
- *    read back out of a vm_mmap'd page's own PTE instead of VA->PA math
- *    (ptehooker's physvirt_offset cannot resolve on this kernel).
- *  - Slot matching by TGID + mm-pin (ptehooker matches TID: misses worker
- *    threads on multithreaded targets).
- *  - No Java/ART stack: native pages only. No DBI yet (Pass-3 fallthrough
- *    REFUSES loudly; lab pages are crafted to need Pass-2 only).
- *
- * LAB PROTOCOL (see shade_lab.c):
- *  1. target mmaps RW page P, writes F (returns 12), calls P -> 12.
- *  2. target mmaps RW page Q (patched copy, returns 99).
- *  3. KPM shade-arm: alias_va A (VMA-less) -> Q's PFN (from Q's PTE);
- *     UXN-set page P; full TLB flush.
- *  4. call P -> fault (EC 0x20 perm) -> redirect A+off -> 99.
- *  5. reads of P (direct, /proc/pid/mem, GUP) -> original bytes (PFN kept).
- *  6. maps shows 2 anon RW pages only (benign); A invisible.
- */
 #include <compiler.h>
 #include <kpmodule.h>
 #include <hook.h>
@@ -31,7 +9,13 @@
 #include <asm/current.h>
 #include <asm/ptrace.h>
 
+#ifdef KSH_LAB_TASK_LOOKUP
+#define KSH_FAULT_DIAG 1
+KPM_NAME("kfshade_lab");
+#else
+#define KSH_FAULT_DIAG 0
 KPM_NAME("kfshade");
+#endif
 KPM_VERSION("0.2.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("kfrida");
@@ -47,7 +31,8 @@ static int ksh_strlen(const char *s)
 }
 static int ksh_strncmp(const char *a, const char *b, int n)
 {
-    if (!a || !b || n <= 0) return 0;
+    if (!a || !b) return 1;
+    if (n <= 0) return 0;
     while (n-- && *a && (*a == *b)) {
         if (n == 0 || *a == '\0') break;
         a++;
@@ -87,26 +72,144 @@ static long ksh_strtol(const char *s)
  * "shade-mmap  4096" must NOT attach to pid 4096). Returns tgid or -1. */
 static long ksh_parse_tgid(const char *s)
 {
-    long v;
+    unsigned long long v = 0;
+    int digits = 0;
+    if (!s)
+        return -1;
     while (*s == ' ') s++;
     if (*s < '0' || *s > '9')
         return -1;
-    v = ksh_strtol(s);
-    return v > 0 ? v : -1;
-}
-static uint64_t ksh_strtoull_hex(const char *s)
-{
-    uint64_t v = 0;
-    while (*s == ' ') s++;
-    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
-    for (;;) {
-        char c = *s++;
-        if (c >= '0' && c <= '9') v = (v << 4) | (c - '0');
-        else if (c >= 'a' && c <= 'f') v = (v << 4) | (c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F') v = (v << 4) | (c - 'A' + 10);
-        else break;
+    while (*s >= '0' && *s <= '9') {
+        unsigned int digit = (unsigned int)(*s - '0');
+        if (v > (0x7fffffffULL - digit) / 10ULL)
+            return -1;
+        v = v * 10ULL + digit;
+        s++;
+        digits++;
     }
-    return v;
+    if (!digits || !v || (*s && *s != ' '))
+        return -1;
+    return (long)v;
+}
+static int ksh_parse_tgid_strict(const char **sp, pid_t *out)
+{
+    const char *p;
+    unsigned long long v = 0;
+    int digits = 0;
+    if (!sp || !*sp || !out)
+        return -1;
+    p = *sp;
+    while (*p == ' ') p++;
+    if (*p < '0' || *p > '9')
+        return -1;
+    while (*p >= '0' && *p <= '9') {
+        unsigned int digit;
+        if (digits >= 10)
+            return -1;
+        digit = (unsigned int)(*p - '0');
+        if (v > (0x7fffffffULL - digit) / 10ULL)
+            return -1;
+        v = v * 10ULL + digit;
+        p++;
+        digits++;
+    }
+    if (!digits || !v || (*p && *p != ' '))
+        return -1;
+    *out = (pid_t)v;
+    *sp = p;
+    return 0;
+}
+static int ksh_strtoull_hex(const char *s, uint64_t *out)
+{
+    const char *p = s;
+    uint64_t v = 0;
+    int digits = 0;
+    if (!s || !out)
+        return -1;
+    *out = 0;
+    while (*p == ' ') p++;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+        p += 2;
+    while (*p) {
+        uint64_t digit;
+        if (*p >= '0' && *p <= '9')
+            digit = (uint64_t)(*p - '0');
+        else if (*p >= 'a' && *p <= 'f')
+            digit = (uint64_t)(*p - 'a' + 10);
+        else if (*p >= 'A' && *p <= 'F')
+            digit = (uint64_t)(*p - 'A' + 10);
+        else
+            break;
+        if (digits >= 16 ||
+            v > (0xffffffffffffffffULL - digit) / 16ULL)
+            return -1;
+        v = (v << 4) | digit;
+        p++;
+        digits++;
+    }
+    if (!digits || (*p && *p != ' '))
+        return -1;
+    *out = v;
+    return 0;
+}
+static int ksh_parse_hex_strict(const char **sp, uint64_t *out)
+{
+    const char *p;
+    uint64_t v = 0;
+    int digits = 0;
+    if (!sp || !*sp || !out)
+        return -1;
+    p = *sp;
+    while (*p == ' ') p++;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+        p += 2;
+    for (;;) {
+        uint64_t digit;
+        if (digits >= 16)
+            return -1;
+        if (*p >= '0' && *p <= '9')
+            digit = (uint64_t)(*p - '0');
+        else if (*p >= 'a' && *p <= 'f')
+            digit = (uint64_t)(*p - 'a' + 10);
+        else if (*p >= 'A' && *p <= 'F')
+            digit = (uint64_t)(*p - 'A' + 10);
+        else
+            break;
+        if (v > (0xffffffffffffffffULL - digit) / 16ULL)
+            return -1;
+        v = (v << 4) | digit;
+        p++;
+        digits++;
+    }
+    if (!digits || (*p && *p != ' '))
+        return -1;
+    *out = v;
+    *sp = p;
+    return 0;
+}
+static int ksh_args_end(const char *p)
+{
+    if (!p)
+        return 0;
+    while (*p == ' ') p++;
+    return !*p;
+}
+static int ksh_command_token(const char *args, const char *token)
+{
+    int n = 0;
+    if (!args || !token)
+        return 0;
+    while (token[n] && args[n] && token[n] == args[n])
+        n++;
+    if (token[n])
+        return 0;
+    return !args[n] || args[n] == ' ';
+}
+
+static int ksh_page_arg_ok(uint64_t page)
+{
+    return page && !(page & 0xFFFULL) &&
+           page <= (uint64_t)(~(unsigned long)0) - 0x1000ULL;
 }
 static void ksh_utoa_hex(uint64_t v, char *buf)
 {
@@ -131,15 +234,31 @@ enum ksh_pid_type { KSH_PIDTYPE_PID, KSH_PIDTYPE_TGID };
 struct ksh_pid_ns;
 static pid_t (*p_task_pid_nr_ns)(void *task, int type, void *ns) = 0;
 static void *(*p_find_get_task_by_vpid)(int nr) = 0;
+#ifndef KSH_LAB_TASK_LOOKUP
+extern int kp_task_compat_init(long (*probe_read)(void *dst, const void *src,
+                                                   unsigned long size));
+extern void kp_put_task_struct(void *task);
+#endif
 static void (*p_put_task_struct)(void *task) = 0;
+#ifdef KSH_LAB_TASK_LOOKUP
+static void *(*p_find_task_by_vpid)(int nr) = 0;
+static void ksh_lab_put_task_noop(void *task)
+{
+    (void)task;
+}
+static void *ksh_lab_find_get_task_by_vpid(int nr)
+{
+    if (!p_find_task_by_vpid)
+        return 0;
+    return p_find_task_by_vpid(nr);
+}
+#endif
 static void *(*p_get_task_mm)(void *task) = 0;
 static void (*p_mmput)(void *mm) = 0;
 static int (*p_access_remote_vm)(void *mm, unsigned long addr, void *buf,
                                  int len, unsigned int gup_flags) = 0;
 static long (*p_probe_kernel_read)(void *dst, const void *src,
                                    unsigned long size) = 0;
-static void *(*p_find_vma)(void *mm, unsigned long addr) = 0;
-static void (*p_rb_erase)(void *node, void *root) = 0;
 static int (*p_apply_to_page_range)(void *mm, unsigned long addr,
                                     unsigned long size,
                                     int (*fn)(void *pte, unsigned long token,
@@ -167,6 +286,7 @@ static void (*p_flush_icache_range)(unsigned long start,
 #define KSH_PROT_RW 0x3u
 #define KSH_MAP_ANON 0x20u
 #define KSH_MAP_PRIVATE 0x02u
+#define KSH_MAP_LOCKED 0x2000u
 #define KSH_MAP_FIXED_NOREPLACE 0x100000u
 
 static inline pid_t ksh_current_tgid(void)
@@ -178,8 +298,19 @@ static inline pid_t ksh_current_tgid(void)
 
 /* ---- PTE helpers (ARM64 PTE layout is architectural, 4.19-safe) ---- */
 #define KSH_PTE_VALID  (1UL << 0)
+#define KSH_PTE_AF (1UL << 10)
 #define KSH_PTE_UXN    (1UL << 54)
 #define KSH_PTE_PFN_MASK 0x0000FFFFFFFFF000UL
+#define KSH_PTE_PRESERVE_MASK (KSH_PTE_AF | (1UL << 51) | (1UL << 55))
+#define KSH_PTE_TYPE_MASK (3UL << 0)
+#define KSH_PTE_TYPE_PAGE (3UL << 0)
+#define KSH_PTE_TABLE_BIT (1UL << 1)
+#define KSH_PTE_CONT (1UL << 52)
+#define KSH_PTE_SPECIAL (1UL << 56)
+#define KSH_PTE_DEVMAP (1UL << 57)
+#ifndef KSH_FAULT_PTE_VERIFY
+#define KSH_FAULT_PTE_VERIFY 1
+#endif
 
 struct ksh_pte_op {
     int mode; /* 0=read, 1=write word */
@@ -199,6 +330,43 @@ static int ksh_pte_op_cb(void *pte, unsigned long token, unsigned long addr,
         *p = ctx->write_val;
     return 0;
 }
+struct ksh_pte_replace {
+    uint64_t expected;
+    uint64_t desired;
+    int matched;
+};
+static int ksh_pte_replace_cb(void *pte, unsigned long token,
+                              unsigned long addr, void *data)
+{
+    struct ksh_pte_replace *ctx = (struct ksh_pte_replace *)data;
+    uint64_t *p = (uint64_t *)pte;
+    (void)token;
+    (void)addr;
+    if ((*p & ~KSH_PTE_PRESERVE_MASK) !=
+        (ctx->expected & ~KSH_PTE_PRESERVE_MASK))
+        return 1;
+    *p = (ctx->desired & ~KSH_PTE_PRESERVE_MASK) |
+         (*p & KSH_PTE_PRESERVE_MASK);
+    ctx->matched = 1;
+    return 0;
+}
+static int ksh_pte_replace_if(void *mm, unsigned long va,
+                              uint64_t expected, uint64_t desired)
+{
+    struct ksh_pte_replace ctx;
+    int rc;
+    if (!p_apply_to_page_range)
+        return -1;
+    ctx.expected = expected;
+    ctx.desired = desired;
+    ctx.matched = 0;
+    rc = p_apply_to_page_range(mm, va & ~0xFFFUL, 0x1000,
+                               ksh_pte_replace_cb, &ctx);
+    if (rc)
+        return -1;
+    return ctx.matched ? 0 : -2;
+}
+
 static uint64_t ksh_pte_read(void *mm, unsigned long va)
 {
     struct ksh_pte_op op;
@@ -212,16 +380,18 @@ static uint64_t ksh_pte_read(void *mm, unsigned long va)
         return 0;
     return v;
 }
-static int ksh_pte_write(void *mm, unsigned long va, uint64_t word)
+static int ksh_pte_identity_match(uint64_t live, uint64_t expected)
 {
-    struct ksh_pte_op op;
-    if (!p_apply_to_page_range)
-        return -1;
-    op.mode = 1;
-    op.out_val = 0;
-    op.write_val = word;
-    return p_apply_to_page_range(mm, va & ~0xFFFUL, 0x1000, ksh_pte_op_cb,
-                                 &op);
+    return (live & ~KSH_PTE_PRESERVE_MASK) ==
+           (expected & ~KSH_PTE_PRESERVE_MASK);
+}
+static int ksh_pte_normal_leaf(uint64_t pte)
+{
+    return (pte & KSH_PTE_VALID) &&
+           (pte & KSH_PTE_TYPE_MASK) == KSH_PTE_TYPE_PAGE &&
+           (pte & KSH_PTE_TABLE_BIT) &&
+           !(pte & (KSH_PTE_CONT | KSH_PTE_SPECIAL | KSH_PTE_DEVMAP)) &&
+           (pte & KSH_PTE_PFN_MASK);
 }
 static inline void ksh_tlb_flush_all(void)
 {
@@ -231,50 +401,362 @@ static inline void ksh_tlb_flush_all(void)
                      "isb\n\t" ::: "memory");
 }
 
+#define KSH_MAX_Q_PAGES 32
+struct ksh_q_page {
+    int active;
+    pid_t tgid;
+    void *mm;
+    unsigned long va;
+    uint64_t pfn;
+    uint64_t generation;
+};
+struct ksh_q_ref {
+    int slot;
+    uint64_t pfn;
+    uint64_t generation;
+};
+static struct ksh_q_page g_q_pages[KSH_MAX_Q_PAGES];
+static uint64_t g_q_generation;
+
+static int ksh_q_registry_full(void)
+{
+    int i;
+    for (i = 0; i < KSH_MAX_Q_PAGES; i++)
+        if (!g_q_pages[i].active)
+            return 0;
+    return 1;
+}
+
+static int ksh_q_register(pid_t tgid, void *task, void *mm,
+                          unsigned long page)
+{
+    unsigned char touch;
+    unsigned char value;
+    uint64_t pte, live;
+    uint64_t generation;
+    void *mm_ref = 0;
+    int i, slot = -1, rc = -1;
+    if (tgid <= 0 || !task || ksh_is_err(task) || !mm || ksh_is_err(mm) ||
+        !ksh_page_arg_ok(page) || !p_get_task_mm || !p_mmput ||
+        !p_access_remote_vm || !p_apply_to_page_range ||
+        ksh_q_registry_full())
+        return -1;
+    for (i = 0; i < KSH_MAX_Q_PAGES; i++) {
+        if (g_q_pages[i].active && g_q_pages[i].mm == mm &&
+            g_q_pages[i].va == page)
+            return -2;
+        if (slot < 0 && !g_q_pages[i].active)
+            slot = i;
+    }
+    if (slot < 0)
+        return -1;
+    mm_ref = p_get_task_mm(task);
+    if (!mm_ref || ksh_is_err(mm_ref)) {
+        rc = -5;
+        goto fail;
+    }
+    if (mm_ref != mm) {
+        rc = -5;
+        goto fail;
+    }
+    if (p_access_remote_vm(mm, page, &touch, 1, KSH_FOLL_TOUCH) != 1) {
+        rc = -3;
+        goto fail;
+    }
+    value = touch;
+    if (p_access_remote_vm(mm, page, &value, 1,
+                           KSH_FOLL_WRITE | KSH_FOLL_TOUCH) != 1) {
+        rc = -3;
+        goto fail;
+    }
+    pte = ksh_pte_read(mm, page);
+    live = ksh_pte_read(mm, page);
+    if (!ksh_pte_normal_leaf(pte) || !ksh_pte_normal_leaf(live) ||
+        !ksh_pte_identity_match(live, pte)) {
+        rc = -4;
+        goto fail;
+    }
+    generation = ++g_q_generation;
+    if (!generation)
+        generation = ++g_q_generation;
+    g_q_pages[slot].tgid = tgid;
+    g_q_pages[slot].mm = mm_ref;
+    g_q_pages[slot].va = page;
+    g_q_pages[slot].pfn = pte & KSH_PTE_PFN_MASK;
+    g_q_pages[slot].generation = generation;
+    __atomic_store_n(&g_q_pages[slot].active, 1, __ATOMIC_RELEASE);
+    mm_ref = 0;
+    return 0;
+fail:
+    if (mm_ref && !ksh_is_err(mm_ref))
+        p_mmput(mm_ref);
+    return rc;
+}
+
+static int ksh_q_get(void *mm, unsigned long page, struct ksh_q_ref *ref,
+                     uint64_t *pte_out)
+{
+    int i;
+    struct ksh_q_page *q;
+    uint64_t pte;
+    if (!mm || ksh_is_err(mm) || !ref || !ksh_page_arg_ok(page))
+        return -1;
+    for (i = 0; i < KSH_MAX_Q_PAGES; i++) {
+        q = &g_q_pages[i];
+        if (q->active && q->mm == mm && q->va == page)
+            break;
+    }
+    if (i == KSH_MAX_Q_PAGES)
+        return -2;
+    if (!g_q_pages[i].mm || ksh_is_err(g_q_pages[i].mm))
+        return -3;
+    pte = ksh_pte_read(mm, page);
+    if (!ksh_pte_normal_leaf(pte) ||
+        (pte & KSH_PTE_PFN_MASK) != g_q_pages[i].pfn)
+        return -3;
+    ref->slot = i;
+    ref->pfn = g_q_pages[i].pfn;
+    ref->generation = g_q_pages[i].generation;
+    if (pte_out)
+        *pte_out = pte;
+    return 0;
+}
+
+static int ksh_q_validate(void *mm, unsigned long page,
+                          const struct ksh_q_ref *ref, uint64_t *pte_out)
+{
+    const struct ksh_q_page *q;
+    uint64_t pte;
+    if (!mm || ksh_is_err(mm) || !ref || ref->slot < 0 ||
+        ref->slot >= KSH_MAX_Q_PAGES)
+        return -1;
+    q = &g_q_pages[ref->slot];
+    if (!q->active || !q->mm || ksh_is_err(q->mm) || q->mm != mm ||
+        q->va != page || q->pfn != ref->pfn ||
+        q->generation != ref->generation)
+        return -2;
+    pte = ksh_pte_read(mm, page);
+    if (!ksh_pte_normal_leaf(pte) ||
+        (pte & KSH_PTE_PFN_MASK) != ref->pfn)
+        return -2;
+    if (pte_out)
+        *pte_out = pte;
+    return 0;
+}
+
+static int ksh_q_remove(void *mm, unsigned long page, uint64_t generation)
+{
+    int i;
+    for (i = 0; i < KSH_MAX_Q_PAGES; i++) {
+        struct ksh_q_page *q = &g_q_pages[i];
+        void *mm_ref;
+        if (!q->active || q->mm != mm || q->va != page ||
+            q->generation != generation)
+            continue;
+        mm_ref = q->mm;
+        q->active = 0;
+        q->tgid = 0;
+        q->mm = 0;
+        q->va = 0;
+        q->pfn = 0;
+        q->generation = 0;
+        if (mm_ref && !ksh_is_err(mm_ref))
+            p_mmput(mm_ref);
+        return 1;
+    }
+    return 0;
+}
+
+static void ksh_q_remove_all(void)
+{
+    int i;
+    for (i = 0; i < KSH_MAX_Q_PAGES; i++) {
+        struct ksh_q_page *q = &g_q_pages[i];
+        void *mm_ref;
+        if (!q->active)
+            continue;
+        mm_ref = q->mm;
+        q->active = 0;
+        q->tgid = 0;
+        q->mm = 0;
+        q->va = 0;
+        q->pfn = 0;
+        q->generation = 0;
+        if (mm_ref && !ksh_is_err(mm_ref))
+            p_mmput(mm_ref);
+    }
+}
+
+static const char *ksh_map_lock_state(int locked)
+{
+    return locked ? "locked (MAP_LOCKED)" : "MAP_LOCKED required";
+}
+
 /* ---- shadow slots ---- */
 #define KSH_MAX_SLOTS 8
 struct ksh_slot {
     int active;
+    int cleanup_failed;
     pid_t tgid;
-    void *mm;               /* pinned ref while armed */
-    uint64_t target_page;   /* UXN'd original page (reads see orig) */
+    void *mm;
+    uint64_t target_page;
     uint64_t target_orig_pte;
-    uint64_t alias_va;      /* VMA-less executable alias */
-    uint64_t alias_orig_pte;/* must be 0 (invalid) at install */
-    uint64_t exec_base;     /* == alias_va (exec view base) */
+    uint64_t alias_va;
+    uint64_t alias_orig_pte;
+    uint64_t alias_generation;
+    uint64_t exec_base;
     uint64_t hits;
     uint64_t pass3_refused;
+    unsigned int reap_misses;
 };
 static struct ksh_slot g_slots[KSH_MAX_SLOTS];
 static pid_t g_dbg_tgid = 0; /* attach-equivalent: which tgid we serve */
 
-static int ksh_mm_match(void)
+static unsigned char g_copy_buf[0x1000];
+static unsigned char g_tramp_buf2[0x1000];
+static int g_copy_busy;
+static int g_ctl_busy;
+static int g_worker_reap_busy;
+static int g_map_work_busy;
+static int g_map_near_work_busy;
+static int g_flush_work_busy;
+#define KSH_FAULT_STATE_CLOSED 1U
+#define KSH_FAULT_STATE_COUNT_INC 2U
+#define KSH_FAULT_STATE_COUNT_MASK (~1U)
+#define KSH_DRAIN_SPINS 4096UL
+#define KSH_WORKER_DRAIN_SPINS 262144UL
+static unsigned int g_fault_state;
+#if KSH_FAULT_DIAG
+static uint64_t g_fault_calls;
+static uint64_t g_fault_far;
+static uint64_t g_fault_esr;
+static uint64_t g_fault_reject_ec;
+static uint64_t g_fault_reject_ifsc;
+static uint64_t g_fault_reject_regs;
+static uint64_t g_fault_reject_mm;
+static uint64_t g_fault_reject_slot;
+static uint64_t g_fault_reject_verify;
+static uint64_t g_fault_target_calls;
+static uint64_t g_fault_target_far;
+static uint64_t g_fault_target_esr;
+#endif
+static int g_shutdown = 0;
+
+static void ksh_fault_state_close(void)
 {
-    /* Called from atomic fault context: get_task_mm takes task_lock
-     * (spinlock, atomic-safe); the running task holds its own mm ref so
-     * our mmput can never drop the last ref here (no sleep possible). */
-    void *cur_mm;
-    int ok;
-    if (!g_dbg_tgid || !p_get_task_mm || !p_mmput)
-        return 0;
-    cur_mm = p_get_task_mm(current);
-    if (!cur_mm || ksh_is_err(cur_mm))
-        return 0;
-    /* find pinned mm for this tgid */
-    ok = 0;
-    {
-        int i;
-        for (i = 0; i < KSH_MAX_SLOTS; i++) {
-            if (g_slots[i].active && g_slots[i].tgid == g_dbg_tgid &&
-                g_slots[i].mm == cur_mm) {
-                ok = 1;
-                break;
-            }
-        }
-    }
-    p_mmput(cur_mm);
-    return ok;
+    __atomic_fetch_or(&g_fault_state, KSH_FAULT_STATE_CLOSED,
+                      __ATOMIC_ACQ_REL);
 }
+
+static void ksh_fault_state_reopen(void)
+{
+    if (__atomic_load_n(&g_shutdown, __ATOMIC_ACQUIRE))
+        return;
+    __atomic_fetch_and(&g_fault_state, ~KSH_FAULT_STATE_CLOSED,
+                       __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&g_shutdown, __ATOMIC_ACQUIRE))
+        ksh_fault_state_close();
+}
+
+static int ksh_fault_handlers_busy(void)
+{
+    return (__atomic_load_n(&g_fault_state, __ATOMIC_ACQUIRE) &
+            KSH_FAULT_STATE_COUNT_MASK) != 0;
+}
+
+static int ksh_wait_fault_handlers(void)
+{
+    unsigned long spins = 0;
+    while (ksh_fault_handlers_busy()) {
+        if (spins++ >= KSH_DRAIN_SPINS)
+            return -1;
+        if (p_schedule)
+            p_schedule();
+        else
+            __asm__ volatile("yield" ::: "memory");
+    }
+    return 0;
+}
+
+static int ksh_runtime_busy(void)
+{
+    return ksh_fault_handlers_busy() ||
+           __atomic_load_n(&g_ctl_busy, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&g_worker_reap_busy, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&g_copy_busy, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&g_map_work_busy, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&g_map_near_work_busy, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&g_flush_work_busy, __ATOMIC_ACQUIRE);
+}
+
+static int ksh_wait_runtime_quiescent(void)
+{
+    unsigned long spins = 0;
+    while (ksh_runtime_busy()) {
+        if (spins++ >= KSH_WORKER_DRAIN_SPINS)
+            return -1;
+        if (p_schedule)
+            p_schedule();
+        else
+            __asm__ volatile("yield" ::: "memory");
+    }
+    return 0;
+}
+
+static int ksh_runtime_workers_busy(void)
+{
+    return ksh_fault_handlers_busy() ||
+           __atomic_load_n(&g_worker_reap_busy, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&g_copy_busy, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&g_map_work_busy, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&g_map_near_work_busy, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&g_flush_work_busy, __ATOMIC_ACQUIRE);
+}
+
+static int ksh_wait_runtime_workers(void)
+{
+    unsigned long spins = 0;
+    while (ksh_runtime_workers_busy()) {
+        if (spins++ >= KSH_WORKER_DRAIN_SPINS)
+            return -1;
+        if (p_schedule)
+            p_schedule();
+        else
+            __asm__ volatile("yield" ::: "memory");
+    }
+    return 0;
+}
+
+static int ksh_slot_overlap(void *mm, unsigned long va, uint64_t pte)
+{
+    int i;
+    uint64_t pfn = pte & KSH_PTE_PFN_MASK;
+    for (i = 0; i < KSH_MAX_SLOTS; i++) {
+        struct ksh_slot *s = &g_slots[i];
+        if ((!s->active && !s->cleanup_failed) || s->mm != mm)
+            continue;
+        if (s->target_page == va || s->alias_va == va ||
+            (s->target_orig_pte & KSH_PTE_PFN_MASK) == pfn ||
+            (s->alias_orig_pte & KSH_PTE_PFN_MASK) == pfn)
+            return 1;
+    }
+    return 0;
+}
+
+static void *ksh_current_mm(void)
+{
+    void *mm;
+    if (!p_get_task_mm || !p_mmput)
+        return 0;
+    mm = p_get_task_mm(current);
+    if (!mm || ksh_is_err(mm))
+        return 0;
+    return mm;
+}
+
+#define KSH_PT_REGS_PC_OFF 256UL
+_Static_assert(__builtin_offsetof(struct pt_regs, pc) == KSH_PT_REGS_PC_OFF,
+               "unexpected arm64 pt_regs layout");
 
 /* ---- fault handler (do_mem_abort before-hook, argno 3) ---- */
 static void ksh_after_abort(hook_fargs6_t *args, void *udata)
@@ -282,7 +764,7 @@ static void ksh_after_abort(hook_fargs6_t *args, void *udata)
     (void)args;
     (void)udata;
 }
-static void ksh_before_abort(hook_fargs6_t *args, void *udata)
+static void ksh_before_abort_inner(hook_fargs6_t *args, void *udata)
 {
     unsigned long far = (unsigned long)args->args[0];
     unsigned int esr = (unsigned int)args->args[1];
@@ -291,143 +773,159 @@ static void ksh_before_abort(hook_fargs6_t *args, void *udata)
     unsigned long far_page;
     unsigned long *pc_ptr;
     pid_t tgid;
+    void *cur_mm = 0;
     int i;
     (void)udata;
+    if (__atomic_load_n(&g_shutdown, __ATOMIC_ACQUIRE))
+        return;
 
+#if KSH_FAULT_DIAG
+    __atomic_fetch_add(&g_fault_calls, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_fault_far, far, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_fault_esr, esr, __ATOMIC_RELAXED);
+    for (i = 0; i < KSH_MAX_SLOTS; i++) {
+        if (__atomic_load_n(&g_slots[i].active, __ATOMIC_ACQUIRE) &&
+            g_slots[i].target_page == (far & ~0xFFFUL)) {
+            __atomic_fetch_add(&g_fault_target_calls, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_fault_target_far, far, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_fault_target_esr, esr, __ATOMIC_RELAXED);
+            break;
+        }
+    }
+#endif
     ec = (esr >> 26) & 0x3FU;
-    if (ec != 0x20)
-        return; /* not Instruction Abort from lower EL */
+    if (ec != 0x20) {
+#if KSH_FAULT_DIAG
+        __atomic_fetch_add(&g_fault_reject_ec, 1, __ATOMIC_RELAXED);
+#endif
+        return;
+    }
     ifsc = esr & 0x3FU;
-    if (ifsc < 0x0CU || ifsc > 0x0FU)
-        return; /* not permission fault (UXN trap signature) */
+    if (ifsc < 0x0CU || ifsc > 0x0FU) {
+#if KSH_FAULT_DIAG
+        __atomic_fetch_add(&g_fault_reject_ifsc, 1, __ATOMIC_RELAXED);
+#endif
+        return;
+    }
     /* F1: regs comes from hook args — validate readability BEFORE the
      * pc write. A stale/mismatched regs pointer here faults inside the
      * abort handler (nested el1_da panic). p_probe_kernel_read is
      * atomic-safe (fixup-based, no sleep). */
-    if (!regs || !p_probe_kernel_read)
+    if (!regs || !p_probe_kernel_read) {
+#if KSH_FAULT_DIAG
+        __atomic_fetch_add(&g_fault_reject_regs, 1, __ATOMIC_RELAXED);
+#endif
         return;
+    }
     {
-        struct pt_regs tmp;
-        if (p_probe_kernel_read(&tmp, regs, sizeof(tmp)) != 0)
+        unsigned long pc;
+        if (p_probe_kernel_read(&pc, (char *)regs + KSH_PT_REGS_PC_OFF,
+                                sizeof(pc)) != 0) {
+#if KSH_FAULT_DIAG
+            __atomic_fetch_add(&g_fault_reject_regs, 1, __ATOMIC_RELAXED);
+#endif
             return;
+        }
     }
 
     tgid = ksh_current_tgid();
-    if (g_dbg_tgid <= 0 || tgid != g_dbg_tgid)
-        return;
-    if (!ksh_mm_match())
-        return; /* recycled pid with same number: ignore */
-
     far_page = far & ~0xFFFUL;
-    pc_ptr = (unsigned long *)((char *)regs + 0x100); /* pt_regs->pc */
+    cur_mm = ksh_current_mm();
+    if (!cur_mm) {
+#if KSH_FAULT_DIAG
+        __atomic_fetch_add(&g_fault_reject_mm, 1, __ATOMIC_RELAXED);
+#endif
+        return;
+    }
+    pc_ptr = (unsigned long *)((char *)regs + KSH_PT_REGS_PC_OFF);
 
     for (i = 0; i < KSH_MAX_SLOTS; i++) {
         struct ksh_slot *s = &g_slots[i];
         uint64_t off;
-        if (!s->active || s->tgid != tgid)
-            continue;
-        if (s->target_page != far_page)
+        if (!__atomic_load_n(&s->active, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&s->cleanup_failed, __ATOMIC_ACQUIRE) ||
+            s->tgid != tgid || s->mm != cur_mm ||
+            s->target_page != far_page)
             continue;
         off = far - far_page;
         if (off >= 0x1000)
             continue;
-        /* Pass-2 exact redirect into the executable alias view. */
-        /* TEMP-DBG (redirect-death hunt): trace every redirect. */
-        {
-            static int ksh_dbg_n = 0;
-            if (ksh_dbg_n < 8) {
-                unsigned long long pc_before = 0;
-                ksh_dbg_n++;
-                if (!p_probe_kernel_read ||
-                    p_probe_kernel_read(&pc_before,
-                        (const void *)pc_ptr, 8) != 0)
-                    pc_before = 0xBAD0ULL;
-                pr_info("[kfshade] REDIRECT far=0x%lx esr=0x%x pc_reg=0x%llx resume=0x%lx slot_page=0x%llx exec=0x%llx off=0x%llx\n",
-                        far, esr, pc_before,
-                        (unsigned long)(s->exec_base + off),
-                        (unsigned long long)s->target_page,
-                        (unsigned long long)s->exec_base,
-                        (unsigned long long)off);
-            }
+#if KSH_FAULT_PTE_VERIFY
+        if (!ksh_pte_identity_match(
+                ksh_pte_read(cur_mm, s->target_page),
+                s->target_orig_pte | KSH_PTE_UXN) ||
+            !ksh_pte_identity_match(
+                ksh_pte_read(cur_mm, s->alias_va),
+                s->alias_orig_pte & ~KSH_PTE_UXN)) {
+#if KSH_FAULT_DIAG
+            __atomic_fetch_add(&g_fault_reject_verify, 1,
+                               __ATOMIC_RELAXED);
+#endif
+            continue;
         }
+#endif
         *pc_ptr = (unsigned long)(s->exec_base + off);
         args->skip_origin = 1;
-        s->hits++;
+        __atomic_add_fetch(&s->hits, 1, __ATOMIC_RELAXED);
+        p_mmput(cur_mm);
         return;
     }
-    /* No slot: NOT our trap (real UXN violation elsewhere, or Pass-3
-     * traffic when DBI lands). Do not consume: let the kernel SIGSEGV
-     * normally rather than masking a real crash. */
+#if KSH_FAULT_DIAG
+    __atomic_fetch_add(&g_fault_reject_slot, 1, __ATOMIC_RELAXED);
+#endif
+    p_mmput(cur_mm);
 }
 
-/* ---- VMA hole finder (4.19 rbtree: find_vma, no maple trees here) ---- */
-struct ksh_vma_head {
-    unsigned long vm_start;
-    unsigned long vm_end;
-};
-static unsigned long ksh_find_hole(void *mm, unsigned long near,
-                                   unsigned long range)
+static void ksh_before_abort(hook_fargs6_t *args, void *udata)
 {
-    unsigned long lo = near > range ? near - range : 0x10000UL;
-    unsigned long hi = near + range;
-    unsigned long a;
-    if (!p_find_vma)
-        return 0;
-    for (a = (near & ~0xFFFUL); a >= lo && a < hi; ) {
-        /* walk outward alternating; simple linear probe is fine for lab */
-        void *vma = p_find_vma(mm, a);
-        unsigned long vs = 0, ve = 0;
-        if (vma && !ksh_is_err(vma)) {
-            vs = ((struct ksh_vma_head *)vma)->vm_start;
-            ve = ((struct ksh_vma_head *)vma)->vm_end;
-        }
-        if (!vma || ksh_is_err(vma) || a + 0x1000 <= vs) {
-            /* candidate gap at a: verify PTE invalid too */
-            uint64_t pte = ksh_pte_read(mm, a);
-            if (!(pte & KSH_PTE_VALID))
-                return a;
-            a += 0x1000;
-        } else {
-            a = (ve + 0xFFFUL) & ~0xFFFUL;
-            if (a <= ve)
-                break;
-        }
-        if (a < lo)
+    unsigned int state;
+    if (__atomic_load_n(&g_shutdown, __ATOMIC_ACQUIRE))
+        return;
+    for (;;) {
+        state = __atomic_load_n(&g_fault_state, __ATOMIC_ACQUIRE);
+        if ((state & KSH_FAULT_STATE_COUNT_MASK) ==
+            KSH_FAULT_STATE_COUNT_MASK)
+            return;
+        if (__atomic_compare_exchange_n(&g_fault_state, &state,
+                                       state + KSH_FAULT_STATE_COUNT_INC,
+                                       0, __ATOMIC_ACQ_REL,
+                                       __ATOMIC_ACQUIRE))
             break;
     }
-    return 0;
+    state = __atomic_load_n(&g_fault_state, __ATOMIC_ACQUIRE);
+    if (state & KSH_FAULT_STATE_CLOSED) {
+        __atomic_sub_fetch(&g_fault_state, KSH_FAULT_STATE_COUNT_INC,
+                           __ATOMIC_ACQ_REL);
+        return;
+    }
+    ksh_before_abort_inner(args, udata);
+    __atomic_sub_fetch(&g_fault_state, KSH_FAULT_STATE_COUNT_INC,
+                       __ATOMIC_ACQ_REL);
 }
 
 /* ---- CTL ---- */
 static void *ksh_dbg_hook = 0;
 static int ksh_hook_installed = 0;
 
-/* VMA hide (unlink list+rbtree, keep PTEs). 4.19 == 5.4 offsets here
- * (verified empirically: pointer returned by find_vma must cover the
- * queried VA, else REFUSE). Leaves map_count stale (conservative side),
- * pages unreclaimable while hidden (fine: ghost must stay resident). */
-static int ksh_hide_vma(void *mm, unsigned long va)
+static int ksh_ensure_abort_hook(void)
 {
-    void *vma, *prev, *next;
-    unsigned long vs, ve;
-    if (!p_find_vma || !p_rb_erase)
+    hook_err_t herr;
+    if (__atomic_load_n(&g_shutdown, __ATOMIC_ACQUIRE))
         return -1;
-    vma = p_find_vma(mm, va);
-    if (!vma || ksh_is_err(vma))
+    if (ksh_hook_installed)
+        return 0;
+    if (!p_do_mem_abort_addr)
         return -1;
-    vs = *(unsigned long *)vma;
-    ve = *((unsigned long *)vma + 1);
-    if (!(vs <= va && va < ve))
-        return -2; /* layout mismatch: refuse rather than corrupt */
-    p_rb_erase((char *)vma + 0x20, (char *)mm + 0x08);
-    prev = *(void **)((char *)vma + 0x18);
-    next = *(void **)((char *)vma + 0x10);
-    if (prev)
-        *(void **)((char *)prev + 0x10) = next;
-    else
-        *(void **)((char *)mm + 0x00) = next;
-    if (next)
-        *(void **)((char *)next + 0x18) = prev;
+    herr = hook_wrap(p_do_mem_abort_addr, 3,
+                     (void *)ksh_before_abort,
+                     (void *)ksh_after_abort, 0);
+    if (herr) {
+        pr_info("[kfshade] abort hook_wrap(do_mem_abort) failed: %d\n",
+                (int)herr);
+        return -1;
+    }
+    ksh_hook_installed = 1;
+    pr_info("[kfshade] hooked do_mem_abort\n");
     return 0;
 }
 
@@ -435,177 +933,250 @@ static int ksh_hide_vma(void *mm, unsigned long va)
  * directly since vm_mmap operates on current->mm) ---- */
 struct ksh_map_work {
     void *mm;
+    void *thread;
     unsigned long len;
     unsigned long addr; /* result */
     unsigned long hint; /* 0 = anywhere; else preferred VA (no FIXED) */
+    int locked;
     int done;
+    int deferred;
 };
+static struct ksh_map_work g_map_work;
+static struct ksh_map_work g_map_near_work;
 static int ksh_map_fn(void *data)
 {
     struct ksh_map_work *w = (struct ksh_map_work *)data;
     unsigned long a = 0;
-    if (!w || !w->mm || !p_use_mm_k || !p_unuse_mm_k || !p_vm_mmap)
-        goto out;
-    p_use_mm_k(w->mm);
-    a = p_vm_mmap(0, w->hint, w->len, KSH_PROT_RW,
-                  KSH_MAP_PRIVATE | KSH_MAP_ANON, 0);
-    if (a && !ksh_is_err((const void *)a) && p_find_vma) {
-        /* Pin the Q page against reclaim: the shade hides Q's VMA
-         * from the rbtree, so an evicted Q could never fault back
-         * in (find_vma fails -> SIGSEGV ~45ms after arm on a
-         * thrashing phone). VM_LOCKED (bit 25) makes resident pages
-         * unevictable; later faults mlock on arrival.
-         * vm_area_struct (4.19, 64-bit): start+0 end+8 next+0x10
-         * prev+0x18 rb+0x20 gap+0x38 mm+0x40 prot+0x48 flags+0x50. */
-        void *vma = p_find_vma(w->mm, a);
-        if (vma && !ksh_is_err(vma)) {
-            unsigned long *fl = (unsigned long *)((char *)vma + 0x50);
-            unsigned long before = *fl;
-            *fl |= 0x02000000UL;
-            /* TEMP-DBG: verify the lock write sticks. */
-            pr_info("[kfshade] QLOCK vma=%p flags_before=0x%lx flags_after=0x%lx\n",
-                    vma, before, *fl);
-        } else {
-            pr_info("[kfshade] QLOCK find_vma failed vma=%p\n", vma);
-        }
+    void *mm;
+    if (!w)
+        return 0;
+    mm = __atomic_load_n(&w->mm, __ATOMIC_ACQUIRE);
+    w->locked = 0;
+    if (mm && !ksh_is_err(mm) && p_use_mm_k && p_unuse_mm_k &&
+        p_vm_mmap && p_mmput) {
+        p_use_mm_k(mm);
+        a = p_vm_mmap(0, w->hint, w->len, KSH_PROT_RW,
+                      KSH_MAP_PRIVATE | KSH_MAP_ANON | KSH_MAP_LOCKED, 0);
+        if (a && !ksh_is_err((const void *)a))
+            w->locked = 1;
+        else
+            a = 0;
+        p_unuse_mm_k(mm);
     }
-    p_unuse_mm_k(w->mm);
-out:
+    if (mm && !ksh_is_err(mm) && p_mmput)
+        p_mmput(mm);
     __atomic_store_n(&w->addr, a, __ATOMIC_RELEASE);
     __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
     return 0;
 }
 /* mmap one RW page in target; returns VA or 0. Holds task ref across. */
-static unsigned long ksh_map_page(void *task, void *mm)
+static unsigned long ksh_map_page(void *task, void *mm, int *locked)
 {
-    struct ksh_map_work work;
-    void *th;
-    unsigned long tries = 20000000UL;
-    if (!task || !mm || !p_kthread_create_on_node || !p_wake_up_process ||
+    void *th, *worker_mm;
+    unsigned long spins = 0;
+    int expected = 0;
+    unsigned long a;
+    if (locked)
+        *locked = 0;
+    if (!task || !mm || ksh_is_err(mm) || !p_get_task_mm || !p_mmput ||
+        !p_kthread_create_on_node || !p_wake_up_process ||
         !p_kthread_stop || !p_schedule)
         return 0;
-    work.mm = mm;
-    work.len = 0x1000;
-    work.addr = 0;
-    work.hint = 0;
-    work.done = 0;
-    th = p_kthread_create_on_node(ksh_map_fn, &work, -1, "kfshade_map");
-    if (!th || ksh_is_err(th))
+    if (!__atomic_compare_exchange_n(&g_map_work_busy, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return 0;
-    p_wake_up_process(th);
-    while (!__atomic_load_n(&work.done, __ATOMIC_ACQUIRE)) {
-        if (!tries--)
-            break;
-        if ((tries & 0xFFUL) == 0)
+    worker_mm = p_get_task_mm(task);
+    if (!worker_mm || ksh_is_err(worker_mm) || worker_mm != mm) {
+        if (worker_mm && !ksh_is_err(worker_mm) && p_mmput)
+            p_mmput(worker_mm);
+        __atomic_store_n(&g_map_work_busy, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
+    __atomic_store_n(&g_map_work.mm, worker_mm, __ATOMIC_RELEASE);
+    g_map_work.len = 0x1000;
+    g_map_work.addr = 0;
+    g_map_work.hint = 0;
+    g_map_work.locked = 0;
+    __atomic_store_n(&g_map_work.thread, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_map_work.done, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_map_work.deferred, 0, __ATOMIC_RELEASE);
+    th = p_kthread_create_on_node(ksh_map_fn, &g_map_work, -1,
+                                  "kfshade_map");
+    if (!th || ksh_is_err(th)) {
+        p_mmput(worker_mm);
+        __atomic_store_n(&g_map_work.mm, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_map_work.done, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_map_work.deferred, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_map_work_busy, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
+    __atomic_store_n(&g_map_work.thread, th, __ATOMIC_RELEASE);
+    if (p_wake_up_process(th) < 0) {
+        __atomic_store_n(&g_map_work.deferred, 1, __ATOMIC_RELEASE);
+        return 0;
+    }
+    while (!__atomic_load_n(&g_map_work.done, __ATOMIC_ACQUIRE)) {
+        if (spins >= KSH_WORKER_DRAIN_SPINS) {
+            __atomic_store_n(&g_map_work.deferred, 1, __ATOMIC_RELEASE);
+            return 0;
+        }
+        if ((spins++ & 0xFFUL) == 0)
             p_schedule();
         else
             __asm__ volatile("yield" ::: "memory");
     }
-    /* Fixed stop discipline (kfrida #8): never stop a live worker. */
-    if (!__atomic_load_n(&work.done, __ATOMIC_ACQUIRE)) {
-        pr_info("[kfshade] map worker stuck (leaked, not stopped)\n");
+    if (p_kthread_stop(th)) {
+        __atomic_store_n(&g_map_work.deferred, 1, __ATOMIC_RELEASE);
         return 0;
     }
-    p_kthread_stop(th);
-    {
-        unsigned long a = __atomic_load_n(&work.addr, __ATOMIC_RELAXED);
-        if (!a || ksh_is_err((void *)a))
-            return 0;
-        return a;
-    }
+    a = __atomic_load_n(&g_map_work.addr, __ATOMIC_ACQUIRE);
+    if (locked)
+        *locked = __atomic_load_n(&g_map_work.locked, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_map_work.mm, 0, __ATOMIC_RELEASE);
+    g_map_work.len = 0;
+    g_map_work.addr = 0;
+    g_map_work.hint = 0;
+    g_map_work.locked = 0;
+    __atomic_store_n(&g_map_work.thread, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_map_work.done, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_map_work.deferred, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_map_work_busy, 0, __ATOMIC_RELEASE);
+    if (!a || ksh_is_err((void *)a))
+        return 0;
+    return a;
 }
 
 /* mmap one RW page in target near hint (for ±1MB ADR/literal pages:
- * a Q within 1MB of P makes the whole page fixable). Falls back to
- * anywhere if the hint is occupied; caller must check distance. */
+ * a Q within 1MB of P makes the whole page fixable). */
 static int ksh_map_near_fn(void *data)
 {
     struct ksh_map_work *w = (struct ksh_map_work *)data;
     unsigned long a = 0;
+    unsigned long max = ~(unsigned long)0;
+    void *mm;
     int k;
-    if (!w || !w->mm || !p_use_mm_k || !p_unuse_mm_k || !p_vm_mmap)
-        goto out;
-    p_use_mm_k(w->mm);
-    /* k=0: the exact hint (gap planting). k>=1: swipe outward.
-     * FIXED_NOREPLACE gives exact placement or nothing per attempt.
-     * ±2048 pages (±8MB): top-down mmap zones are densely packed up
-     * close; the free frontier is usually a few MB out. */
-    for (k = 0; k <= 2048; k++) {
-        unsigned long cand = w->hint + (unsigned long)k * 0x1000UL;
-        a = p_vm_mmap(0, cand, w->len, KSH_PROT_RW,
-                      KSH_MAP_PRIVATE | KSH_MAP_ANON |
-                      KSH_MAP_FIXED_NOREPLACE, 0);
-        if (a && !ksh_is_err((const void *)a))
-            break;
-        a = 0;
-        if (w->hint < (unsigned long)k * 0x1000UL)
-            continue;
-        cand = w->hint - (unsigned long)k * 0x1000UL;
-        a = p_vm_mmap(0, cand, w->len, KSH_PROT_RW,
-                      KSH_MAP_PRIVATE | KSH_MAP_ANON |
-                      KSH_MAP_FIXED_NOREPLACE, 0);
-        if (a && !ksh_is_err((const void *)a))
-            break;
-        a = 0;
+    if (!w)
+        return 0;
+    mm = __atomic_load_n(&w->mm, __ATOMIC_ACQUIRE);
+    w->locked = 0;
+    if (mm && !ksh_is_err(mm) && p_use_mm_k && p_unuse_mm_k &&
+        p_vm_mmap && p_mmput && ksh_page_arg_ok((uint64_t)w->hint)) {
+        p_use_mm_k(mm);
+        /* k=0: the exact hint (gap planting). k>=1: swipe outward.
+         * FIXED_NOREPLACE gives exact placement or nothing per attempt.
+         * ±2048 pages (±8MB): top-down mmap zones are densely packed up
+         * close; the free frontier is usually a few MB out. */
+        for (k = 0; k <= 2048; k++) {
+            unsigned long delta = (unsigned long)k * 0x1000UL;
+            unsigned long cand;
+            if (w->hint <= max - delta) {
+                cand = w->hint + delta;
+                a = p_vm_mmap(0, cand, w->len, KSH_PROT_RW,
+                              KSH_MAP_PRIVATE | KSH_MAP_ANON |
+                              KSH_MAP_FIXED_NOREPLACE | KSH_MAP_LOCKED, 0);
+                if (a && !ksh_is_err((const void *)a)) {
+                    w->locked = 1;
+                    break;
+                }
+                a = 0;
+            }
+            if (w->hint < delta)
+                continue;
+            cand = w->hint - delta;
+            a = p_vm_mmap(0, cand, w->len, KSH_PROT_RW,
+                          KSH_MAP_PRIVATE | KSH_MAP_ANON |
+                          KSH_MAP_FIXED_NOREPLACE | KSH_MAP_LOCKED, 0);
+            if (a && !ksh_is_err((const void *)a)) {
+                w->locked = 1;
+                break;
+            }
+            a = 0;
+        }
+        p_unuse_mm_k(mm);
     }
-    p_unuse_mm_k(w->mm);
-out:
+    if (mm && !ksh_is_err(mm) && p_mmput)
+        p_mmput(mm);
     __atomic_store_n(&w->addr, a, __ATOMIC_RELEASE);
     __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
     return 0;
 }
 static unsigned long ksh_map_page_near(void *task, void *mm,
-                                       unsigned long hint)
+                                       unsigned long hint, int *locked)
 {
-    struct ksh_map_work work;
-    void *th;
-    unsigned long tries = 20000000UL;
-    if (!task || !mm || !p_kthread_create_on_node || !p_wake_up_process ||
-        !p_kthread_stop || !p_schedule)
+    void *th, *worker_mm;
+    unsigned long spins = 0;
+    int expected = 0;
+    unsigned long a;
+    if (locked)
+        *locked = 0;
+    if (!task || !mm || ksh_is_err(mm) || !ksh_page_arg_ok((uint64_t)hint) ||
+        !p_get_task_mm || !p_mmput || !p_kthread_create_on_node ||
+        !p_wake_up_process || !p_kthread_stop || !p_schedule)
         return 0;
-    work.mm = mm;
-    work.len = 0x1000;
-    work.addr = 0;
-    work.hint = hint & ~0xFFFUL;
-    work.done = 0;
-    th = p_kthread_create_on_node(ksh_map_near_fn, &work, -1, "kfshade_map");
-    if (!th || ksh_is_err(th))
+    if (!__atomic_compare_exchange_n(&g_map_near_work_busy, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return 0;
-    p_wake_up_process(th);
-    while (!__atomic_load_n(&work.done, __ATOMIC_ACQUIRE)) {
-        if (!tries--)
-            break;
-        if ((tries & 0xFFUL) == 0)
+    worker_mm = p_get_task_mm(task);
+    if (!worker_mm || ksh_is_err(worker_mm) || worker_mm != mm) {
+        if (worker_mm && !ksh_is_err(worker_mm) && p_mmput)
+            p_mmput(worker_mm);
+        __atomic_store_n(&g_map_near_work_busy, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
+    __atomic_store_n(&g_map_near_work.mm, worker_mm, __ATOMIC_RELEASE);
+    g_map_near_work.len = 0x1000;
+    g_map_near_work.addr = 0;
+    g_map_near_work.hint = hint & ~0xFFFUL;
+    g_map_near_work.locked = 0;
+    __atomic_store_n(&g_map_near_work.thread, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_map_near_work.done, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_map_near_work.deferred, 0, __ATOMIC_RELEASE);
+    th = p_kthread_create_on_node(ksh_map_near_fn, &g_map_near_work, -1,
+                                  "kfshade_map");
+    if (!th || ksh_is_err(th)) {
+        p_mmput(worker_mm);
+        __atomic_store_n(&g_map_near_work.mm, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_map_near_work.done, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_map_near_work.deferred, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_map_near_work_busy, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
+    __atomic_store_n(&g_map_near_work.thread, th, __ATOMIC_RELEASE);
+    if (p_wake_up_process(th) < 0) {
+        __atomic_store_n(&g_map_near_work.deferred, 1, __ATOMIC_RELEASE);
+        return 0;
+    }
+    while (!__atomic_load_n(&g_map_near_work.done, __ATOMIC_ACQUIRE)) {
+        if (spins >= KSH_WORKER_DRAIN_SPINS) {
+            __atomic_store_n(&g_map_near_work.deferred, 1, __ATOMIC_RELEASE);
+            return 0;
+        }
+        if ((spins++ & 0xFFUL) == 0)
             p_schedule();
         else
             __asm__ volatile("yield" ::: "memory");
     }
-    if (!__atomic_load_n(&work.done, __ATOMIC_ACQUIRE)) {
-        pr_info("[kfshade] map-near worker stuck (leaked, not stopped)\n");
+    if (p_kthread_stop(th)) {
+        __atomic_store_n(&g_map_near_work.deferred, 1, __ATOMIC_RELEASE);
         return 0;
     }
-    p_kthread_stop(th);
-    {
-        unsigned long a = __atomic_load_n(&work.addr, __ATOMIC_RELAXED);
-        if (!a || ksh_is_err((void *)a))
-            return 0;
-        return a;
-    }
+    a = __atomic_load_n(&g_map_near_work.addr, __ATOMIC_ACQUIRE);
+    if (locked)
+        *locked = __atomic_load_n(&g_map_near_work.locked, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_map_near_work.mm, 0, __ATOMIC_RELEASE);
+    g_map_near_work.len = 0;
+    g_map_near_work.addr = 0;
+    g_map_near_work.hint = 0;
+    g_map_near_work.locked = 0;
+    __atomic_store_n(&g_map_near_work.thread, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_map_near_work.done, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_map_near_work.deferred, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_map_near_work_busy, 0, __ATOMIC_RELEASE);
+    if (!a || ksh_is_err((void *)a))
+        return 0;
+    return a;
 }
 
-/* ---- Pass-4: cross-page branch trampolines (killer-C fix).
- *
- * B/BL are offset-based: safe INTRA-page, but a branch whose target
- * lies OUTSIDE the page mirrors into the void from Q (Q+off instead
- * of P+off). Same for far B.cond/CBZ/TBZ. Fix: rewrite far branches
- * in Q1 to bounce through trampolines in an adjacent aux page Q2:
- *  - far B/BL -> bl Q2slot; slot: adrp x16,Tpage; add x16,x16,#lo12;
- *    br/blr x16 (12B). Preserves link semantics (blr sets lr).
- *  - far B.cond/CBZ/TBZ -> same cond to Q2slot; slot: b T (4B).
- *    Taken-path bounces to the true target; fall-through stays in Q1.
- * Returns 0 with counts, -2 no room in Q2. buf2 must be zeroed.
- * src_p is the ORIGINAL page VA (branch targets are decoded from it);
- * q1 is where the rewritten copy executes (bl offsets computed to it). */
 static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
                               unsigned long q1,
                               unsigned char *b2, unsigned long q2,
@@ -614,55 +1185,45 @@ static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
     uint32_t *w = (uint32_t *)b1;
     uint32_t *t = (uint32_t *)b2;
     int i, nslots = 0, nbr = 0, ncc = 0;
-    {
-        static int fx_args_logged = 0;
-        if (!fx_args_logged) {
-            fx_args_logged = 1;
-            pr_info("[kfshade] fixup_branches entry: src_p=0x%lx q1=0x%lx q2=0x%lx\n",
-                    src_p, q1, q2);
-        }
-    }
     for (i = 0; i < 1024; i++) {
         uint32_t ins = w[i];
         unsigned long pc = src_p + (unsigned long)i * 4; /* ORIGIN */
         unsigned long qpc = q1 + (unsigned long)i * 4; /* rewrite site */
         long off = 0;
         unsigned long tgt = 0;
-        int is_bl = 0, is_b = 0, is_cc = 0, cls = 0;
+        int is_bl = 0, cls = 0;
         if ((ins & 0xFC000000u) == 0x14000000u) { /* B */
-            off = (long)((ins & 0x3FFFFFFu) << 2);
-            if (off & 0x8000000L)
-                off -= 0x10000000L;
+            long imm = (long)(ins & 0x03FFFFFFu);
+            if (imm & 0x02000000L)
+                imm -= 0x04000000L;
+            off = imm * 4;
             tgt = (unsigned long)((long)pc + off);
-            is_b = 1;
             cls = 1;
         } else if ((ins & 0xFC000000u) == 0x94000000u) { /* BL */
-            off = (long)((ins & 0x3FFFFFFu) << 2);
-            if (off & 0x8000000L)
-                off -= 0x10000000L;
+            long imm = (long)(ins & 0x03FFFFFFu);
+            if (imm & 0x02000000L)
+                imm -= 0x04000000L;
+            off = imm * 4;
             tgt = (unsigned long)((long)pc + off);
             is_bl = 1;
             cls = 1;
         } else if ((ins & 0xFF000010u) == 0x54000000u) { /* B.cond */
-            long o = (long)(((ins >> 5) & 0x7FFFFu) << 2);
-            if (o & 0x100000L)
-                o -= 0x200000L;
-            tgt = (unsigned long)((long)pc + o);
-            is_cc = 1;
+            long imm = (long)((ins >> 5) & 0x7FFFFu);
+            if (imm & 0x40000L)
+                imm -= 0x80000L;
+            tgt = (unsigned long)((long)pc + imm * 4);
             cls = 2;
-        } else if ((ins & 0x7F000000u) == 0x34000000u) { /* CBZ/CBNZ */
-            long o = (long)(((ins >> 5) & 0x7FFFFu) << 2);
-            if (o & 0x100000L)
-                o -= 0x200000L;
-            tgt = (unsigned long)((long)pc + o);
-            is_cc = 1;
+        } else if ((ins & 0x7E000000u) == 0x34000000u) { /* CBZ/CBNZ */
+            long imm = (long)((ins >> 5) & 0x7FFFFu);
+            if (imm & 0x40000L)
+                imm -= 0x80000L;
+            tgt = (unsigned long)((long)pc + imm * 4);
             cls = 3;
-        } else if ((ins & 0x7F000000u) == 0x36000000u) { /* TBZ/TBNZ */
-            long o = (long)(((ins >> 5) & 0x3FFFu) << 2);
-            if (o & 0x8000L)
-                o -= 0x10000L;
-            tgt = (unsigned long)((long)pc + o);
-            is_cc = 1;
+        } else if ((ins & 0x7E000000u) == 0x36000000u) { /* TBZ/TBNZ */
+            long imm = (long)((ins >> 5) & 0x3FFFu);
+            if (imm & 0x2000L)
+                imm -= 0x4000L;
+            tgt = (unsigned long)((long)pc + imm * 4);
             cls = 4;
         } else {
             continue;
@@ -671,13 +1232,6 @@ static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
             continue; /* intra-page: safe as-is */
         if (nslots * 32 + 32 > 4096)
             return -2;
-        /* Uniform 32B stride (8 words). LR PROTOCOL (the whole game):
-         * the Q1->slot hop is ALWAYS `b` (never `bl`), so the caller's
-         * return address (lr at redirect time) survives the entire chain.
-         * B slot: adrp/add/br (ends inside T, no return).
-         * BL slot: str lr; adrp/add; blr; ldr lr; b Q1next (resume Q1
-         *   AFTER the rewritten branch with lr intact).
-         * cond slot: b T. */
         if (cls == 1 && !is_bl) {
             /* B slot ends inside T: lr never touched. */
             unsigned long tpage = tgt & ~0xFFFUL;
@@ -709,50 +1263,7 @@ static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
             nslots++;
             nbr++;
         } else if (cls == 1) {
-            /* 28B linked slot for BL (stride 32):
-             *   str x30,[sp,#-16]!; adrp x16,Tpage; add x16,x16,#lo;
-             *   blr x16; ldr x30,[sp],#16; b Q1next; nop
-             * Q1next = qpc+4 (the insn after the rewritten BL). lr is
-             * the CALLER's (M+4) on entry (hop was `b`) and still is at
-             * Q1next: the chain returns to main through Q1's own rets. */
-            unsigned long tpage = tgt & ~0xFFFUL;
-            unsigned int lo12 = (unsigned int)(tgt & 0xFFFUL);
-            unsigned long slot = q2 + (unsigned long)nslots * 32;
-            unsigned long qnext = qpc + 4;
-            long dp = ((long)tpage - (long)(slot & ~0xFFFUL)) >> 12;
-            long nm = dp;
-            uint32_t nu;
-            long so = (long)slot - (long)qpc; /* hop b: target = insn addr + off */
-            long bo = (long)qnext - (long)(slot + 20); /* tail b sits at slot+20 */
-            if (so >= 0x8000000L || so < -0x8000000L)
-                return -2;
-            if (nm >= 0x100000L || nm < -0x100000L)
-                return -2;
-            if (bo >= 0x8000000L || bo < -0x8000000L)
-                return -2;
-            nu = (uint32_t)(nm & 0x1FFFFFL);
-            w[i] = 0x14000000u | ((((uint32_t)(so >> 2)) & 0x3FFFFFFu));
-            {
-                static int hop_logged = 0;
-                if (!hop_logged && is_bl) {
-                    hop_logged = 1;
-                    pr_info("[kfshade] first BL hop: i=%d ins=%08x tgt=0x%lx slot=0x%lx qpc=0x%lx so=0x%lx w=0x%x\n",
-                            i, ins, tgt, slot, qpc, (unsigned long)so, w[i]);
-                }
-            }
-            t[nslots * 8 + 0] = 0xF81F0FFEu; /* str x30,[sp,#-16]! */
-            t[nslots * 8 + 1] = 0x90000000u | ((nu & 3u) << 29) |
-                                (((nu >> 2) & 0x7FFFFu) << 5) | 16u;
-            t[nslots * 8 + 2] = 0x91000000u | ((uint32_t)lo12 << 10) |
-                                (16u << 5) | 16u;
-            t[nslots * 8 + 3] = 0xD63F0200u; /* blr x16 */
-            t[nslots * 8 + 4] = 0xF84107FEu; /* ldr x30,[sp],#16 */
-            t[nslots * 8 + 5] = 0x14000000u |
-                                ((((uint32_t)(bo >> 2)) & 0x3FFFFFFu));
-            t[nslots * 8 + 6] = 0xD503201Fu; /* nop */
-            t[nslots * 8 + 7] = 0xD503201Fu; /* nop */
-            nslots++;
-            nbr++;
+            return -3;
         } else {
             /* 4B slot: b T. Retarget cond to slot (±1MB). Hop is `b`:
              * lr untouched, depth-safe. AArch64: target = insn addr + off. */
@@ -793,20 +1304,64 @@ static int ksh_fixup_branches(unsigned char *b1, unsigned long src_p,
     return 0;
 }
 
+static int ksh_cross_page_branch(const unsigned char *pg,
+                                  unsigned long src_page, int *branch_off)
+{
+    const uint32_t *w = (const uint32_t *)pg;
+    int i;
+    for (i = 0; i < 1024; i++) {
+        uint32_t ins = w[i];
+        unsigned long pc = src_page + (unsigned long)i * 4;
+        unsigned long tgt;
+        long off;
+        if ((ins & 0xFC000000u) == 0x14000000u ||
+            (ins & 0xFC000000u) == 0x94000000u) {
+            off = (long)(ins & 0x03FFFFFFu);
+            if (off & 0x02000000L)
+                off -= 0x04000000L;
+            off *= 4;
+        } else if ((ins & 0xFF000010u) == 0x54000000u ||
+                   (ins & 0x7E000000u) == 0x34000000u) {
+            off = (long)((ins >> 5) & 0x7FFFFu);
+            if (off & 0x40000L)
+                off -= 0x80000L;
+            off *= 4;
+        } else if ((ins & 0x7E000000u) == 0x36000000u) {
+            off = (long)((ins >> 5) & 0x3FFFu);
+            if (off & 0x2000L)
+                off -= 0x4000L;
+            off *= 4;
+        } else {
+            continue;
+        }
+        tgt = pc + (unsigned long)off;
+        if (tgt < src_page || tgt >= src_page + 0x1000UL) {
+            if (branch_off)
+                *branch_off = i * 4;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* Clear UXN on an aux page (trampolines, XOL-style scratch) WITHOUT
  * creating a redirect rule. One-way; the page stays executable until
  * unmapped. Needed because fresh anon RW pages fault on fetch. */
 static int ksh_make_exec(void *mm, unsigned long page)
 {
-    uint64_t pte;
+    struct ksh_q_ref q_ref;
+    uint64_t pte, desired;
     if (!mm || !p_apply_to_page_range)
         return -1;
     page &= ~0xFFFUL;
-    pte = ksh_pte_read(mm, page);
-    if (!(pte & KSH_PTE_VALID))
+    if (ksh_q_get(mm, page, &q_ref, &pte))
         return -2;
-    if (ksh_pte_write(mm, page, pte & ~KSH_PTE_UXN))
+    desired = pte & ~KSH_PTE_UXN;
+    if (ksh_pte_replace_if(mm, page, pte, desired))
         return -3;
+    if (ksh_q_validate(mm, page, &q_ref, &pte) ||
+        !ksh_pte_identity_match(pte, desired))
+        return -4;
     ksh_tlb_flush_all();
     return 0;
 }
@@ -877,7 +1432,7 @@ static int ksh_fixup_pcrel(unsigned char *pg, unsigned long src_page,
                 off = (long)((ins >> 5) & 0x7FFFFu);
                 if (off & 0x40000L)
                     off -= 0x80000L;
-                off <<= 2;
+                off *= 4;
                 noff = off + dbytes;
                 if (noff >= 0x100000L || noff < -0x100000L ||
                     (noff & 3L)) {
@@ -925,50 +1480,198 @@ static void ksh_scan_pcrel(unsigned char *pg, int *n_adrp, int *n_near)
  * I-lines (proven by the XOL engine: kfrida.c kf_xol_fn). */
 struct ksh_flush_work {
     void *mm;
+    void *thread;
     unsigned long s, e;
     int done;
+    int deferred;
 };
+static struct ksh_flush_work g_flush_work;
 static int ksh_flush_fn(void *data)
 {
     struct ksh_flush_work *w = (struct ksh_flush_work *)data;
-    if (!w || !w->mm || !p_use_mm_k || !p_unuse_mm_k || !p_flush_icache_range)
-        goto out;
-    p_use_mm_k(w->mm);
-    p_flush_icache_range(w->s, w->e);
-    p_unuse_mm_k(w->mm);
-out:
+    void *mm;
+    if (!w)
+        return 0;
+    mm = __atomic_load_n(&w->mm, __ATOMIC_ACQUIRE);
+    if (mm && !ksh_is_err(mm) && p_use_mm_k && p_unuse_mm_k &&
+        p_flush_icache_range && p_mmput) {
+        p_use_mm_k(mm);
+        p_flush_icache_range(w->s, w->e);
+        p_unuse_mm_k(mm);
+    }
+    if (mm && !ksh_is_err(mm) && p_mmput)
+        p_mmput(mm);
     __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
     return 0;
 }
 /* Flush [s,e) I-cache on mm. mm must be held by the caller across
  * the synchronous worker. Returns 0 on flushed, -1 otherwise. */
-static int ksh_flush_icache(void *mm, unsigned long s, unsigned long e)
+static int ksh_flush_icache(void *task, void *mm, unsigned long s,
+                            unsigned long e)
 {
-    struct ksh_flush_work work;
-    void *th;
-    unsigned long tries = 20000000UL;
-    if (!mm || !p_kthread_create_on_node || !p_wake_up_process ||
+    void *th, *worker_mm;
+    unsigned long spins = 0;
+    int expected = 0;
+    if (!task || !mm || ksh_is_err(mm) || !p_get_task_mm || !p_mmput ||
+        !p_kthread_create_on_node || !p_wake_up_process ||
         !p_kthread_stop || !p_schedule || !p_flush_icache_range)
         return -1;
-    work.mm = mm;
-    work.s = s;
-    work.e = e;
-    work.done = 0;
-    th = p_kthread_create_on_node(ksh_flush_fn, &work, -1, "kfshade_flush");
-    if (!th || ksh_is_err(th))
+    if (!__atomic_compare_exchange_n(&g_flush_work_busy, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return -1;
-    p_wake_up_process(th);
-    while (!__atomic_load_n(&work.done, __ATOMIC_ACQUIRE)) {
-        if (!tries--)
-            break;
-        if ((tries & 0xFFUL) == 0)
+    worker_mm = p_get_task_mm(task);
+    if (!worker_mm || ksh_is_err(worker_mm) || worker_mm != mm) {
+        if (worker_mm && !ksh_is_err(worker_mm) && p_mmput)
+            p_mmput(worker_mm);
+        __atomic_store_n(&g_flush_work_busy, 0, __ATOMIC_RELEASE);
+        return -1;
+    }
+    __atomic_store_n(&g_flush_work.mm, worker_mm, __ATOMIC_RELEASE);
+    g_flush_work.s = s;
+    g_flush_work.e = e;
+    __atomic_store_n(&g_flush_work.thread, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_flush_work.done, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_flush_work.deferred, 0, __ATOMIC_RELEASE);
+    th = p_kthread_create_on_node(ksh_flush_fn, &g_flush_work, -1,
+                                  "kfshade_flush");
+    if (!th || ksh_is_err(th)) {
+        p_mmput(worker_mm);
+        __atomic_store_n(&g_flush_work.mm, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_flush_work.done, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_flush_work.deferred, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_flush_work_busy, 0, __ATOMIC_RELEASE);
+        return -1;
+    }
+    __atomic_store_n(&g_flush_work.thread, th, __ATOMIC_RELEASE);
+    if (p_wake_up_process(th) < 0) {
+        __atomic_store_n(&g_flush_work.deferred, 1, __ATOMIC_RELEASE);
+        return -1;
+    }
+    while (!__atomic_load_n(&g_flush_work.done, __ATOMIC_ACQUIRE)) {
+        if (spins >= KSH_WORKER_DRAIN_SPINS) {
+            __atomic_store_n(&g_flush_work.deferred, 1, __ATOMIC_RELEASE);
+            return -1;
+        }
+        if ((spins++ & 0xFFUL) == 0)
             p_schedule();
         else
             __asm__ volatile("yield" ::: "memory");
     }
-    if (!__atomic_load_n(&work.done, __ATOMIC_ACQUIRE))
-        return -1; /* worker leaked; never stop a live one */
-    p_kthread_stop(th);
+    if (p_kthread_stop(th)) {
+        __atomic_store_n(&g_flush_work.deferred, 1, __ATOMIC_RELEASE);
+        return -1;
+    }
+    __atomic_store_n(&g_flush_work.mm, 0, __ATOMIC_RELEASE);
+    g_flush_work.s = 0;
+    g_flush_work.e = 0;
+    __atomic_store_n(&g_flush_work.thread, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_flush_work.done, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_flush_work.deferred, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_flush_work_busy, 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static int ksh_reap_worker(void **mm, void **thread, int *done,
+                           int *deferred, int *busy)
+{
+    void *th;
+    if (!mm || !thread || !done || !deferred || !busy)
+        return -1;
+    if (!__atomic_load_n(busy, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(deferred, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(done, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(thread, __ATOMIC_ACQUIRE))
+            return -1;
+        return 0;
+    }
+    if (!__atomic_load_n(deferred, __ATOMIC_ACQUIRE))
+        return 0;
+    if (!__atomic_load_n(done, __ATOMIC_ACQUIRE))
+        return -1;
+    th = __atomic_load_n(thread, __ATOMIC_ACQUIRE);
+    if (!th || ksh_is_err(th) || !p_kthread_stop || p_kthread_stop(th))
+        return -1;
+    __atomic_store_n(mm, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(thread, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(done, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(deferred, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(busy, 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static int ksh_reap_workers(void)
+{
+    int expected = 0;
+    int rc = 0;
+    if (!__atomic_compare_exchange_n(&g_worker_reap_busy, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return -1;
+    if (ksh_reap_worker(&g_map_work.mm, &g_map_work.thread,
+                        &g_map_work.done, &g_map_work.deferred,
+                        &g_map_work_busy))
+        rc = -1;
+    if (ksh_reap_worker(&g_map_near_work.mm, &g_map_near_work.thread,
+                        &g_map_near_work.done, &g_map_near_work.deferred,
+                        &g_map_near_work_busy))
+        rc = -1;
+    if (ksh_reap_worker(&g_flush_work.mm, &g_flush_work.thread,
+                        &g_flush_work.done, &g_flush_work.deferred,
+                        &g_flush_work_busy))
+        rc = -1;
+    __atomic_store_n(&g_worker_reap_busy, 0, __ATOMIC_RELEASE);
+    return rc;
+}
+
+static void ksh_legacy_cleanup_failed(struct ksh_slot *s)
+{
+    __atomic_store_n(&s->active, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->cleanup_failed, 1, __ATOMIC_RELEASE);
+}
+
+static void ksh_clear_slot(struct ksh_slot *s)
+{
+    void *mm = s->mm;
+    unsigned long q_page = s->alias_va;
+    uint64_t q_generation = s->alias_generation;
+    if (mm && q_generation)
+        ksh_q_remove(mm, q_page, q_generation);
+    __atomic_store_n(&s->active, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->cleanup_failed, 0, __ATOMIC_RELEASE);
+    s->tgid = 0;
+    s->mm = 0;
+    s->target_page = 0;
+    s->target_orig_pte = 0;
+    s->alias_va = 0;
+    s->alias_orig_pte = 0;
+    s->alias_generation = 0;
+    s->exec_base = 0;
+    s->hits = 0;
+    s->pass3_refused = 0;
+    s->reap_misses = 0;
+    if (mm && !ksh_is_err(mm) && p_mmput)
+        p_mmput(mm);
+}
+
+static int ksh_restore_owned_pte(void *mm, unsigned long page,
+                                 uint64_t saved, uint64_t changed)
+{
+    uint64_t live, desired;
+    if (!mm || !p_apply_to_page_range)
+        return -1;
+    live = ksh_pte_read(mm, page);
+    desired = (saved & ~KSH_PTE_PRESERVE_MASK) |
+              (live & KSH_PTE_PRESERVE_MASK);
+    if (ksh_pte_identity_match(live, saved)) {
+        if (live == desired)
+            return 0;
+        if (ksh_pte_replace_if(mm, page, live, desired))
+            return -1;
+        return 0;
+    }
+    if (!ksh_pte_identity_match(live, changed))
+        return -1;
+    if (ksh_pte_replace_if(mm, page, live, desired))
+        return -1;
     return 0;
 }
 
@@ -976,19 +1679,28 @@ static int ksh_arm(pid_t tgid, unsigned long target_page,
                    unsigned long q_page, char *resp, int rlen)
 {
     void *task = 0, *mm = 0;
-    uint64_t q_pte = 0, t_pte = 0;
-    int slot = -1, i;
-    if (tgid <= 0 || !p_find_get_task_by_vpid || !p_get_task_mm ||
-        !p_apply_to_page_range || !p_rb_erase)
+    uint64_t q_pte = 0, t_pte = 0, q_exec, t_gate;
+    uint64_t live_q, live_t;
+    unsigned char touch;
+    int slot = -1, i, slot_recorded = 0;
+    int rb_q, rb_t;
+    struct ksh_q_ref q_ref;
+    struct ksh_slot *s = 0;
+
+    if (__atomic_load_n(&g_shutdown, __ATOMIC_ACQUIRE))
+        return -1;
+    if (tgid <= 0 || !ksh_page_arg_ok(target_page) ||
+        !ksh_page_arg_ok(q_page) || target_page == q_page ||
+        (target_page & 0xFFFUL) != (q_page & 0xFFFUL) ||
+        !p_find_get_task_by_vpid || !p_get_task_mm ||
+        !p_apply_to_page_range || !p_access_remote_vm || !p_mmput)
         return -1;
     for (i = 0; i < KSH_MAX_SLOTS; i++) {
-        if (!g_slots[i].active && slot < 0)
+        if (!g_slots[i].active && !g_slots[i].cleanup_failed && slot < 0)
             slot = i;
     }
     if (slot < 0)
         return -1;
-    target_page &= ~0xFFFUL;
-    q_page &= ~0xFFFUL;
     task = p_find_get_task_by_vpid((int)tgid);
     if (!task || ksh_is_err(task))
         return -2;
@@ -998,77 +1710,78 @@ static int ksh_arm(pid_t tgid, unsigned long target_page,
             p_put_task_struct(task);
         return -2;
     }
-    q_pte = ksh_pte_read(mm, q_page);
-    if (!(q_pte & KSH_PTE_VALID) || !(q_pte & (1UL << 10))) {
-        pr_info("[kfshade] Q page not present (pte=0x%llx), fault it in first\n",
-                (unsigned long long)q_pte);
-        goto fail;
-    }
+    if (ksh_ensure_abort_hook())
+        goto fail_pre;
+    if (ksh_q_get(mm, q_page, &q_ref, &q_pte))
+        goto fail_pre;
+    if (p_access_remote_vm(mm, q_page, &touch, 1, KSH_FOLL_TOUCH) != 1)
+        goto fail_pre;
+    if (ksh_q_validate(mm, q_page, &q_ref, &live_q) ||
+        !ksh_pte_identity_match(live_q, q_pte))
+        goto fail_pre;
+    q_pte = live_q;
     t_pte = ksh_pte_read(mm, target_page);
-    if (!(t_pte & KSH_PTE_VALID)) {
-        pr_info("[kfshade] target page not present\n");
-        goto fail;
+    if (!ksh_pte_normal_leaf(t_pte))
+        goto fail_pre;
+    live_t = ksh_pte_read(mm, target_page);
+    if (!ksh_pte_normal_leaf(live_t) ||
+        !ksh_pte_identity_match(live_t, t_pte))
+        goto fail_pre;
+    t_pte = live_t;
+    for (i = 0; i < KSH_MAX_SLOTS; i++) {
+        struct ksh_slot *old = &g_slots[i];
+        if ((!old->active && !old->cleanup_failed) || old->mm != mm)
+            continue;
+        if (old->target_page == target_page || old->alias_va == q_page ||
+            old->target_page == q_page || old->alias_va == target_page ||
+            (old->target_orig_pte & KSH_PTE_PFN_MASK) ==
+                (t_pte & KSH_PTE_PFN_MASK) ||
+            (old->target_orig_pte & KSH_PTE_PFN_MASK) ==
+                (q_pte & KSH_PTE_PFN_MASK) ||
+            (old->alias_orig_pte & KSH_PTE_PFN_MASK) ==
+                (t_pte & KSH_PTE_PFN_MASK) ||
+            (old->alias_orig_pte & KSH_PTE_PFN_MASK) ==
+                (q_pte & KSH_PTE_PFN_MASK))
+            goto fail_pre;
     }
-    /* NO-HIDE experiment: hiding Q's VMA was assumed to pin it
-     * ("unreclaimable = resident"), but every armed target dies with
-     * SIGSEGV ~40-100ms after the first redirect and no second fault
-     * is ever consumed. Prime suspect: the hidden page gets reclaimed
-     * under pressure and can never fault back in (find_vma fails on a
-     * hidden VMA -> SIGSEGV). Q stays a normal visible anon RW page
-     * (VM_LOCKED at map time keeps it resident); scanners checksum
-     * .text, not anon heap, so the concealment loss is acceptable.
-     * Revert by re-enabling the block below. */
-#if 0
-    /* Hide Q's VMA (PTEs stay; page becomes unreclaimable = resident). */
-    if (ksh_hide_vma(mm, q_page)) {
-        pr_info("[kfshade] hide-vma failed for 0x%lx\n", q_page);
-        goto fail;
-    }
-#endif
-    /* Flip Q executable in place (clear UXN only; PFN/perms untouched).
-     * SELinux execmem checks live on the mmap/mprotect path, not on
-     * PTE faults, so this stays silent. */
-    /* TEMP-DBG: log both PTEs across the flip. */
-    pr_info("[kfshade] FLIP tpage=0x%lx t_pte=0x%llx qpage=0x%lx q_pte=0x%llx\n",
-            target_page, (unsigned long long)t_pte,
-            q_page, (unsigned long long)q_pte);
-    if (ksh_pte_write(mm, q_page, q_pte & ~KSH_PTE_UXN)) {
-        pr_info("[kfshade] Q exec flip failed\n");
-        goto fail;
-    }
-    /* UXN-set the target page (reads keep original PFN+bytes). */
-    if (ksh_pte_write(mm, target_page, t_pte | KSH_PTE_UXN)) {
-        ksh_pte_write(mm, q_page, q_pte);
-        goto fail;
-    }
+    if ((t_pte & KSH_PTE_PFN_MASK) == (q_pte & KSH_PTE_PFN_MASK))
+        goto fail_pre;
+    if (ksh_q_validate(mm, q_page, &q_ref, &live_q) ||
+        !ksh_pte_identity_match(live_q, q_pte))
+        goto fail_pre;
+    q_pte = live_q;
+    q_exec = q_pte & ~KSH_PTE_UXN;
+    t_gate = t_pte | KSH_PTE_UXN;
+    s = &g_slots[slot];
+    __atomic_store_n(&s->active, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->cleanup_failed, 1, __ATOMIC_RELEASE);
+    s->tgid = tgid;
+    s->mm = mm;
+    s->target_page = target_page;
+    s->target_orig_pte = t_pte & ~KSH_PTE_AF;
+    s->alias_va = q_page;
+    s->alias_orig_pte = q_pte & ~KSH_PTE_AF;
+    s->alias_generation = q_ref.generation;
+    s->exec_base = q_page;
+    s->hits = 0;
+    s->pass3_refused = 0;
+    s->reap_misses = 0;
+    slot_recorded = 1;
+    if (ksh_pte_replace_if(mm, q_page, q_pte, q_exec))
+        goto rollback;
+    if (ksh_pte_replace_if(mm, target_page, t_pte, t_gate))
+        goto rollback;
     ksh_tlb_flush_all();
-
-    g_slots[slot].active = 1;
-    g_slots[slot].tgid = tgid;
-    g_slots[slot].mm = mm; /* pinned ref; released on unarm */
-    g_slots[slot].target_page = target_page;
-    g_slots[slot].target_orig_pte = t_pte;
-    g_slots[slot].alias_va = q_page;
-    g_slots[slot].alias_orig_pte = q_pte;
-    g_slots[slot].exec_base = q_page;
-    g_slots[slot].hits = 0;
-    g_slots[slot].pass3_refused = 0;
+    live_t = ksh_pte_read(mm, target_page);
+    if (ksh_q_validate(mm, q_page, &q_ref, &live_q) ||
+        !ksh_pte_identity_match(live_q, q_exec) ||
+        !ksh_pte_identity_match(live_t, t_gate))
+        goto rollback;
+    __atomic_store_n(&s->cleanup_failed, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->active, 1, __ATOMIC_RELEASE);
+    mm = 0;
     if (p_put_task_struct)
         p_put_task_struct(task);
-
-    /* Lazily hook do_mem_abort once. */
-    if (!ksh_hook_installed && p_do_mem_abort_addr) {
-        hook_err_t herr = hook_wrap(p_do_mem_abort_addr, 3,
-                                    (void *)ksh_before_abort,
-                                    (void *)ksh_after_abort, 0);
-        if (!herr) {
-            ksh_hook_installed = 1;
-            pr_info("[kfshade] hooked do_mem_abort\n");
-        } else {
-            pr_info("[kfshade] hook_wrap(do_mem_abort) failed: %d\n",
-                    (int)herr);
-        }
-    }
     {
         char hbuf[32];
         ksh_utoa_hex(q_page, hbuf);
@@ -1079,108 +1792,618 @@ static int ksh_arm(pid_t tgid, unsigned long target_page,
     pr_info("[kfshade] armed slot=%d tgid=%d page=0x%lx exec=0x%lx\n",
             slot, (int)tgid, target_page, q_page);
     return 0;
-fail:
-    if (mm && p_mmput)
-        p_mmput(mm);
+rollback:
+    ksh_tlb_flush_all();
+    rb_q = ksh_restore_owned_pte(mm, q_page, q_pte, q_exec);
+    rb_t = ksh_restore_owned_pte(mm, target_page, t_pte, t_gate);
+    ksh_tlb_flush_all();
+    if (rb_q || rb_t ||
+        ksh_q_validate(mm, q_page, &q_ref, &live_q) ||
+        !ksh_pte_identity_match(live_q, q_pte) ||
+        !ksh_pte_identity_match(ksh_pte_read(mm, target_page), t_pte)) {
+        ksh_legacy_cleanup_failed(s);
+        mm = 0;
+        ksh_strncpy(resp,
+                    "ERR: shade-arm rollback failed; recovery record retained\n",
+                    rlen);
+        pr_info("[kfshade] arm rollback failed; slot=%d retained\n", slot);
+    } else {
+        ksh_clear_slot(s);
+        mm = 0;
+        ksh_strncpy(resp, "ERR: shade-arm failed; PTE rollback completed\n",
+                    rlen);
+    }
     if (p_put_task_struct)
         p_put_task_struct(task);
     return -2;
+fail_pre:
+    if (slot_recorded) {
+        ksh_clear_slot(s);
+        mm = 0;
+    }
+    if (mm && !ksh_is_err(mm) && p_mmput)
+        p_mmput(mm);
+    if (task && !ksh_is_err(task) && p_put_task_struct)
+        p_put_task_struct(task);
+    return -2;
+}
+
+static int ksh_copy_page(pid_t tgid, unsigned long src_page,
+                         unsigned long q_page, char *resp, int rlen)
+{
+    void *task = 0;
+    void *mm = 0;
+    uint64_t q_pte = 0, src_pte = 0, live_q, live_src;
+    unsigned char touch;
+    struct ksh_q_ref q_ref;
+    int expected = 0;
+    int r = -1;
+    int w = -1;
+    int fl = -1;
+    int rc = -1;
+
+    if (__atomic_load_n(&g_shutdown, __ATOMIC_ACQUIRE))
+        return -1;
+    if (tgid <= 0 || !ksh_page_arg_ok(src_page) ||
+        !ksh_page_arg_ok(q_page) || src_page == q_page ||
+        !p_find_get_task_by_vpid || !p_get_task_mm || !p_mmput ||
+        !p_access_remote_vm || !p_apply_to_page_range)
+        return -1;
+    if (!__atomic_compare_exchange_n(&g_copy_busy, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return -1;
+    task = p_find_get_task_by_vpid((int)tgid);
+    if (!task || ksh_is_err(task)) {
+        rc = -2;
+        goto out;
+    }
+    mm = p_get_task_mm(task);
+    if (!mm || ksh_is_err(mm)) {
+        rc = -2;
+        goto out;
+    }
+    if (ksh_q_get(mm, q_page, &q_ref, &q_pte)) {
+        ksh_strncpy(resp, "ERR: raw Q is not currently owned\n", rlen);
+        rc = -3;
+        goto out;
+    }
+    src_pte = ksh_pte_read(mm, src_page);
+    if (!ksh_pte_normal_leaf(src_pte)) {
+        ksh_strncpy(resp, "ERR: raw source page is not a normal leaf\n", rlen);
+        rc = -3;
+        goto out;
+    }
+    if ((src_pte & KSH_PTE_PFN_MASK) == (q_pte & KSH_PTE_PFN_MASK)) {
+        ksh_strncpy(resp, "ERR: raw source and Q share a PFN\n", rlen);
+        rc = -4;
+        goto out;
+    }
+    if (ksh_slot_overlap(mm, q_page, q_pte)) {
+        ksh_strncpy(resp, "ERR: raw Q is in use by a shade slot\n", rlen);
+        rc = -4;
+        goto out;
+    }
+    if (p_access_remote_vm(mm, q_page, &touch, 1, KSH_FOLL_TOUCH) != 1) {
+        ksh_strncpy(resp, "ERR: raw Q touch failed\n", rlen);
+        rc = -3;
+        goto out;
+    }
+    if (ksh_q_validate(mm, q_page, &q_ref, &live_q) ||
+        !ksh_pte_identity_match(live_q, q_pte)) {
+        ksh_strncpy(resp, "ERR: raw Q mapping changed\n", rlen);
+        rc = -6;
+        goto out;
+    }
+    r = p_access_remote_vm(mm, src_page, g_copy_buf, 0x1000,
+                           KSH_FOLL_TOUCH);
+    if (r != 0x1000) {
+        ksh_strncpy(resp, "ERR: raw source read failed\n", rlen);
+        rc = -5;
+        goto out;
+    }
+    live_src = ksh_pte_read(mm, src_page);
+    if (!ksh_pte_normal_leaf(live_src) ||
+        !ksh_pte_identity_match(live_src, src_pte)) {
+        ksh_strncpy(resp, "ERR: raw source mapping changed\n", rlen);
+        rc = -6;
+        goto out;
+    }
+    if (ksh_q_validate(mm, q_page, &q_ref, &live_q) ||
+        !ksh_pte_identity_match(live_q, q_pte)) {
+        ksh_strncpy(resp, "ERR: raw Q mapping changed\n", rlen);
+        rc = -6;
+        goto out;
+    }
+    w = p_access_remote_vm(mm, q_page, g_copy_buf, 0x1000,
+                           KSH_FOLL_WRITE | KSH_FOLL_TOUCH);
+    if (w == 0x1000)
+        fl = ksh_flush_icache(task, mm, q_page, q_page + 0x1000UL);
+    if (w != 0x1000) {
+        ksh_strncpy(resp, "ERR: raw Q write failed\n", rlen);
+        rc = -7;
+        goto out;
+    }
+    if (fl != 0) {
+        ksh_strncpy(resp, "ERR: raw Q icache flush failed\n", rlen);
+        rc = -8;
+        goto out;
+    }
+    ksh_strncpy(resp, "OK: raw page copied\n", rlen);
+    rc = 0;
+out:
+    if (mm && !ksh_is_err(mm) && p_mmput)
+        p_mmput(mm);
+    if (task && !ksh_is_err(task) && p_put_task_struct)
+        p_put_task_struct(task);
+    __atomic_store_n(&g_copy_busy, 0, __ATOMIC_RELEASE);
+    return rc;
 }
 
 static int ksh_unarm(unsigned long target_page, char *resp, int rlen)
 {
     int i;
+    int result = -1;
+    unsigned long page = target_page & ~0xFFFUL;
     for (i = 0; i < KSH_MAX_SLOTS; i++) {
         struct ksh_slot *s = &g_slots[i];
-        void *task = 0, *mm = 0;
-        if (!s->active || s->target_page != (target_page & ~0xFFFUL))
+        void *mm;
+        uint64_t target_changed;
+        uint64_t q_changed;
+        uint64_t alias_live;
+        int restore_target;
+        int restore_q = 0;
+        int target_ok;
+        int q_ok;
+        if ((!s->active && !s->cleanup_failed) ||
+            s->target_page != page)
             continue;
-        /* H6: page-only key can unarm another target's slot when page
-         * VAs collide (or pid recycled). Require tgid match while an
-         * attach is live. */
         if (g_dbg_tgid > 0 && s->tgid != g_dbg_tgid)
             continue;
-        /* Best-effort restore (target may be gone; ignore errors).
-         * Only touch PTEs if the pinned task still owns this tgid
-         * (pid-reuse guard, same lesson as kfrida 2.7.4). */
-        if (g_dbg_tgid > 0 && p_find_get_task_by_vpid) {
-            task = p_find_get_task_by_vpid((int)s->tgid);
-            if (task && !ksh_is_err(task)) {
-                mm = p_get_task_mm(task);
-                if (mm && !ksh_is_err(mm)) {
-                    /* verify pinned mm matches live mm */
-                    if (mm == s->mm) {
-                        ksh_pte_write(mm, s->target_page,
-                                      s->target_orig_pte);
-                        /* restore Q's exact saved PTE (VMA stays hidden:
-                         * one leaked page per hook, freed on exit) */
-                        ksh_pte_write(mm, s->alias_va,
-                                      s->alias_orig_pte);
-                        ksh_tlb_flush_all();
-                    }
-                    if (p_mmput)
-                        p_mmput(mm);
-                }
-                if (p_put_task_struct)
-                    p_put_task_struct(task);
-            }
+        ksh_fault_state_close();
+        mm = s->mm;
+        if (!mm || ksh_is_err(mm) || !p_apply_to_page_range || !p_mmput) {
+            ksh_legacy_cleanup_failed(s);
+            ksh_strncpy(resp, "ERR: shade cleanup has no mm\n", rlen);
+            goto out;
         }
-        if (s->mm && p_mmput)
-            p_mmput(s->mm);
-        s->active = 0;
-        s->mm = 0;
+        ksh_legacy_cleanup_failed(s);
+        if (ksh_wait_fault_handlers()) {
+            ksh_strncpy(resp,
+                        "ERR: shade cleanup fault drain failed; recovery record retained\n",
+                        rlen);
+            goto out;
+        }
+        alias_live = ksh_pte_read(mm, s->alias_va);
+        target_changed = s->target_orig_pte | KSH_PTE_UXN;
+        q_changed = s->alias_orig_pte & ~KSH_PTE_UXN;
+        restore_target = ksh_restore_owned_pte(
+            mm, s->target_page, s->target_orig_pte, target_changed);
+        if (!(alias_live & KSH_PTE_VALID)) {
+            q_ok = 1;
+        } else if (ksh_pte_normal_leaf(alias_live) &&
+                   (ksh_pte_identity_match(alias_live, s->alias_orig_pte) ||
+                    ksh_pte_identity_match(alias_live, q_changed))) {
+            restore_q = ksh_restore_owned_pte(
+                mm, s->alias_va, s->alias_orig_pte, q_changed);
+            q_ok = !restore_q &&
+                   ksh_pte_identity_match(
+                       ksh_pte_read(mm, s->alias_va),
+                       s->alias_orig_pte);
+        } else {
+            q_ok = 1;
+        }
+        ksh_tlb_flush_all();
+        target_ok = !restore_target &&
+                    ksh_pte_identity_match(
+                        ksh_pte_read(mm, s->target_page),
+                        s->target_orig_pte);
+        if (!target_ok || !q_ok) {
+            ksh_legacy_cleanup_failed(s);
+            ksh_strncpy(resp, "ERR: shade cleanup failed\n", rlen);
+            goto out;
+        }
+        ksh_clear_slot(s);
         ksh_strncpy(resp, "OK: shade unarmed\n", rlen);
         pr_info("[kfshade] unarmed slot=%d\n", i);
-        return 0;
+        result = 0;
+        goto out;
     }
     ksh_strncpy(resp, "ERR: no such shade\n", rlen);
     return -1;
+out:
+    ksh_fault_state_reopen();
+    return result;
 }
 
-/* Reap slots whose owner is gone (task dead or pid recycled to a
- * different mm). Dead tables need no PTE restore; just drop the pin.
- * Frees slots for reuse; run before a fresh arming session. */
+enum ksh_owner_state {
+    KSH_OWNER_UNKNOWN,
+    KSH_OWNER_ALIVE,
+    KSH_OWNER_ABSENT,
+    KSH_OWNER_REPLACED
+};
+
+static enum ksh_owner_state ksh_owner_lookup(pid_t tgid, void *recorded_mm)
+{
+    void *task = 0, *mm = 0;
+    enum ksh_owner_state state = KSH_OWNER_UNKNOWN;
+    if (tgid <= 0 || !recorded_mm || ksh_is_err(recorded_mm) ||
+        !p_find_get_task_by_vpid || !p_get_task_mm || !p_mmput ||
+        !p_put_task_struct)
+        return KSH_OWNER_UNKNOWN;
+    task = p_find_get_task_by_vpid((int)tgid);
+    if (!task)
+        return KSH_OWNER_ABSENT;
+    if (ksh_is_err(task))
+        return KSH_OWNER_UNKNOWN;
+    mm = p_get_task_mm(task);
+    if (mm && !ksh_is_err(mm)) {
+        state = mm == recorded_mm ? KSH_OWNER_ALIVE : KSH_OWNER_REPLACED;
+        p_mmput(mm);
+    }
+    p_put_task_struct(task);
+    return state;
+}
+
 static int ksh_reap(char *resp, int rlen)
 {
-    int i, n = 0;
-    char nbuf[32];
-    if (!p_find_get_task_by_vpid || !p_get_task_mm)
+    int i, j, n = 0, qn = 0;
+    int slot_failures = 0, q_failures = 0;
+    int slot_unknown = 0, q_unknown = 0;
+    char nbuf[32], qbuf[32], recovery[64];
+    pid_t saved_tgid;
+    if (ksh_reap_workers()) {
+        ksh_strncpy(resp, "ERR: worker still live\n", rlen);
         return -1;
+    }
+    if (!p_find_get_task_by_vpid || !p_get_task_mm || !p_mmput ||
+        !p_put_task_struct) {
+        ksh_strncpy(resp, "ERR: reap unavailable\n", rlen);
+        return -1;
+    }
     for (i = 0; i < KSH_MAX_SLOTS; i++) {
         struct ksh_slot *s = &g_slots[i];
-        void *task = 0, *mm = 0;
-        int dead;
-        if (!s->active)
+        enum ksh_owner_state owner;
+        pid_t slot_tgid;
+        unsigned long target_page;
+        int cleanup_failed;
+        if (!__atomic_load_n(&s->active, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&s->cleanup_failed, __ATOMIC_ACQUIRE))
             continue;
-        task = p_find_get_task_by_vpid((int)s->tgid);
-        if (task && !ksh_is_err(task)) {
-            mm = p_get_task_mm(task);
-            if (mm && !ksh_is_err(mm) && mm == s->mm) {
-                /* owner alive: keep */
-                if (p_mmput)
-                    p_mmput(mm);
-                if (p_put_task_struct)
-                    p_put_task_struct(task);
-                continue;
-            }
-            if (mm && !ksh_is_err(mm) && p_mmput)
-                p_mmput(mm);
-            if (p_put_task_struct)
-                p_put_task_struct(task);
+        cleanup_failed = __atomic_load_n(&s->cleanup_failed,
+                                         __ATOMIC_ACQUIRE);
+        owner = ksh_owner_lookup(s->tgid, s->mm);
+        if (owner == KSH_OWNER_UNKNOWN) {
+            slot_failures++;
+            slot_unknown++;
+            s->reap_misses++;
+            pr_info("[kfshade] reap retained slot=%d tgid=%d owner=UNKNOWN\n",
+                    i, (int)s->tgid);
+            continue;
         }
-        dead = 1;
-        (void)dead;
-        if (s->mm && p_mmput)
-            p_mmput(s->mm);
-        s->active = 0;
-        s->mm = 0;
-        n++;
-        pr_info("[kfshade] reaped slot=%d ex-tgid=%d\n", i, (int)s->tgid);
+        if (owner == KSH_OWNER_ALIVE && !cleanup_failed) {
+            s->reap_misses = 0;
+            continue;
+        }
+        if (owner != KSH_OWNER_ABSENT && owner != KSH_OWNER_REPLACED &&
+            !(owner == KSH_OWNER_ALIVE && cleanup_failed)) {
+            slot_failures++;
+            slot_unknown++;
+            s->reap_misses++;
+            continue;
+        }
+        slot_tgid = s->tgid;
+        target_page = s->target_page;
+        saved_tgid = g_dbg_tgid;
+        g_dbg_tgid = slot_tgid;
+        if (!ksh_unarm(target_page, recovery, sizeof(recovery)) &&
+            !__atomic_load_n(&s->active, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&s->cleanup_failed, __ATOMIC_ACQUIRE)) {
+            n++;
+            qn++;
+            pr_info("[kfshade] reaped slot=%d tgid=%d\n", i,
+                    (int)slot_tgid);
+        } else {
+            slot_failures++;
+            s->reap_misses++;
+        }
+        g_dbg_tgid = saved_tgid;
+    }
+    for (i = 0; i < KSH_MAX_Q_PAGES; i++) {
+        struct ksh_q_page *q = &g_q_pages[i];
+        enum ksh_owner_state owner;
+        void *q_mm;
+        pid_t tgid;
+        unsigned long va;
+        uint64_t generation;
+        int referenced = 0;
+        if (!q->active)
+            continue;
+        tgid = q->tgid;
+        q_mm = q->mm;
+        owner = ksh_owner_lookup(tgid, q_mm);
+        if (owner == KSH_OWNER_UNKNOWN) {
+            q_failures++;
+            q_unknown++;
+            pr_info("[kfshade] reap retained Q slot=%d tgid=%d owner=UNKNOWN\n",
+                    i, (int)tgid);
+            continue;
+        }
+        if (owner == KSH_OWNER_ALIVE)
+            continue;
+        if (owner != KSH_OWNER_ABSENT && owner != KSH_OWNER_REPLACED) {
+            q_failures++;
+            q_unknown++;
+            continue;
+        }
+        for (j = 0; j < KSH_MAX_SLOTS; j++) {
+            struct ksh_slot *s = &g_slots[j];
+            if ((!__atomic_load_n(&s->active, __ATOMIC_ACQUIRE) &&
+                 !__atomic_load_n(&s->cleanup_failed, __ATOMIC_ACQUIRE)) ||
+                s->mm != q_mm || s->alias_va != q->va ||
+                s->alias_generation != q->generation)
+                continue;
+            referenced = 1;
+            break;
+        }
+        if (referenced) {
+            q_failures++;
+            continue;
+        }
+        va = q->va;
+        generation = q->generation;
+        if (!ksh_q_remove(q_mm, va, generation)) {
+            q_failures++;
+            continue;
+        }
+        qn++;
+        pr_info("[kfshade] reaped Q slot=%d tgid=%d va=0x%lx\n", i,
+                (int)tgid, va);
+    }
+    if (slot_failures || q_failures) {
+        ksh_strncpy(resp, "ERR: reap incomplete: slot failures=", rlen);
+        ksh_utoa_hex((uint64_t)slot_failures, nbuf);
+        ksh_strncat(resp, nbuf, rlen);
+        ksh_strncat(resp, ", Q failures=", rlen);
+        ksh_utoa_hex((uint64_t)q_failures, qbuf);
+        ksh_strncat(resp, qbuf, rlen);
+        ksh_strncat(resp, ", slot owner unknown=", rlen);
+        ksh_utoa_hex((uint64_t)slot_unknown, nbuf);
+        ksh_strncat(resp, nbuf, rlen);
+        ksh_strncat(resp, ", Q owner unknown=", rlen);
+        ksh_utoa_hex((uint64_t)q_unknown, qbuf);
+        ksh_strncat(resp, qbuf, rlen);
+        ksh_strncat(resp, "\n", rlen);
+        return -1;
     }
     ksh_strncpy(resp, "OK: reaped ", rlen);
     ksh_utoa_hex((uint64_t)n, nbuf);
     ksh_strncat(resp, nbuf, rlen);
-    ksh_strncat(resp, " slots\n", rlen);
+    ksh_strncat(resp, " slots, ", rlen);
+    ksh_utoa_hex((uint64_t)qn, qbuf);
+    ksh_strncat(resp, qbuf, rlen);
+    ksh_strncat(resp, " Q records\n", rlen);
+    return 0;
+}
+
+static int ksh_copy_shadow_page(void *task, void *mm, pid_t tgid,
+                                uint64_t dst, uint64_t src, char *resp,
+                                int rlen)
+{
+    uint64_t src_pte = 0, dst_pte = 0, live_src = 0, live_dst = 0;
+    struct ksh_q_ref dst_ref;
+    int r = -1, w = -1, fx = -9, n_adrp = 0, ref_off = 0, fl = -1;
+    int branch_off = 0;
+    if (__atomic_load_n(&g_shutdown, __ATOMIC_ACQUIRE)) {
+        ksh_strncpy(resp, "ERR: module is shutting down\n", rlen);
+        return -1;
+    }
+    if (!task || !mm || !p_access_remote_vm || !p_apply_to_page_range ||
+        !p_flush_icache_range || !ksh_page_arg_ok(dst) ||
+        !ksh_page_arg_ok(src) || dst == src) {
+        ksh_strncpy(resp, "ERR: copy arguments unavailable\n", rlen);
+        return -1;
+    }
+    if (ksh_q_get(mm, (unsigned long)dst, &dst_ref, &dst_pte)) {
+        ksh_strncpy(resp, "ERR: copy destination is not currently owned\n",
+                    rlen);
+        return -1;
+    }
+    src_pte = ksh_pte_read(mm, (unsigned long)src);
+    if (!ksh_pte_normal_leaf(src_pte)) {
+        ksh_strncpy(resp, "ERR: copy source is not a normal leaf\n", rlen);
+        return -1;
+    }
+    if ((src_pte & KSH_PTE_PFN_MASK) == (dst_pte & KSH_PTE_PFN_MASK) ||
+        ksh_slot_overlap(mm, (unsigned long)dst, dst_pte)) {
+        ksh_strncpy(resp, "ERR: copy destination conflicts with a shade\n", rlen);
+        return -1;
+    }
+    r = p_access_remote_vm(mm, (unsigned long)src, g_copy_buf, 0x1000, 0);
+    if (r != 0x1000) {
+        ksh_strncpy(resp, "ERR: copy failed\n", rlen);
+        return -1;
+    }
+    if (ksh_cross_page_branch(g_copy_buf, (unsigned long)src,
+                              &branch_off)) {
+        char obuf[32];
+        ksh_strncpy(resp, "ERR: refuse cross-page branch at +", rlen);
+        ksh_utoa_hex((uint64_t)branch_off, obuf);
+        ksh_strncat(resp, obuf, rlen);
+        ksh_strncat(resp, "\n", rlen);
+        return -1;
+    }
+    fx = ksh_fixup_pcrel(g_copy_buf, (unsigned long)src,
+                         (unsigned long)dst, &n_adrp, &ref_off);
+    if (fx == -1) {
+        char obuf[32];
+        ksh_strncpy(resp, "ERR: refuse ADR/literal at +", rlen);
+        ksh_utoa_hex((uint64_t)ref_off, obuf);
+        ksh_strncat(resp, obuf, rlen);
+        ksh_strncat(resp, " (Q too far)\n", rlen);
+        return -1;
+    }
+    if (fx == -2) {
+        char obuf[32];
+        ksh_strncpy(resp, "ERR: refuse ADRP out of range at +", rlen);
+        ksh_utoa_hex((uint64_t)ref_off, obuf);
+        ksh_strncat(resp, obuf, rlen);
+        ksh_strncat(resp, "\n", rlen);
+        return -1;
+    }
+    if (fx != 0) {
+        ksh_strncpy(resp, "ERR: copy failed\n", rlen);
+        return -1;
+    }
+    live_src = ksh_pte_read(mm, (unsigned long)src);
+    if (!ksh_pte_normal_leaf(live_src) ||
+        !ksh_pte_identity_match(live_src, src_pte) ||
+        ksh_q_validate(mm, (unsigned long)dst, &dst_ref, &live_dst) ||
+        !ksh_pte_identity_match(live_dst, dst_pte)) {
+        ksh_strncpy(resp, "ERR: copy mapping changed\n", rlen);
+        return -1;
+    }
+    w = p_access_remote_vm(mm, (unsigned long)dst, g_copy_buf, 0x1000,
+                           KSH_FOLL_WRITE | KSH_FOLL_TOUCH);
+    if (w != 0x1000) {
+        ksh_strncpy(resp, "ERR: copy failed\n", rlen);
+        return -1;
+    }
+    fl = ksh_flush_icache(task, mm, (unsigned long)dst,
+                          (unsigned long)dst + 0x1000);
+    if (fl != 0) {
+        ksh_strncpy(resp, "ERR: copy icache flush failed\n", rlen);
+        return -1;
+    }
+    {
+        char nbuf[32];
+        ksh_strncpy(resp, "OK: page copied (fixup ", rlen);
+        ksh_utoa_hex((uint64_t)n_adrp, nbuf);
+        ksh_strncat(resp, nbuf, rlen);
+        ksh_strncat(resp, " adrp, icache ok)\n", rlen);
+    }
+    pr_info("[kfshade] shade-copy tgid=%ld r=%d w=%d fixup=%d nadpr=%d refoff=0x%x flush=%d\n",
+            (long)tgid, r, w, fx, n_adrp, ref_off, fl);
+    return 0;
+}
+
+static int ksh_copy_shadow_tramp(void *task, void *mm, uint64_t dst,
+                                 uint64_t src, uint64_t aux, char *resp,
+                                 int rlen)
+{
+    uint64_t src_pte = 0, dst_pte = 0, aux_pte = 0;
+    uint64_t live_src = 0, live_dst = 0, live_aux = 0;
+    struct ksh_q_ref dst_ref, aux_ref;
+    int r = -1, fx = -9, br = -9, n_adrp = 0, ref_off = 0;
+    int nbr = 0, ncc = 0, w1 = -1, w2 = -1, fl1 = -99, fl2 = -99, i;
+    if (__atomic_load_n(&g_shutdown, __ATOMIC_ACQUIRE)) {
+        ksh_strncpy(resp, "ERR: module is shutting down\n", rlen);
+        return -1;
+    }
+    if (!task || !mm || !p_access_remote_vm || !p_apply_to_page_range ||
+        !p_flush_icache_range || !ksh_page_arg_ok(dst) ||
+        !ksh_page_arg_ok(src) || !ksh_page_arg_ok(aux) || dst == aux) {
+        ksh_strncpy(resp, "ERR: tramp arguments unavailable\n", rlen);
+        return -1;
+    }
+    if (ksh_q_get(mm, (unsigned long)dst, &dst_ref, &dst_pte) ||
+        ksh_q_get(mm, (unsigned long)aux, &aux_ref, &aux_pte)) {
+        ksh_strncpy(resp, "ERR: tramp destination is not currently owned\n",
+                    rlen);
+        return -1;
+    }
+    src_pte = ksh_pte_read(mm, (unsigned long)src);
+    if (!ksh_pte_normal_leaf(src_pte)) {
+        ksh_strncpy(resp, "ERR: tramp source is not a normal leaf\n", rlen);
+        return -1;
+    }
+    if ((src_pte & KSH_PTE_PFN_MASK) == (dst_pte & KSH_PTE_PFN_MASK) ||
+        (src_pte & KSH_PTE_PFN_MASK) == (aux_pte & KSH_PTE_PFN_MASK) ||
+        (dst_pte & KSH_PTE_PFN_MASK) == (aux_pte & KSH_PTE_PFN_MASK) ||
+        ksh_slot_overlap(mm, (unsigned long)dst, dst_pte) ||
+        ksh_slot_overlap(mm, (unsigned long)aux, aux_pte)) {
+        ksh_strncpy(resp, "ERR: tramp destination conflicts with a shade\n",
+                    rlen);
+        return -1;
+    }
+    r = p_access_remote_vm(mm, (unsigned long)src, g_copy_buf, 0x1000, 0);
+    if (r != 0x1000) {
+        ksh_strncpy(resp, "ERR: copy failed\n", rlen);
+        return -1;
+    }
+    fx = ksh_fixup_pcrel(g_copy_buf, (unsigned long)src,
+                         (unsigned long)dst, &n_adrp, &ref_off);
+    if (fx == 0) {
+        for (i = 0; i < 0x1000; i++)
+            g_tramp_buf2[i] = 0;
+        br = ksh_fixup_branches(g_copy_buf, (unsigned long)src,
+                                (unsigned long)dst, g_tramp_buf2,
+                                (unsigned long)aux, &nbr, &ncc);
+    }
+    if (fx == -1) {
+        ksh_strncpy(resp, "ERR: refuse ADR/literal (Q too far)\n", rlen);
+        return -1;
+    }
+    if (fx == -2) {
+        ksh_strncpy(resp, "ERR: refuse ADRP out of range\n", rlen);
+        return -1;
+    }
+    if (br == -3) {
+        ksh_strncpy(resp, "ERR: unsupported far BL trampoline\n", rlen);
+        return -1;
+    }
+    if (fx != 0 || br != 0) {
+        ksh_strncpy(resp, "ERR: tramp no room/range\n", rlen);
+        return -1;
+    }
+    live_src = ksh_pte_read(mm, (unsigned long)src);
+    if (!ksh_pte_normal_leaf(live_src) ||
+        !ksh_pte_identity_match(live_src, src_pte) ||
+        ksh_q_validate(mm, (unsigned long)dst, &dst_ref, &live_dst) ||
+        !ksh_pte_identity_match(live_dst, dst_pte) ||
+        ksh_q_validate(mm, (unsigned long)aux, &aux_ref, &live_aux) ||
+        !ksh_pte_identity_match(live_aux, aux_pte)) {
+        ksh_strncpy(resp, "ERR: tramp mapping changed\n", rlen);
+        return -1;
+    }
+    w1 = p_access_remote_vm(mm, (unsigned long)dst, g_copy_buf, 0x1000,
+                            KSH_FOLL_WRITE | KSH_FOLL_TOUCH);
+    if (w1 != 0x1000 ||
+        ksh_q_validate(mm, (unsigned long)dst, &dst_ref, 0) ||
+        ksh_q_validate(mm, (unsigned long)aux, &aux_ref, 0)) {
+        ksh_strncpy(resp, "ERR: tramp write failed\n", rlen);
+        return -1;
+    }
+    w2 = p_access_remote_vm(mm, (unsigned long)aux, g_tramp_buf2, 0x1000,
+                            KSH_FOLL_WRITE | KSH_FOLL_TOUCH);
+    if (w2 != 0x1000 ||
+        ksh_q_validate(mm, (unsigned long)dst, &dst_ref, 0) ||
+        ksh_q_validate(mm, (unsigned long)aux, &aux_ref, 0)) {
+        ksh_strncpy(resp, "ERR: tramp write failed\n", rlen);
+        return -1;
+    }
+    fl1 = ksh_flush_icache(task, mm, (unsigned long)dst,
+                           (unsigned long)dst + 0x1000);
+    fl2 = ksh_flush_icache(task, mm, (unsigned long)aux,
+                           (unsigned long)aux + 0x1000);
+    if (fl1 != 0 || fl2 != 0) {
+        ksh_strncpy(resp, "ERR: tramp icache flush failed\n", rlen);
+        return -1;
+    }
+    {
+        char ab[32], bb[32], cb[32];
+        ksh_strncpy(resp, "OK: tramp copied (", rlen);
+        ksh_utoa_hex((uint64_t)n_adrp, ab);
+        ksh_utoa_hex((uint64_t)nbr, bb);
+        ksh_utoa_hex((uint64_t)ncc, cb);
+        ksh_strncat(resp, ab, rlen);
+        ksh_strncat(resp, " adrp, ", rlen);
+        ksh_strncat(resp, bb, rlen);
+        ksh_strncat(resp, " br, ", rlen);
+        ksh_strncat(resp, cb, rlen);
+        ksh_strncat(resp, " cc)\n", rlen);
+    }
+    pr_info("[kfshade] copy-tramp r=%d fx=%d br=%d adrp=%d nbr=%d ncc=%d w=%d/%d flush=%d/%d\n",
+            r, fx, br, n_adrp, nbr, ncc, w1, w2, fl1, fl2);
     return 0;
 }
 
@@ -1188,51 +2411,102 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                              int outlen)
 {
     char resp[512];
+    int ctl_locked = 0;
+    int ctl_expected = 0;
+    int allow_shutdown;
     ksh_strncpy(resp, "", sizeof(resp));
+    allow_shutdown = ksh_command_token(args, "shade-unarm") ||
+                     ksh_command_token(args, "shade-reap");
     if (!args || !*args) {
         ksh_strncpy(resp, "ERR: empty command\n", sizeof(resp));
+        goto send;
+    }
+    if (__atomic_load_n(&g_shutdown, __ATOMIC_ACQUIRE) &&
+        !allow_shutdown) {
+        ksh_strncpy(resp, "ERR: module is shutting down\n", sizeof(resp));
+        goto send;
+    }
+    if (!__atomic_compare_exchange_n(&g_ctl_busy, &ctl_expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        ksh_strncpy(resp, "ERR: control busy\n", sizeof(resp));
+        goto send;
+    }
+    ctl_locked = 1;
+    if (__atomic_load_n(&g_shutdown, __ATOMIC_ACQUIRE) &&
+        !allow_shutdown) {
+        ksh_strncpy(resp, "ERR: module is shutting down\n", sizeof(resp));
+        goto send;
+    }
+    if (ksh_reap_workers()) {
+        ksh_strncpy(resp, "ERR: worker still live\n", sizeof(resp));
         goto send;
     }
     if (!ksh_strncmp(args, "shade-arm ", 10)) {
         /* shade-arm <tgid> <target_page_hex> <q_page_hex> */
         const char *p = args + 10;
-        long tgid = ksh_parse_tgid(p);
-        while (*p && *p != ' ') p++;
-        if (*p == ' ') p++;
-        uint64_t tpage = ksh_strtoull_hex(p);
-        while (*p && *p != ' ') p++;
-        if (*p == ' ') p++;
-        uint64_t qpage = ksh_strtoull_hex(p);
-        if (tgid <= 0 || !tpage || !qpage) {
+        pid_t tgid;
+        uint64_t tpage, qpage;
+        if (ksh_parse_tgid_strict(&p, &tgid) ||
+            ksh_parse_hex_strict(&p, &tpage) ||
+            ksh_parse_hex_strict(&p, &qpage) || !ksh_args_end(p) ||
+            !ksh_page_arg_ok(tpage) || !ksh_page_arg_ok(qpage) ||
+            tpage == qpage) {
             ksh_strncpy(resp, "ERR: usage shade-arm <tgid> <target_page> <q_page>\n",
                         sizeof(resp));
         } else {
-            g_dbg_tgid = (pid_t)tgid;
-            if (ksh_arm(tgid, (unsigned long)tpage, (unsigned long)qpage,
-                        resp, sizeof(resp)))
+            if (!ksh_arm(tgid, (unsigned long)tpage, (unsigned long)qpage,
+                         resp, sizeof(resp)))
+                g_dbg_tgid = tgid;
+            else if (!ksh_strlen(resp))
                 ksh_strncpy(resp, "ERR: shade-arm failed (see dmesg)\n",
                             sizeof(resp));
         }
     } else if (!ksh_strncmp(args, "shade-unarm ", 12)) {
-        uint64_t tpage = ksh_strtoull_hex(args + 12);
-        if (!tpage)
+        const char *p = args + 12;
+        uint64_t tpage;
+        if (ksh_parse_hex_strict(&p, &tpage) || !ksh_args_end(p) ||
+            !ksh_page_arg_ok(tpage))
             ksh_strncpy(resp, "ERR: usage shade-unarm <target_page>\n",
                         sizeof(resp));
         else
             ksh_unarm((unsigned long)tpage, resp, sizeof(resp));
-    } else if (!ksh_strncmp(args, "shade-reap", 11)) {
+    } else if (ksh_command_token(args, "shade-swap-arm") ||
+               ksh_command_token(args, "shade-swap-unarm") ||
+               ksh_command_token(args, "shade-swap-status")) {
+        ksh_strncpy(resp,
+                    "ERR: same-VA backend unavailable without safe VMA/PFN ownership\n",
+                    sizeof(resp));
+    } else if (!ksh_strncmp(args, "shade-swap-copy ", 16)) {
+        const char *p = args + 16;
+        pid_t tgid;
+        uint64_t srcpage;
+        uint64_t qpage;
+        if (ksh_parse_tgid_strict(&p, &tgid) ||
+            ksh_parse_hex_strict(&p, &srcpage) ||
+            ksh_parse_hex_strict(&p, &qpage) || !ksh_args_end(p) ||
+            !ksh_page_arg_ok(srcpage) || !ksh_page_arg_ok(qpage) ||
+            srcpage == qpage) {
+            ksh_strncpy(resp,
+                        "ERR: usage shade-swap-copy <tgid> <src_page> <q_page>\n",
+                        sizeof(resp));
+        } else if (ksh_copy_page(tgid, (unsigned long)srcpage,
+                                 (unsigned long)qpage, resp, sizeof(resp))) {
+            if (!ksh_strlen(resp))
+                ksh_strncpy(resp, "ERR: shade-swap-copy failed\n", sizeof(resp));
+        }
+    } else if (ksh_command_token(args, "shade-reap") &&
+               ksh_args_end(args + 10)) {
         /* shade-reap: drop slots whose owner task/mm is gone */
         ksh_reap(resp, sizeof(resp));
     } else if (!ksh_strncmp(args, "shade-exec ", 11)) {
         /* shade-exec <tgid> <hexpage>: clear UXN on an aux page (e.g.
          * trampoline Q2) with no redirect rule. One-way. */
         const char *p = args + 11;
-        long tgid = ksh_parse_tgid(p);
+        pid_t tgid;
         uint64_t page;
-        while (*p && *p != ' ') p++;
-        if (*p == ' ') p++;
-        page = ksh_strtoull_hex(p);
-        if (tgid <= 0 || !page || (page & 0xFFFUL) ||
+        if (ksh_parse_tgid_strict(&p, &tgid) ||
+            ksh_parse_hex_strict(&p, &page) || !ksh_args_end(p) ||
+            !ksh_page_arg_ok(page) || (page & 0xFFFUL) ||
             !p_find_get_task_by_vpid || !p_get_task_mm) {
             ksh_strncpy(resp, "ERR: usage shade-exec <tgid> <hexpage>\n",
                         sizeof(resp));
@@ -1256,8 +2530,10 @@ static long kfshade_control0(const char *args, char *__user out_msg,
         }
     } else if (!ksh_strncmp(args, "shade-mmap ", 11)) {
         /* shade-mmap <tgid>: mmap one RW page in target, print VA */
-        long tgid = ksh_parse_tgid(args + 11);
-        if (tgid <= 0 || !p_find_get_task_by_vpid || !p_get_task_mm) {
+        const char *p = args + 11;
+        pid_t tgid;
+        if (ksh_parse_tgid_strict(&p, &tgid) || !ksh_args_end(p) ||
+            !p_find_get_task_by_vpid || !p_get_task_mm) {
             ksh_strncpy(resp, "ERR: usage shade-mmap <tgid>\n", sizeof(resp));
         } else {
             void *task = p_find_get_task_by_vpid((int)tgid);
@@ -1267,16 +2543,40 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                 void *mm = p_get_task_mm(task);
                 if (!mm || ksh_is_err(mm)) {
                     ksh_strncpy(resp, "ERR: no mm\n", sizeof(resp));
+                } else if (ksh_q_registry_full()) {
+                    ksh_strncpy(resp, "ERR: Q registry full\n", sizeof(resp));
+                    if (p_mmput)
+                        p_mmput(mm);
                 } else {
-                    unsigned long a = ksh_map_page(task, mm);
+                    int map_locked = 0;
+                    int registered = 0;
+                    unsigned long a = ksh_map_page(task, mm, &map_locked);
                     char hbuf[32];
+                    if (a && map_locked)
+                        registered = !ksh_q_register(tgid, task, mm, a);
                     ksh_utoa_hex(a, hbuf);
-                    ksh_strncpy(resp, a ? "OK: mmap " : "ERR: mmap failed ",
-                                sizeof(resp));
-                    ksh_strncat(resp, hbuf, sizeof(resp));
-                    ksh_strncat(resp, "\n", sizeof(resp));
-                    pr_info("[kfshade] shade-mmap tgid=%ld va=0x%lx\n",
-                            tgid, a);
+                    if (!a) {
+                        ksh_strncpy(resp,
+                                    "ERR: mmap failed; MAP_LOCKED required; no Q registered\n",
+                                    sizeof(resp));
+                    } else if (!registered) {
+                        ksh_strncpy(resp,
+                                    "ERR: mmap Q registration failed (state=",
+                                    sizeof(resp));
+                        ksh_strncat(resp, ksh_map_lock_state(map_locked),
+                                    sizeof(resp));
+                        ksh_strncat(resp, ")\n", sizeof(resp));
+                    } else {
+                        ksh_strncpy(resp, "OK: mmap ", sizeof(resp));
+                        ksh_strncat(resp, hbuf, sizeof(resp));
+                        ksh_strncat(resp, " state=", sizeof(resp));
+                        ksh_strncat(resp, ksh_map_lock_state(map_locked),
+                                    sizeof(resp));
+                        ksh_strncat(resp, "\n", sizeof(resp));
+                    }
+                    pr_info("[kfshade] shade-mmap tgid=%ld va=0x%lx state=%s registered=%d\n",
+                            (long)tgid, a,
+                            ksh_map_lock_state(map_locked), registered);
                     if (p_mmput)
                         p_mmput(mm);
                 }
@@ -1289,12 +2589,11 @@ static long kfshade_control0(const char *args, char *__user out_msg,
          * preferring VA near hint (for ±1MB ADR/literal pages). Prints
          * the VA; caller checks |Q-P| and refuses ADR pages if >1MB. */
         const char *p = args + 16;
-        long tgid = ksh_parse_tgid(p);
+        pid_t tgid;
         uint64_t hint;
-        while (*p && *p != ' ') p++;
-        if (*p == ' ') p++;
-        hint = ksh_strtoull_hex(p);
-        if (tgid <= 0 || !hint || !p_find_get_task_by_vpid ||
+        if (ksh_parse_tgid_strict(&p, &tgid) ||
+            ksh_parse_hex_strict(&p, &hint) || !ksh_args_end(p) ||
+            !ksh_page_arg_ok(hint) || !p_find_get_task_by_vpid ||
             !p_get_task_mm) {
             ksh_strncpy(resp, "ERR: usage shade-mmap-near <tgid> <hexhint>\n",
                         sizeof(resp));
@@ -1306,17 +2605,41 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                 void *mm = p_get_task_mm(task);
                 if (!mm || ksh_is_err(mm)) {
                     ksh_strncpy(resp, "ERR: no mm\n", sizeof(resp));
+                } else if (ksh_q_registry_full()) {
+                    ksh_strncpy(resp, "ERR: Q registry full\n", sizeof(resp));
+                    if (p_mmput)
+                        p_mmput(mm);
                 } else {
-                    unsigned long a = ksh_map_page_near(task, mm,
-                                                        (unsigned long)hint);
+                    int map_locked = 0;
+                    int registered = 0;
+                    unsigned long a = ksh_map_page_near(
+                        task, mm, (unsigned long)hint, &map_locked);
                     char hbuf[32];
+                    if (a && map_locked)
+                        registered = !ksh_q_register(tgid, task, mm, a);
                     ksh_utoa_hex(a, hbuf);
-                    ksh_strncpy(resp, a ? "OK: mmap " : "ERR: mmap failed ",
-                                sizeof(resp));
-                    ksh_strncat(resp, hbuf, sizeof(resp));
-                    ksh_strncat(resp, "\n", sizeof(resp));
-                    pr_info("[kfshade] shade-mmap-near tgid=%ld hint=0x%llx va=0x%lx\n",
-                            tgid, (unsigned long long)hint, a);
+                    if (!a) {
+                        ksh_strncpy(resp,
+                                    "ERR: mmap failed; MAP_LOCKED required; no Q registered\n",
+                                    sizeof(resp));
+                    } else if (!registered) {
+                        ksh_strncpy(resp,
+                                    "ERR: mmap Q registration failed (state=",
+                                    sizeof(resp));
+                        ksh_strncat(resp, ksh_map_lock_state(map_locked),
+                                    sizeof(resp));
+                        ksh_strncat(resp, ")\n", sizeof(resp));
+                    } else {
+                        ksh_strncpy(resp, "OK: mmap ", sizeof(resp));
+                        ksh_strncat(resp, hbuf, sizeof(resp));
+                        ksh_strncat(resp, " state=", sizeof(resp));
+                        ksh_strncat(resp, ksh_map_lock_state(map_locked),
+                                    sizeof(resp));
+                        ksh_strncat(resp, "\n", sizeof(resp));
+                    }
+                    pr_info("[kfshade] shade-mmap-near tgid=%ld hint=0x%llx va=0x%lx state=%s registered=%d\n",
+                            (long)tgid, (unsigned long long)hint, a,
+                            ksh_map_lock_state(map_locked), registered);
                     if (p_mmput)
                         p_mmput(mm);
                 }
@@ -1328,13 +2651,11 @@ static long kfshade_control0(const char *args, char *__user out_msg,
         /* shade-pte <tgid> <hexaddr>: dump the raw PTE word (bit54=UXN).
          * Diagnoses exec-permission faults vs stale TLB. */
         const char *p = args + 10;
-        long tgid = ksh_parse_tgid(p);
+        pid_t tgid;
         uint64_t vaddr;
-        while (*p && *p != ' ') p++;
-        if (*p == ' ') p++;
-        vaddr = ksh_strtoull_hex(p);
-        if (tgid <= 0 || !vaddr || !p_find_get_task_by_vpid ||
-            !p_get_task_mm) {
+        if (ksh_parse_tgid_strict(&p, &tgid) ||
+            ksh_parse_hex_strict(&p, &vaddr) || !ksh_args_end(p) ||
+            !vaddr || !p_find_get_task_by_vpid || !p_get_task_mm) {
             ksh_strncpy(resp, "ERR: usage shade-pte <tgid> <addr>\n",
                         sizeof(resp));
         } else {
@@ -1364,21 +2685,19 @@ static long kfshade_control0(const char *args, char *__user out_msg,
         /* shade-read <tgid> <hexaddr> <len>: hex-dump remote bytes
          * (≤224B per call; loop with offsets for pages). */
         const char *p = args + 11;
-        long tgid = ksh_parse_tgid(p);
+        pid_t tgid, parsed_len = 0;
         uint64_t vaddr;
         long len;
-        while (*p && *p != ' ') p++;
-        if (*p == ' ') p++;
-        vaddr = ksh_strtoull_hex(p);
-        while (*p && *p != ' ') p++;
-        if (*p == ' ') p++;
-        len = ksh_strtol(p);
-        if (tgid <= 0 || !vaddr || len <= 0 || len > 224 ||
+        if (ksh_parse_tgid_strict(&p, &tgid) ||
+            ksh_parse_hex_strict(&p, &vaddr) ||
+            ksh_parse_tgid_strict(&p, &parsed_len) || !ksh_args_end(p) ||
+            !vaddr || parsed_len <= 0 || parsed_len > 224 ||
             !p_find_get_task_by_vpid || !p_get_task_mm ||
             !p_access_remote_vm) {
             ksh_strncpy(resp, "ERR: usage shade-read <tgid> <addr> <len<=224>\n",
                         sizeof(resp));
         } else {
+            len = (long)parsed_len;
             void *task = p_find_get_task_by_vpid((int)tgid);
             if (!task || ksh_is_err(task)) {
                 ksh_strncpy(resp, "ERR: no task\n", sizeof(resp));
@@ -1419,33 +2738,52 @@ static long kfshade_control0(const char *args, char *__user out_msg,
          * (≤64B; bytes given MS-first per byte, LE words need reversal —
          * same convention as kfrida write-mem). */
         const char *p = args + 12;
-        long tgid = ksh_parse_tgid(p);
-        uint64_t vaddr;
+        pid_t tgid = 0;
+        uint64_t vaddr = 0;
         unsigned char buf[64];
         int nbytes = 0;
         int ok = 1;
-        while (*p && *p != ' ') p++;
-        if (*p == ' ') p++;
-        vaddr = ksh_strtoull_hex(p);
-        while (*p && *p != ' ') p++;
-        if (*p == ' ') p++;
-        while (*p && nbytes < (int)sizeof(buf)) {
-            int hi, lo;
-            char c1 = *p++;
-            /* Odd-length tail: require the second nibble to exist
-             * BEFORE consuming (the old code read 1 past NUL). */
-            char c2 = *p ? *p++ : '\0';
-            if (!c2) { ok = 0; break; }
-            hi = (c1 >= '0' && c1 <= '9') ? c1 - '0' :
-                 (c1 >= 'a' && c1 <= 'f') ? c1 - 'a' + 10 :
-                 (c1 >= 'A' && c1 <= 'F') ? c1 - 'A' + 10 : -1;
-            lo = (c2 >= '0' && c2 <= '9') ? c2 - '0' :
-                 (c2 >= 'a' && c2 <= 'f') ? c2 - 'a' + 10 :
-                 (c2 >= 'A' && c2 <= 'F') ? c2 - 'A' + 10 : -1;
-            if (hi < 0 || lo < 0) { ok = 0; break; }
-            buf[nbytes++] = (unsigned char)((hi << 4) | lo);
+        int parse_error = 0;
+        if (ksh_parse_tgid_strict(&p, &tgid))
+            parse_error = 1;
+        if (!parse_error && ksh_parse_hex_strict(&p, &vaddr))
+            parse_error = 1;
+        if (!parse_error) {
+            while (*p == ' ') p++;
+            if (!*p)
+                ok = 0;
+            while (*p && *p != ' ') {
+                int hi, lo;
+                char c1, c2;
+                if (nbytes >= (int)sizeof(buf)) {
+                    ok = 0;
+                    break;
+                }
+                c1 = *p++;
+                c2 = *p;
+                if (!c2 || c2 == ' ') {
+                    ok = 0;
+                    break;
+                }
+                p++;
+                hi = (c1 >= '0' && c1 <= '9') ? c1 - '0' :
+                     (c1 >= 'a' && c1 <= 'f') ? c1 - 'a' + 10 :
+                     (c1 >= 'A' && c1 <= 'F') ? c1 - 'A' + 10 : -1;
+                lo = (c2 >= '0' && c2 <= '9') ? c2 - '0' :
+                     (c2 >= 'a' && c2 <= 'f') ? c2 - 'a' + 10 :
+                     (c2 >= 'A' && c2 <= 'F') ? c2 - 'A' + 10 : -1;
+                if (hi < 0 || lo < 0) {
+                    ok = 0;
+                    break;
+                }
+                buf[nbytes++] = (unsigned char)((hi << 4) | lo);
+            }
+            if (*p && *p != ' ')
+                ok = 0;
+            if (!ksh_args_end(p))
+                ok = 0;
         }
-        if (tgid <= 0 || !vaddr || !ok || !nbytes ||
+        if (parse_error || !vaddr || !ok || !nbytes ||
             !p_find_get_task_by_vpid || !p_get_task_mm ||
             !p_access_remote_vm) {
             ksh_strncpy(resp, "ERR: usage shade-write <tgid> <addr> <hex>\n",
@@ -1478,20 +2816,27 @@ static long kfshade_control0(const char *args, char *__user out_msg,
          * (all in-kernel: one CTL instead of ~80 read/write round trips).
          * Used to clone the target page into Q before arming. */
         const char *p = args + 11;
-        long tgid = ksh_parse_tgid(p);
+        pid_t tgid;
         uint64_t dst, src;
-        while (*p && *p != ' ') p++;
-        if (*p == ' ') p++;
-        dst = ksh_strtoull_hex(p);
-        while (*p && *p != ' ') p++;
-        if (*p == ' ') p++;
-        src = ksh_strtoull_hex(p);
-        if (tgid <= 0 || !dst || !src || !p_find_get_task_by_vpid ||
+        int copy_locked = 0;
+        int copy_expected = 0;
+        if (ksh_parse_tgid_strict(&p, &tgid) ||
+            ksh_parse_hex_strict(&p, &dst) ||
+            ksh_parse_hex_strict(&p, &src) || !ksh_args_end(p) ||
+            !ksh_page_arg_ok(dst) || !ksh_page_arg_ok(src) ||
+            dst == src || !p_find_get_task_by_vpid ||
             !p_get_task_mm || !p_access_remote_vm) {
             ksh_strncpy(resp, "ERR: usage shade-copy <tgid> <dst> <src>\n",
                         sizeof(resp));
+        } else if (!__atomic_compare_exchange_n(&g_copy_busy,
+                                                  &copy_expected, 1, 0,
+                                                  __ATOMIC_ACQ_REL,
+                                                  __ATOMIC_ACQUIRE)) {
+            ksh_strncpy(resp, "ERR: copy buffer busy\n", sizeof(resp));
         } else {
-            void *task = p_find_get_task_by_vpid((int)tgid);
+            void *task;
+            copy_locked = 1;
+            task = p_find_get_task_by_vpid((int)tgid);
             if (!task || ksh_is_err(task)) {
                 ksh_strncpy(resp, "ERR: no task\n", sizeof(resp));
             } else {
@@ -1499,80 +2844,28 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                 if (!mm || ksh_is_err(mm)) {
                     ksh_strncpy(resp, "ERR: no mm\n", sizeof(resp));
                 } else {
-                    static unsigned char pg[0x1000];
-                    int r = p_access_remote_vm(mm, (unsigned long)src, pg,
-                                               0x1000, 0);
-                    int w = -1, fx = -9, n_adrp = 0, ref_off = 0, fl = -1;
-                    if (r == 0x1000 && (src & 0xFFFUL) == 0 &&
-                        (dst & 0xFFFUL) == 0)
-                        /* Pass-3 on the buffer BEFORE it touches Q. */
-                        fx = ksh_fixup_pcrel(pg, (unsigned long)src,
-                                             (unsigned long)dst,
-                                             &n_adrp, &ref_off);
-                    if (r == 0x1000 && fx == 0)
-                        w = p_access_remote_vm(mm, (unsigned long)dst, pg,
-                                               0x1000, KSH_FOLL_WRITE |
-                                                        KSH_FOLL_TOUCH |
-                                                        KSH_FOLL_FORCE);
-                    if (w == 0x1000)
-                        /* H2: make the new bytes fetchable (borrowed
-                         * on target mm inside the worker). */
-                        fl = ksh_flush_icache(mm, (unsigned long)dst,
-                                              (unsigned long)dst + 0x1000);
+                    if (ksh_copy_shadow_page(task, mm, (pid_t)tgid, dst,
+                                             src, resp, sizeof(resp)) &&
+                        !ksh_strlen(resp))
+                        ksh_strncpy(resp, "ERR: copy failed\n", sizeof(resp));
                     if (p_mmput)
                         p_mmput(mm);
-                    if (r != 0x1000) {
-                        ksh_strncpy(resp, "ERR: copy failed\n",
-                                    sizeof(resp));
-                    } else if ((src & 0xFFFUL) || (dst & 0xFFFUL)) {
-                        ksh_strncpy(resp, "ERR: copy addrs must be page-aligned\n",
-                                    sizeof(resp));
-                    } else if (fx == -1) {
-                        char obuf[32];
-                        ksh_strncpy(resp, "ERR: refuse ADR/literal at +",
-                                    sizeof(resp));
-                        ksh_utoa_hex((uint64_t)ref_off, obuf);
-                        ksh_strncat(resp, obuf, sizeof(resp));
-                        ksh_strncat(resp, " (Q too far)\n", sizeof(resp));
-                    } else if (fx == -2) {
-                        char obuf[32];
-                        ksh_strncpy(resp, "ERR: refuse ADRP out of range at +",
-                                    sizeof(resp));
-                        ksh_utoa_hex((uint64_t)ref_off, obuf);
-                        ksh_strncat(resp, obuf, sizeof(resp));
-                        ksh_strncat(resp, "\n", sizeof(resp));
-                    } else if (w != 0x1000) {
-                        ksh_strncpy(resp, "ERR: copy failed\n",
-                                    sizeof(resp));
-                    } else {
-                        char nbuf[32];
-                        ksh_strncpy(resp, "OK: page copied (fixup ",
-                                    sizeof(resp));
-                        ksh_utoa_hex((uint64_t)n_adrp, nbuf);
-                        ksh_strncat(resp, nbuf, sizeof(resp));
-                        ksh_strncat(resp, " adrp, icache ",
-                                    sizeof(resp));
-                        ksh_strncat(resp, fl == 0 ? "ok" : "SKIP",
-                                    sizeof(resp));
-                        ksh_strncat(resp, ")\n", sizeof(resp));
-                    }
-                    pr_info("[kfshade] shade-copy tgid=%ld r=%d w=%d fixup=%d nadpr=%d refoff=0x%x flush=%d\n",
-                            tgid, r, w, fx, n_adrp, ref_off, fl);
                 }
                 if (p_put_task_struct)
                     p_put_task_struct(task);
             }
         }
+        if (copy_locked)
+            __atomic_store_n(&g_copy_busy, 0, __ATOMIC_RELEASE);
     } else if (!ksh_strncmp(args, "shade-scan ", 11)) {
         /* shade-scan <tgid> <hexpage>: report adrp/adr+lit counts so the
          * operator picks shadowable pages before spending slots. */
         const char *p = args + 11;
-        long tgid = ksh_parse_tgid(p);
+        pid_t tgid;
         uint64_t page;
-        while (*p && *p != ' ') p++;
-        if (*p == ' ') p++;
-        page = ksh_strtoull_hex(p);
-        if (tgid <= 0 || !page || (page & 0xFFFUL) ||
+        if (ksh_parse_tgid_strict(&p, &tgid) ||
+            ksh_parse_hex_strict(&p, &page) || !ksh_args_end(p) ||
+            !ksh_page_arg_ok(page) || (page & 0xFFFUL) ||
             !p_find_get_task_by_vpid || !p_get_task_mm ||
             !p_access_remote_vm) {
             ksh_strncpy(resp, "ERR: usage shade-scan <tgid> <hexpage>\n",
@@ -1615,25 +2908,29 @@ static long kfshade_control0(const char *args, char *__user out_msg,
          * Pass-3 (adrp) + Pass-4 (cross-page branches via Q2
          * trampolines). Q2 should be adjacent to Q1 (same hole). */
         const char *p = args + 17;
-        long tgid = ksh_parse_tgid(p);
+        pid_t tgid;
         uint64_t dst, src, aux;
-        while (*p && *p != ' ') p++;
-        if (*p == ' ') p++;
-        dst = ksh_strtoull_hex(p);
-        while (*p && *p != ' ') p++;
-        if (*p == ' ') p++;
-        src = ksh_strtoull_hex(p);
-        while (*p && *p != ' ') p++;
-        if (*p == ' ') p++;
-        aux = ksh_strtoull_hex(p);
-        if (tgid <= 0 || !dst || !src || !aux ||
-            (dst & 0xFFFUL) || (src & 0xFFFUL) || (aux & 0xFFFUL) ||
+        int copy_locked = 0;
+        int copy_expected = 0;
+        if (ksh_parse_tgid_strict(&p, &tgid) ||
+            ksh_parse_hex_strict(&p, &dst) ||
+            ksh_parse_hex_strict(&p, &src) ||
+            ksh_parse_hex_strict(&p, &aux) || !ksh_args_end(p) ||
+            !ksh_page_arg_ok(dst) || !ksh_page_arg_ok(src) ||
+            !ksh_page_arg_ok(aux) || dst == src || dst == aux ||
             !p_find_get_task_by_vpid || !p_get_task_mm ||
             !p_access_remote_vm) {
             ksh_strncpy(resp, "ERR: usage shade-copy-tramp <tgid> <dst> <src> <aux>\n",
                         sizeof(resp));
+        } else if (!__atomic_compare_exchange_n(&g_copy_busy,
+                                                  &copy_expected, 1, 0,
+                                                  __ATOMIC_ACQ_REL,
+                                                  __ATOMIC_ACQUIRE)) {
+            ksh_strncpy(resp, "ERR: copy buffer busy\n", sizeof(resp));
         } else {
-            void *task = p_find_get_task_by_vpid((int)tgid);
+            void *task;
+            copy_locked = 1;
+            task = p_find_get_task_by_vpid((int)tgid);
             if (!task || ksh_is_err(task)) {
                 ksh_strncpy(resp, "ERR: no task\n", sizeof(resp));
             } else {
@@ -1641,97 +2938,26 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                 if (!mm || ksh_is_err(mm)) {
                     ksh_strncpy(resp, "ERR: no mm\n", sizeof(resp));
                 } else {
-                    static unsigned char pg[0x1000];
-                    static unsigned char pg2[0x1000];
-                    int r = p_access_remote_vm(mm, (unsigned long)src, pg,
-                                               0x1000, 0);
-                    int fx = -9, br = -9, n_adrp = 0, ref_off = 0;
-                    int nbr = 0, ncc = 0, w1 = -1, w2 = -1, i;
-                    if (r == 0x1000) {
-                        uint32_t *dbg = (uint32_t *)pg;
-                        pr_info("[kfshade] copy-tramp src words: %08x %08x %08x %08x\n",
-                                dbg[0], dbg[1], dbg[2], dbg[3]);
-                        fx = ksh_fixup_pcrel(pg, (unsigned long)src,
-                                             (unsigned long)dst,
-                                             &n_adrp, &ref_off);
-                    }
-                    if (fx == 0) {
-                        for (i = 0; i < 0x1000; i++)
-                            pg2[i] = 0;
-                        br = ksh_fixup_branches(pg, (unsigned long)src,
-                                                (unsigned long)dst,
-                                                pg2, (unsigned long)aux,
-                                                &nbr, &ncc);
-                        {
-                            uint32_t *dbg2 = (uint32_t *)pg;
-                            pr_info("[kfshade] copy-tramp post words: %08x %08x nbr=%d ncc=%d\n",
-                                    dbg2[0], dbg2[1], nbr, ncc);
-                        }
-                    }
-                    if (fx == 0 && br == 0) {
-                        int fl1 = -99, fl2 = -99;
-                        w1 = p_access_remote_vm(mm, (unsigned long)dst,
-                                                pg, 0x1000,
-                                                KSH_FOLL_WRITE |
-                                                KSH_FOLL_TOUCH |
-                                                KSH_FOLL_FORCE);
-                        w2 = p_access_remote_vm(mm, (unsigned long)aux,
-                                                pg2, 0x1000,
-                                                KSH_FOLL_WRITE |
-                                                KSH_FOLL_TOUCH |
-                                                KSH_FOLL_FORCE);
-                        if (w1 == 0x1000)
-                            fl1 = ksh_flush_icache(mm, (unsigned long)dst,
-                                                   (unsigned long)dst + 0x1000);
-                        if (w2 == 0x1000)
-                            fl2 = ksh_flush_icache(mm, (unsigned long)aux,
-                                                   (unsigned long)aux + 0x1000);
-                        pr_info("[kfshade] copy-tramp tgid=%ld flush1=%d flush2=%d\n",
-                                tgid, fl1, fl2);
-                    }
+                    if (ksh_copy_shadow_tramp(task, mm, dst, src, aux, resp,
+                                              sizeof(resp)) &&
+                        !ksh_strlen(resp))
+                        ksh_strncpy(resp, "ERR: tramp copy failed\n",
+                                    sizeof(resp));
                     if (p_mmput)
                         p_mmput(mm);
-                    if (r != 0x1000) {
-                        ksh_strncpy(resp, "ERR: copy failed\n",
-                                    sizeof(resp));
-                    } else if (fx == -1) {
-                        ksh_strncpy(resp, "ERR: refuse ADR/literal (Q too far)\n",
-                                    sizeof(resp));
-                    } else if (fx == -2) {
-                        ksh_strncpy(resp, "ERR: refuse ADRP out of range\n",
-                                    sizeof(resp));
-                    } else if (br == -2) {
-                        ksh_strncpy(resp, "ERR: tramp no room/range\n",
-                                    sizeof(resp));
-                    } else if (w1 != 0x1000 || w2 != 0x1000) {
-                        ksh_strncpy(resp, "ERR: tramp write failed\n",
-                                    sizeof(resp));
-                    } else {
-                        char ab[32], bb[32], cb[32];
-                        ksh_strncpy(resp, "OK: tramp copied (",
-                                    sizeof(resp));
-                        ksh_utoa_hex((uint64_t)n_adrp, ab);
-                        ksh_utoa_hex((uint64_t)nbr, bb);
-                        ksh_utoa_hex((uint64_t)ncc, cb);
-                        ksh_strncat(resp, ab, sizeof(resp));
-                        ksh_strncat(resp, " adrp, ", sizeof(resp));
-                        ksh_strncat(resp, bb, sizeof(resp));
-                        ksh_strncat(resp, " br, ", sizeof(resp));
-                        ksh_strncat(resp, cb, sizeof(resp));
-                        ksh_strncat(resp, " cc)\n", sizeof(resp));
-                    }
-                    pr_info("[kfshade] copy-tramp tgid=%ld r=%d fx=%d br=%d adrp=%d nbr=%d ncc=%d w=%d/%d\n",
-                            tgid, r, fx, br, n_adrp, nbr, ncc, w1, w2);
                 }
                 if (p_put_task_struct)
                     p_put_task_struct(task);
             }
         }
-    } else if (!ksh_strncmp(args, "shade-stat", 10)) {
+        if (copy_locked)
+            __atomic_store_n(&g_copy_busy, 0, __ATOMIC_RELEASE);
+    } else if (ksh_command_token(args, "shade-stat") &&
+               ksh_args_end(args + 10)) {
         int i, n = 0;
         ksh_strncpy(resp, "SHADES:\n", sizeof(resp));
         for (i = 0; i < KSH_MAX_SLOTS; i++) {
-            if (g_slots[i].active) {
+            if (g_slots[i].active || g_slots[i].cleanup_failed) {
                 char a[32], b[32], h[32], t[32];
                 ksh_utoa_hex(g_slots[i].target_page, a);
                 ksh_utoa_hex(g_slots[i].alias_va, b);
@@ -1745,23 +2971,69 @@ static long kfshade_control0(const char *args, char *__user out_msg,
                 ksh_strncat(resp, b, sizeof(resp));
                 ksh_strncat(resp, " hits=", sizeof(resp));
                 ksh_strncat(resp, h, sizeof(resp));
+                if (g_slots[i].cleanup_failed)
+                    ksh_strncat(resp, " cleanup_failed", sizeof(resp));
                 ksh_strncat(resp, "\n", sizeof(resp));
-                /* dmesg mirror: readable even if the CTL reply is lost */
-                pr_info("[kfshade] stat slot=%d tgid=%d page=0x%llx exec=0x%llx hits=%llu\n",
+                pr_info("[kfshade] stat slot=%d tgid=%d page=0x%llx exec=0x%llx hits=%llu cleanup=%d\n",
                         i, (int)g_slots[i].tgid,
                         (unsigned long long)g_slots[i].target_page,
                         (unsigned long long)g_slots[i].alias_va,
-                        (unsigned long long)g_slots[i].hits);
+                        (unsigned long long)g_slots[i].hits,
+                        g_slots[i].cleanup_failed);
                 n++;
             }
         }
         if (!n)
             ksh_strncat(resp, "(none)\n", sizeof(resp));
+#if KSH_FAULT_DIAG
+        {
+            char v[32];
+            ksh_utoa_hex(__atomic_load_n(&g_fault_calls, __ATOMIC_RELAXED), v);
+            ksh_strncat(resp, "faults calls=", sizeof(resp));
+            ksh_strncat(resp, v, sizeof(resp));
+            ksh_utoa_hex(__atomic_load_n(&g_fault_esr, __ATOMIC_RELAXED), v);
+            ksh_strncat(resp, " esr=", sizeof(resp));
+            ksh_strncat(resp, v, sizeof(resp));
+            ksh_utoa_hex(__atomic_load_n(&g_fault_far, __ATOMIC_RELAXED), v);
+            ksh_strncat(resp, " far=", sizeof(resp));
+            ksh_strncat(resp, v, sizeof(resp));
+            ksh_utoa_hex(__atomic_load_n(&g_fault_reject_ec, __ATOMIC_RELAXED), v);
+            ksh_strncat(resp, " rej_ec=", sizeof(resp));
+            ksh_strncat(resp, v, sizeof(resp));
+            ksh_utoa_hex(__atomic_load_n(&g_fault_reject_ifsc, __ATOMIC_RELAXED), v);
+            ksh_strncat(resp, " rej_ifsc=", sizeof(resp));
+            ksh_strncat(resp, v, sizeof(resp));
+            ksh_utoa_hex(__atomic_load_n(&g_fault_reject_regs, __ATOMIC_RELAXED), v);
+            ksh_strncat(resp, " rej_regs=", sizeof(resp));
+            ksh_strncat(resp, v, sizeof(resp));
+            ksh_utoa_hex(__atomic_load_n(&g_fault_reject_mm, __ATOMIC_RELAXED), v);
+            ksh_strncat(resp, " rej_mm=", sizeof(resp));
+            ksh_strncat(resp, v, sizeof(resp));
+            ksh_utoa_hex(__atomic_load_n(&g_fault_reject_slot, __ATOMIC_RELAXED), v);
+            ksh_strncat(resp, " rej_slot=", sizeof(resp));
+            ksh_strncat(resp, v, sizeof(resp));
+            ksh_utoa_hex(__atomic_load_n(&g_fault_reject_verify, __ATOMIC_RELAXED), v);
+            ksh_strncat(resp, " rej_verify=", sizeof(resp));
+            ksh_strncat(resp, v, sizeof(resp));
+            ksh_utoa_hex(__atomic_load_n(&g_fault_target_calls, __ATOMIC_RELAXED), v);
+            ksh_strncat(resp, " target_calls=", sizeof(resp));
+            ksh_strncat(resp, v, sizeof(resp));
+            ksh_utoa_hex(__atomic_load_n(&g_fault_target_esr, __ATOMIC_RELAXED), v);
+            ksh_strncat(resp, " target_esr=", sizeof(resp));
+            ksh_strncat(resp, v, sizeof(resp));
+            ksh_utoa_hex(__atomic_load_n(&g_fault_target_far, __ATOMIC_RELAXED), v);
+            ksh_strncat(resp, " target_far=", sizeof(resp));
+            ksh_strncat(resp, v, sizeof(resp));
+            ksh_strncat(resp, "\n", sizeof(resp));
+        }
+#endif
     } else {
-        ksh_strncpy(resp, "ERR: unknown command (shade-arm/shade-unarm/shade-stat)\n",
+        ksh_strncpy(resp, "ERR: unknown command (shade-arm/shade-unarm/shade-swap-copy/shade-swap-arm/shade-swap-unarm/shade-swap-status/shade-stat)\n",
                     sizeof(resp));
     }
 send: {
+        if (ctl_locked)
+            __atomic_store_n(&g_ctl_busy, 0, __ATOMIC_RELEASE);
         /* Mirror kfrida's proven pattern: guard, ignore copy result,
          * always succeed (a failed reply must never fail the command). */
         if (out_msg && outlen > 0) {
@@ -1785,6 +3057,16 @@ static long kfshade_init(const char *args, const char *event, void *__user r)
         (typeof(p_find_get_task_by_vpid))kallsyms_lookup_name("find_get_task_by_vpid");
     p_put_task_struct =
         (typeof(p_put_task_struct))kallsyms_lookup_name("put_task_struct");
+#ifdef KSH_LAB_TASK_LOOKUP
+    p_find_task_by_vpid =
+        (typeof(p_find_task_by_vpid))kallsyms_lookup_name("find_task_by_vpid");
+    if (!p_put_task_struct)
+        p_put_task_struct = ksh_lab_put_task_noop;
+    if (!p_find_get_task_by_vpid)
+        p_find_get_task_by_vpid = ksh_lab_find_get_task_by_vpid;
+#else
+    (void)0;
+#endif
     p_get_task_mm =
         (typeof(p_get_task_mm))kallsyms_lookup_name("get_task_mm");
     p_mmput = (typeof(p_mmput))kallsyms_lookup_name("mmput");
@@ -1792,8 +3074,13 @@ static long kfshade_init(const char *args, const char *event, void *__user r)
         (typeof(p_access_remote_vm))kallsyms_lookup_name("access_remote_vm");
     p_probe_kernel_read =
         (typeof(p_probe_kernel_read))kallsyms_lookup_name("probe_kernel_read");
-    p_find_vma = (typeof(p_find_vma))kallsyms_lookup_name("find_vma");
-    p_rb_erase = (typeof(p_rb_erase))kallsyms_lookup_name("rb_erase");
+#ifndef KSH_LAB_TASK_LOOKUP
+    if (!p_put_task_struct) {
+        if (kp_task_compat_init(p_probe_kernel_read))
+            return -1;
+        p_put_task_struct = kp_put_task_struct;
+    }
+#endif
     p_kthread_create_on_node =
         (typeof(p_kthread_create_on_node))kallsyms_lookup_name("kthread_create_on_node");
     p_wake_up_process =
@@ -1821,13 +3108,17 @@ static long kfshade_init(const char *args, const char *event, void *__user r)
     p_apply_to_page_range =
         (typeof(p_apply_to_page_range))kallsyms_lookup_name("apply_to_page_range");
     p_do_mem_abort_addr = (void *)kallsyms_lookup_name("do_mem_abort");
-    pr_info("[kfshade] 0.1.0 init: pidns=%p find=%p mm=%p arm=%p findvma=%p apr=%p rberase=%p abort=%p\n",
+    pr_info("[kfshade] 0.2.0 init: pidns=%p find=%p mm=%p arm=%p apr=%p abort=%p\n",
             p_task_pid_nr_ns, p_find_get_task_by_vpid, p_get_task_mm,
-            p_access_remote_vm, p_find_vma, p_apply_to_page_range,
-            p_rb_erase, p_do_mem_abort_addr);
-    if (!p_task_pid_nr_ns || !p_find_get_task_by_vpid || !p_get_task_mm ||
-        !p_access_remote_vm || !p_find_vma || !p_apply_to_page_range ||
-        !p_rb_erase || !p_do_mem_abort_addr) {
+            p_access_remote_vm, p_apply_to_page_range,
+            p_do_mem_abort_addr);
+    if (!p_task_pid_nr_ns || !p_find_get_task_by_vpid ||
+        !p_put_task_struct || !p_get_task_mm || !p_mmput ||
+        !p_access_remote_vm || !p_probe_kernel_read ||
+        !p_apply_to_page_range || !p_do_mem_abort_addr ||
+        !p_kthread_create_on_node || !p_wake_up_process ||
+        !p_kthread_stop || !p_use_mm_k || !p_unuse_mm_k || !p_schedule ||
+        !p_vm_mmap || !p_flush_icache_range) {
         pr_info("[kfshade] missing symbols, shading unavailable\n");
         return -1;
     }
@@ -1838,14 +3129,70 @@ static long kfshade_init(const char *args, const char *event, void *__user r)
 static long kfshade_exit(void *__user reserved)
 {
     int i;
+    int unresolved = 0;
+    int ctl_expected = 0;
+    int ctl_held = 0;
+    pid_t saved_tgid;
     (void)reserved;
-    /* Best-effort restore of all slots (per-slot pid-reuse guards
-     * inside ksh_unarm). */
-    for (i = 0; i < KSH_MAX_SLOTS; i++) {
-        if (g_slots[i].active) {
-            char dummy[64];
-            ksh_unarm(g_slots[i].target_page, dummy, sizeof(dummy));
+    __atomic_store_n(&g_shutdown, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&g_fault_state, KSH_FAULT_STATE_CLOSED,
+                      __ATOMIC_ACQ_REL);
+    if (ksh_reap_workers()) {
+        pr_info("[kfshade] exit deferred: worker still live\n");
+        goto fail;
+    }
+    if (ksh_wait_runtime_quiescent()) {
+        if (ksh_reap_workers()) {
+            pr_info("[kfshade] exit deferred: worker still live\n");
+            goto fail;
         }
+        if (ksh_wait_runtime_quiescent()) {
+            pr_info("[kfshade] exit deferred: runtime busy\n");
+            goto fail;
+        }
+    }
+    if (!__atomic_compare_exchange_n(&g_ctl_busy, &ctl_expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        pr_info("[kfshade] exit deferred: control busy\n");
+        goto fail;
+    }
+    ctl_held = 1;
+    if (ksh_reap_workers()) {
+        pr_info("[kfshade] exit deferred: worker still live\n");
+        goto fail;
+    }
+    if (ksh_wait_runtime_workers()) {
+        pr_info("[kfshade] exit deferred: worker busy\n");
+        goto fail;
+    }
+    for (i = 0; i < KSH_MAX_SLOTS; i++) {
+        if (__atomic_load_n(&g_slots[i].active, __ATOMIC_ACQUIRE))
+            ksh_legacy_cleanup_failed(&g_slots[i]);
+    }
+    for (i = 0; i < KSH_MAX_SLOTS; i++) {
+        if (__atomic_load_n(&g_slots[i].active, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&g_slots[i].cleanup_failed, __ATOMIC_ACQUIRE)) {
+            char dummy[64];
+            saved_tgid = g_dbg_tgid;
+            g_dbg_tgid = g_slots[i].tgid;
+            ksh_unarm(g_slots[i].target_page, dummy, sizeof(dummy));
+            g_dbg_tgid = saved_tgid;
+        }
+    }
+    for (i = 0; i < KSH_MAX_SLOTS; i++) {
+        if (__atomic_load_n(&g_slots[i].active, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&g_slots[i].cleanup_failed, __ATOMIC_ACQUIRE))
+            unresolved++;
+    }
+    if (unresolved) {
+        pr_info("[kfshade] exit deferred: unresolved cleanup records=%d\n",
+                unresolved);
+        goto fail;
+    }
+    if (ksh_reap_workers() || ksh_wait_runtime_workers() ||
+        ksh_runtime_workers_busy()) {
+        pr_info("[kfshade] exit deferred: final worker check failed\n");
+        goto fail;
     }
     if (ksh_hook_installed) {
         hook_unwrap(p_do_mem_abort_addr, (void *)ksh_before_abort,
@@ -1853,8 +3200,15 @@ static long kfshade_exit(void *__user reserved)
         ksh_hook_installed = 0;
     }
     g_dbg_tgid = 0;
+    ksh_q_remove_all();
     pr_info("[kfshade] unloaded, shades cleared\n");
     return 0;
+fail:
+    __atomic_store_n(&g_shutdown, 0, __ATOMIC_RELEASE);
+    ksh_fault_state_reopen();
+    if (ctl_held)
+        __atomic_store_n(&g_ctl_busy, 0, __ATOMIC_RELEASE);
+    return -1;
 }
 
 KPM_INIT(kfshade_init);
