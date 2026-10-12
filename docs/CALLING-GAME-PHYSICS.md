@@ -178,6 +178,87 @@ A fixed sleep is not a settle. The same reasoning applies to any comparison that
 state fixed between runs: the state has to be put back *and* allowed to come to rest
 before the next impulse, or the next run inherits the previous run's motion.
 
+## Trap #7: trapping the loop in a storm kills the process
+
+The ball fetch runs ~700 times a second. `rdwatch` used to stay armed for its entire
+window — up to 30 s for a capture — which is roughly **20,000 traps on a thread that
+is also the game's render thread**. One sample is all the caller needs (x8 is the
+array, and it does not change for the whole loop), so every one of those traps after
+the first was pure cost.
+
+The cost was not just slow. It killed the game:
+
+```
+FORTIFY: pthread_mutex_lock called on a destroyed mutex (0x748c7b3a90)
+  #00 abort   #01 __fortify_fatal   #02 HandleUsingDestroyedMutex   #03 pthread_mutex_lock
+  #04 /vendor/lib64/libsrv_um.so
+  #05 /vendor/lib64/egl/libGLESv2_mtk.so
+  #06 /vendor/lib64/egl/libGLESv2_mtk.so
+  #07 ENGINE
+```
+
+A MediaTek GL mutex the driver had already destroyed, locked from an EGL call on the
+MCRenderer thread. Holding that thread in a trap storm delays GL teardown past the
+driver's destroy, and the next EGL call aborts the process — which looks like the
+game "dying for no reason", and did so twice across this work.
+
+The fix is `rdwatch`'s new `n_want` argument: **disarm as soon as the requested samples
+are in.** `rdwatch <tid> <addr> [mask] [max_secs] [n_want]`, default 8, and the poll
+interval dropped from 200 ms to 50 ms so the disarm lands promptly. One trap instead of
+thousands, and the caller stops holding the render thread at all.
+
+Two things fall out of this beyond the crash:
+
+- `wait_for_break` no longer needs a 10 s window to notice the loop started — it now
+  returns in ~50–100 ms, at a *specific* iteration of the engine's loop rather than
+  "somewhere inside a 30 s trap storm". That is the difference between a reproducible
+  injection point and a wall-clock guess.
+- Any experiment that reported "the break never entered the loop" while the process was
+  crashing is void. The 2/6 hit rate in the run that died at 19:36:39 was measured
+  against a process that was already aborting, not a flaky trigger.
+
+Note the crash is *not* caused by the hardware breakpoint being detected — it is a
+plain race in the vendor GL driver, made reachable by starving the thread. Nothing in
+`.text` is written and no signal reaches the game's userspace, so AppDome sees nothing.
+
+## Measured: the engine is deterministic, and the gate cannot be opened from outside
+
+Two results that decide how the predictor has to be built. Both measured on the
+Practice Offline table, and both worth having in writing because together they rule out
+the obvious design (drive the integrator directly) and justify the one that was built.
+
+**1. A fixed rack settles bit-for-bit identically, run to run.** Same 16 balls written
+back byte for byte, same shot gesture, no impulse:
+
+```
+identical: 16/16   worst divergence: 0.000000
+```
+
+Zero, not "small". The engine is deterministic, so a prediction is only as reproducible
+as the *injection point*.
+
+**2. The timestep gate is engine-owned and not writable.** The step opens with
+`ldr d0, [x22, #8]` / `b.le substep_tail`, and `x22+8` is what the whole ball loop hangs
+off. Writing it should open the gate. It does not — round-trip:
+
+| offset | wrote | read back |
+|--------|-------|-----------|
+| `dt+0` | 0.654321 | 0.654321 |
+| `dt+8` | 0.123456 | **0.000238** |
+
+`dt+0` sticks. `dt+8` is recomputed by the engine every tick, so the accumulator cannot
+be driven from outside. There is no way in but a real shot, which is why `wait_for_break`
+exists.
+
+**Why the old fixed sleep produced scattered results.** Injecting after a wall-clock
+sleep gave 2/16 balls identical and the rest up to 165 units apart, with several
+agreeing to 1e-5. That is *not* chaos — chaos cannot produce exact agreement on some
+balls and 165-unit disagreement on others. It is a deterministic engine whose first
+collision is seeded by frame timing: the balls that agreed are the ones the cue never
+reached, and everything downstream of the first collision split because the cue met a
+different ball. Gating the injection on the engine's own loop entry (Trap #7's
+`n_want=1`) replaces the clock with a position the engine defines.
+
 ## Ball pointer
 
 At `move:`'s entry, `x0` (and `x28`, in the caller's loop) is the ball. Confirmed

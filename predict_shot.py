@@ -182,6 +182,10 @@ def capture_array(pid, fetch_addr, secs, gesture):
 
     The step early-outs unless the timestep advances, so the loop is only reachable
     while balls are moving -- hence the gesture.
+
+    The trailing `1` is rdwatch's n_want: disarm after one sample. The fetch runs
+    ~700/s, so staying armed for the whole window would put thousands of traps on the
+    render thread and kill the game in a vendor GL teardown race.
     """
     mask = (1 << R_X8) | (1 << R_X22) | (1 << R_X26) | (1 << R_X27)
     # Fire first, probe second. A backgrounded pipeline forked inside the same
@@ -191,12 +195,18 @@ def capture_array(pid, fetch_addr, secs, gesture):
     if gesture:
         sh("sh /data/local/tmp/fire_shot.sh 0 >/dev/null 2>&1 & sleep 0.2")
     cmd = (f"timeout {secs + 10} /data/local/tmp/rdwatch {PHYS_TID} "
-           f"{fetch_addr:x} {mask:#x} {secs} 2>&1")
+           f"{fetch_addr:x} {mask:#x} {secs} 1 2>&1")
     return sh(cmd, timeout=secs + 30)
 
 
 def parse_probe(out):
-    """Pull the first x8 and x2 out of the probe's sample lines."""
+    """Pull the first x8 and x22 out of the probe's sample lines.
+
+    x8 is the ball array; x22 is the timestep struct whose accumulator at +8 is what
+    the step's gate branches on. x2 is not in the capture mask at all -- asking for it
+    here made `dt` None on every run, quietly, because a missing key and a captured
+    register are the same `.get()` result.
+    """
     arr = dt = None
     for line in out.splitlines():
         if "x8=" not in line:
@@ -210,7 +220,7 @@ def parse_probe(out):
                 except ValueError:
                     pass
         if "x8" in d and arr is None:
-            arr, dt = d["x8"], d.get("x2")
+            arr, dt = d["x8"], d.get(f"x{R_X22}")
     return arr, dt
 
 
@@ -256,6 +266,45 @@ def snapshot(pid, array):
         if is_ball(b):
             balls.append((p, blob, b))
     return balls
+
+
+def wait_for_break(pid, fetch_addr, timeout=10.0):
+    """Block until the physics thread has actually entered the gated ball loop.
+
+    This replaces the fixed sleep that used to sit between the shot gesture and the
+    impulse injection, and it is what makes the prediction reproducible.
+
+    Measured: with no impulse at all, a fixed rack fired by the same gesture settles
+    bit-for-bit identically run to run -- 16/16 balls, worst divergence 0.000000. The
+    engine is deterministic. But injecting the impulse after a wall-clock sleep gives
+    2/16 balls identical and the rest scattered up to 165 units apart, with several
+    agreeing to 1e-5. That pattern is not chaos: it is a deterministic engine whose
+    collision outcome is seeded by frame timing. The balls that agreed are the ones the
+    cue never reached; everything downstream of the first collision split because the
+    impulse landed a fraction of a tick earlier or later and the cue met a different
+    ball. Chaos cannot produce exact agreement on some balls and 165-unit disagreement
+    on others.
+
+    So the impulse has to go in at a position the engine defines, not the clock. The
+    physics thread entering this loop IS that position: it is the loop's own entry, it
+    fires once per break, and it is what `capture_array` already arms. Probing it with
+    rdwatch and injecting on its first sample puts the write at a repeatable point in
+    the break.
+
+    One sample is all this needs, so rdwatch is told `n_want=1` and disarms itself the
+    moment the loop is reached. Leaving it armed was not free: the fetch runs ~700/s,
+    so an armed-for-the-window probe put thousands of traps on MCRenderer, which is the
+    game's render thread, and starving that thread is what killed the process on 19:36
+    -- see docs/CALLING-GAME-PHYSICS.md "Trap #7".
+
+    Returns True if the loop was entered, False on timeout (the gesture may have
+    missed, in which case the caller must not inject).
+    """
+    if PHYS_TID is None:
+        return False
+    out = sh(f"timeout {int(timeout) + 5} /data/local/tmp/rdwatch {PHYS_TID} "
+             f"{fetch_addr:x} {1 << R_X8:#x} {int(timeout)} 1 2>&1", timeout=timeout + 20)
+    return "x8=" in out
 
 
 def main():
@@ -331,7 +380,12 @@ def main():
             # by the game, which then reports "0 balls moved" against a perfectly
             # healthy engine.
             sh("sh /data/local/tmp/fire_shot.sh 0 >/dev/null 2>&1 & sleep 0.2")
-            time.sleep(1.0)
+            # Wait for the engine's own signal, not the clock. The wall-clock sleep
+            # that used to sit here is what made the prediction irreproducible;
+            # see wait_for_break for the measurement.
+            if not wait_for_break(pid, fetch, 10.0):
+                print("\nthe break never entered the ball loop -- not injecting")
+                return 1
 
         write_mem(pid, cue_addr + BALL_VEL,
                   struct.pack("<dd", args.vx, args.vy))
