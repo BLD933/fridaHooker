@@ -271,17 +271,22 @@ def wait_rest(pid, array, timeout=60.0):
 def snapshot(pid, array):
     """Read every ball out of the pointer array, validating each as a ball.
 
-    The array is 16 slots, one per ball, and each pointer targets a 0x180-byte
-    struct. Validation is on values rather than on count: tableHalfWidth reads
-    136.0 and the radius 3.800 for a real ball, which nothing else in the heap
-    does by accident.
+    The fetch is `ldr x26, [x8, x27, lsl #3]`, so the array is 8 bytes per slot --
+    one pointer each -- and is NOT BALL_SIZE long. Reading BALL_SIZE bytes here read
+    48 slots instead of the 16 balls, and the extras were only discarded because they
+    failed the validator below. That made the ball count a side effect of the filter
+    rather than something known, so the slot count is now bounded by the scan: keep
+    walking pointers until one is not a plausible heap address, and cap at 16, which
+    is the game's ball count.
+
+    Validation is on values, not on count: tableHalfWidth reads 136.0 and the radius
+    3.800 for a real ball, which nothing else in the heap does by accident.
     """
-    raw = read_mem(pid, array, BALL_SIZE)
-    ptrs = [struct.unpack_from("<Q", raw, i)[0] for i in range(0, len(raw), 8)]
     balls = []
-    for p in ptrs:
+    for slot in range(16):
+        p = struct.unpack("<Q", read_mem(pid, array + slot * 8, 8))[0]
         if not (MIN_POS <= p <= MAX_POS):
-            continue
+            break
         blob = read_mem(pid, p, BALL_SIZE)
         b = parse_ball(blob)
         if is_ball(b):
