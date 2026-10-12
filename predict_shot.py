@@ -84,7 +84,10 @@ def read_mem(pid, addr, n):
     subprocess.run(["adb", "pull", tmp, "/tmp/ps.bin"], capture_output=True)
     data = open("/tmp/ps.bin", "rb").read()
     if len(data) != n:
-        raise RuntimeError(f"short read at {addr:#x}: wanted {n}, got {len(data)}")
+        # A short read means the address is not mapped, not that the read failed.
+        # Callers walking a pointer array need to see that as "no ball here" and
+        # stop; raising turned one dead slot into a lost prediction.
+        return None
     return data
 
 
@@ -140,6 +143,8 @@ def find_step_and_fetch(pid, base):
 
     md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
     body = read_mem(pid, base + STEP_OFF, 0x600)
+    if body is None:                      # .text is always mapped, so this is real
+        raise RuntimeError(f"cannot read .text at {base + STEP_OFF:#x}")
     step = None
     for off in range(0, len(body) - 4, 4):
         # A prologue that spills x28/x27 pairs plus the frame pointers.
@@ -150,6 +155,8 @@ def find_step_and_fetch(pid, base):
         step = base + STEP_OFF
 
     body = read_mem(pid, step, 0x600)
+    if body is None:
+        raise RuntimeError(f"cannot read .text at {step:#x}")
     fetch = None
     for ins in md.disasm(body, step):
         if (ins.mnemonic == "ldr" and "x26" in ins.op_str.split(",")[0]
@@ -284,10 +291,15 @@ def snapshot(pid, array):
     """
     balls = []
     for slot in range(16):
-        p = struct.unpack("<Q", read_mem(pid, array + slot * 8, 8))[0]
+        raw = read_mem(pid, array + slot * 8, 8)
+        if raw is None:
+            break
+        p = struct.unpack("<Q", raw)[0]
         if not (MIN_POS <= p <= MAX_POS):
             break
         blob = read_mem(pid, p, BALL_SIZE)
+        if blob is None:            # in range but unmapped -- not a ball
+            continue
         b = parse_ball(blob)
         if is_ball(b):
             balls.append((p, blob, b))
