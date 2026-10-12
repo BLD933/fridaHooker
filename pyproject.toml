@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kh"
+version = "0.1.0"
+description = "Hardware-breakpoint register sampling for Android arm64"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+kh = "kh.cli:main"
+
+[tool.setuptools]
+packages = ["kh"]

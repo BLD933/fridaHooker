@@ -28,6 +28,20 @@ ifeq ($(HAVE_ANDROID_CC),1)
 all: arm64_bins
 endif
 
+# --- kh: hardware-breakpoint register sampler -------------------------------
+# Static so it runs on device with no libc dependency.
+khsample: khsample.c
+	$(ANDROID_CC) -O2 -Wall -Wextra -static -o $@ $<
+
+# Build, push and make executable in one step.
+.PHONY: kh kh-test
+kh: khsample
+	adb push khsample /data/local/tmp/khsample
+	adb shell su -c 'chmod 755 /data/local/tmp/khsample'
+
+kh-test:
+	python3 test_kh.py
+
 kfrida.kpm: kfrida.o kpm_compat.o
 	${KPM_CC} -r -o $@ $^
 
