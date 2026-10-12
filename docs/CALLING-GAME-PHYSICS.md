@@ -247,19 +247,52 @@ The whole reason the loop is reachable only mid-shot is three instructions, at
 0x74c7ebae58  b.le  #0x74c7ebb678     ; <= 0 skips the entire body
 ```
 
-`x22` is the timestep struct and `+8` its accumulator, so **the body runs only while the
-accumulator is positive**. `d8` is loaded from a stack local at `+0x40` on the other path
-(`ldr d8, [sp, #0x40]`), which is zeroed for the same comparison — so this is a signed
-`<= 0` test against a threshold that is 0 in practice.
+`x22` is the timestep struct and `+8` its accumulator. But `d8` is **not** a constant —
+reading its source makes the whole thing obvious:
 
-This settles the question `traps=0` keeps raising. The accumulator is a *time budget*, not
-a clock reading: sampled a second apart on an idle table it moves (0.000229 → 0.004797 →
-0.002662), so it is never literally zero — but it is also never large enough to keep the
-body entered, because the game drains it every frame it runs the step. **"0 traps" means
-the budget was drained, which is the normal resting state. It is not evidence of a bad
-address, and it must never be reported as one.** The probe's own `traps=` count is the
-only honest signal, and `predict_shot.py` gates on that count rather than on whether an
-address came back — conflating the two is what made every miss read as an address bug.
+```
+0x74c7ebae28  bl    #...              ; virtual call through the vtable at +0xd18
+0x74c7ebae40  ldr   d8, [sp, #0x40]   ; out-param of that call IS the threshold
+0x74c7ebae48  movi  d8, #0            ; only on the null-x0 path
+```
+
+So `d8` is the return of a vtable call and the accumulator is compared against it.
+
+### The driver that feeds it
+
+The caller makes it unambiguous. The shot driver, immediately before `bl step`:
+
+```
+0x..d74  ldrb  w8, [x20, #0x18]!   ; post-increment: x20 = shot_obj + 0x18
+0x..d78  cbz   w8, #0x..da8        ; <-- THE REAL GATE: no shot, skip the whole step
+0x..d7c  fmov  d8, #1.0
+0x..d84  ldr   d0, [x19, #0x20]    ; alpha
+0x..d94  fadd  d0, d0, d8          ; alpha += 1.0
+0x..d98  str   d0, [x19, #0x20]
+0x..d9c  bl    step                ; x0 = table, x1 = shot_obj, w2 = 0
+0x..da0  ldrb  w8, [x19, #0x18]
+0x..da4  tbnz  w8, #0, #0x..d84    ; loop while the shot flag is set
+```
+
+**The physics is a `while (shot->active) { alpha += 1.0; step(); }` loop.** The gate is
+one byte at `shot_obj + 0x18`, and the accumulator is a counter the engine increments to
+satisfy its own threshold — not a clock. That is why it samples as ~0.0005 to ~0.0045 on
+an idle table: it is leftover, drained, and nothing re-arms it.
+
+This closes the loop on every open question:
+
+- **`traps=0` is the resting state.** The flag is clear, `cbz` skips the whole step, the
+  body is never entered. Not a bad address, ever.
+- **The gate cannot be written open.** The accumulator is engine-owned — the driver
+  rewrites `alpha` every iteration — and the threshold `d8` is a vtable return. Measured
+  both ways, including holding the accumulator at 1e6 from a device-side write loop.
+- **`bl step` itself never traps at rest**, and neither does the driver, because the
+  driver is only entered when the game decides to simulate. Confirmed: `traps=0` at
+  `step`, at the driver's `mov x20,x0`, and at the `bl step` site.
+- **The predictor's only external dependency is one pointer-up from a trusted source.**
+
+`predict_shot.py` gates on the probe's trap count rather than on whether an address came
+back — conflating the two is what made every miss read as an address bug.
 
 ### No synthetic shot: measured, not assumed
 
