@@ -60,9 +60,33 @@ def main():
     print(f"\narmed for {args.wait:.0f}s on x8/x22/x26 (mask {mask:#x}).")
     print(">>> FIRE THE SHOT NOW <<<\n")
 
-    cmd = (f"timeout {int(args.wait) + 10} /data/local/tmp/rdwatch {P.PHYS_TID} "
-           f"{fetch:x} {mask:#x} {int(args.wait)} 8 2>&1")
-    out = P.sh(cmd, timeout=args.wait + 30)
+    # rdwatch buffers samples and prints them only when it exits, so a long wait
+    # returns everything at once -- long after the shot has finished and the engine
+    # has recycled the array. Salvaging that is impossible: the slots then hold stale
+    # integers and the ball structs read as garbage. So wait in short slices and keep
+    # the first slice that traps. Each slice is its own rdwatch run, which also means
+    # the hardware breakpoint is only armed briefly -- one trap is all that is needed
+    # and a breakpoint left on a thread that is also the render thread costs for
+    # nothing.
+    #
+    # The slice length matters more than it looks: a shot runs for a few seconds, so a
+    # slice must be short enough to land inside it and long enough to catch it.
+    slice_secs = max(4.0, min(15.0, args.wait / 20))
+    out, deadline = "", time.time() + args.wait
+    while time.time() < deadline:
+        out = P.sh(f"timeout {int(slice_secs) + 5} /data/local/tmp/rdwatch "
+                   f"{P.PHYS_TID} {fetch:x} {mask:#x} {int(slice_secs)} 1 2>&1",
+                   timeout=slice_secs + 25)
+        if P.parse_probe(out)[2]:
+            break
+        out = ""
+        left = deadline - time.time()
+        print(f"  no shot yet ({left:.0f}s left)", flush=True)
+        if left > 0:
+            time.sleep(min(3.0, left))
+    if not out:
+        print(f"no shot fired within {args.wait:.0f}s")
+        return 1
 
     # The probe prints `slot order:` before any sample. Read it: a mask that does not
     # match what was asked for is how x8 silently comes back empty.

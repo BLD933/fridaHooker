@@ -264,6 +264,7 @@ def wait_rest(pid, array, timeout=60.0):
     rack for no reason. Poll instead.
     """
     deadline = time.time() + timeout
+    settle_at = time.time() + 3.0        # a shot runs ~3 s; after that, back off
     balls = []
     while True:
         balls = snapshot(pid, array)
@@ -272,7 +273,12 @@ def wait_rest(pid, array, timeout=60.0):
             return balls
         if time.time() >= deadline:
             return balls
-        time.sleep(1.0)
+        # Poll flat out while the shot is likely still running: each snapshot is 16 adb
+        # round-trips, so a fixed 1 s sleep between attempts can spend the whole window
+        # waiting for a table that has already come to rest. The read latency is the
+        # interval there. Once the window has passed, sleep long enough that the
+        # backoff actually bites -- sleep(0.0) here just spins a million adb calls.
+        time.sleep(0.0 if time.time() < settle_at else 1.0)
 
 
 def snapshot(pid, array):
