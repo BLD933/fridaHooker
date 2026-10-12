@@ -261,6 +261,34 @@ address, and it must never be reported as one.** The probe's own `traps=` count 
 only honest signal, and `predict_shot.py` gates on that count rather than on whether an
 address came back — conflating the two is what made every miss read as an address bug.
 
+### No synthetic shot: measured, not assumed
+
+Since the loop is only reachable mid-shot, and the array can only be captured mid-shot,
+every measurement depends on firing one. That was tried from four directions and every
+one reaches the game's shot state **without ever committing the shot**:
+
+| gesture | what changed | fired |
+|---------|--------------|-------|
+| `input swipe` across the cue | `dX`/`dY` moved, aim line rotated | no — `Prs` stuck at 0.0 |
+| `motionevent` DOWN/MOVE on the cue | `Prs: 1.0`, `Size: 1.0`, cue drawn back, aim crosshairs | no — `Prs` back to 0.0 on UP |
+| long holds before release (0.15 / 2 / 4 s) | charge held | no |
+| drag the **power bar** (1478,250)→(1478,620) | `Prs 1.0→0.0`, `Size 0.32→1.0`, `dY: 370.0` | no — `traps=0` over 45 s |
+
+That last one is the cleanest evidence that this is not a matter of finding the right
+gesture. The bar drag demonstrably **grabbed the bar and moved it** — the HUD registers
+`dY: 370.0`, which is the game's own aim field, and `Size` went to full — and yet a full
+45 s probe over the ball fetch reported `traps=0` with the rack visually untouched. The
+events reach the game; the release does not commit.
+
+The conclusion that survives all four: **`input` synthesised events do not satisfy this
+game's shot-release path.** It is not the geometry, the step count, or the hold duration —
+those all demonstrably register. So a shot has to be fired by hand.
+
+This is the one thing in the whole chain that cannot be automated from the shell, and it
+is the single remaining blocker for end-to-end reproducibility. Everything upstream of it
+is measured: the gate, the register roles, the array capture, the deterministic engine,
+and the fact that a velocity write integrates only into an already-moving table.
+
 The crash also invalidates one earlier result: the 2/6 hit rate in `armfirst.py` was
 measured against pid 19763, which aborted at 19:36:39 partway through. Those probes are
 void and need retaking on a healthy process.
