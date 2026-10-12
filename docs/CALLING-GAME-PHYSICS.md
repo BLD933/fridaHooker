@@ -284,10 +284,54 @@ The conclusion that survives all four: **`input` synthesised events do not satis
 game's shot-release path.** It is not the geometry, the step count, or the hold duration —
 those all demonstrably register. So a shot has to be fired by hand.
 
-This is the one thing in the whole chain that cannot be automated from the shell, and it
-is the single remaining blocker for end-to-end reproducibility. Everything upstream of it
-is measured: the gate, the register roles, the array capture, the deterministic engine,
-and the fact that a velocity write integrates only into an already-moving table.
+### Raw evdev gets further, and still cannot fire
+
+`input` injects at the InputManager layer, so "the game ignores it" could have been an
+injection-trust decision. It is not: **raw `sendevent` on `/dev/input/event8` (`mtk-tpd`)
+goes below InputManager entirely**, and it reaches strictly further.
+
+The panel is portrait (`X 0..720`, `Y 0..1600`) while the game is landscape 1600x720, so
+the axes are rotated. Raw `(360, 800)` is the empirically known point that grabs the cue
+ball — found by tapping and screenshotting, because the game snaps a touch to the nearest
+ball and a solved mapping would be wrong anyway.
+
+| raw gesture | what changed | fired |
+|-------------|--------------|-------|
+| tap at `(360,800)` | `Size 0.32 → 0.64`, cue drawn back, charged aim | no |
+| tap at `(100,1400)` | aim target placed, full `Prs: 1.0` bar | no |
+| drag panel −X, +300/450/600, −300/450 | `dY: 259.6`, `dX: 599.5` | no — `traps=0` |
+| clean slot-0 drag, 20 slow MOVEs | `dX: 239.8`, `Size` **still 0.64** | no |
+
+The last row is the informative one: **`Size` never moved off 0.64 across every drag, and
+`dX`/`dY` changed instead.** So a single finger drag is read as *aim rotation*, never as
+*cue power* — the game's own UI treats aiming and power as two phases, and one drag lands
+in the aim phase every time. Pulling power is a second gesture on the already-pulled cue,
+which none of these reproduce.
+
+### And the gate cannot be written open
+
+Two writes were tried against the body gate, both from outside:
+
+- write the accumulator at `x22+8` once — `traps=0`. The field is engine-owned; the
+  substep driver does `ldr d0,[x19,#0x20]` / `fadd d0,d0,1.0` / `str` every frame.
+- hold it there from a device-side write loop (verified actually looping: the restore
+  read back 90860, i.e. 1e6 partially drained) — `traps=0` across 5 probes.
+
+The threshold `d8` is the **return value of a vtable call** (`blr x9` through the vtable
+at `0x74ca218d18`, out-param at `[sp,#0x40]`), so it is not writable either. The body is
+gated on engine state that only the engine can advance.
+
+`objcall` — the injection harness that would call the integrator directly — is confirmed
+dead, and by its own failure mode rather than by its comments: inside a root shell it
+attaches and validates its breakpoint site (`0x9400000e` = `bl step`, correct), and the
+game is then **SIGKILLed by AppDome** for the BRK sitting in `.text`. `ptrace` from a
+non-root context is refused outright (`attach: Operation not permitted`). Both failure
+modes reproduce exactly as `objcall.c` documents.
+
+So the honest end state: **every measurement up to the release works; the release itself
+is not reachable from a shell on this build.** `wait_and_predict.py` is the operational
+result — it arms, reports the slot order, and reports `traps=0` honestly when no shot
+happened. Fire a shot by hand and it captures the array and predicts in one step.
 
 The crash also invalidates one earlier result: the 2/6 hit rate in `armfirst.py` was
 measured against pid 19763, which aborted at 19:36:39 partway through. Those probes are
