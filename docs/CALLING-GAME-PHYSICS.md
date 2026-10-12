@@ -279,6 +279,48 @@ one byte at `shot_obj + 0x18`, and the accumulator is a counter the engine incre
 satisfy its own threshold — not a clock. That is why it samples as ~0.0005 to ~0.0045 on
 an idle table: it is leftover, drained, and nothing re-arms it.
 
+### There are three drivers, not one
+
+Scanning all 87 MB of the engine's `.text` for direct branches to `step` finds exactly
+three `bl` sites and no `b`:
+
+```
+0x74ccf2cd9c    the loop above, w2 = 0
+0x74ccf2d810    single step,      w2 = 0
+0x74ccf2d8a8    single step,      w2 = 1
+```
+
+All three pass `x1` from the same helper and check the same gate byte. The two single-step
+sites differ from each other in exactly one instruction — `mov w2, wzr` versus
+`mov w2, #1` — and both **write** the accumulator first:
+
+```
+0x74ccf2d88c  ldr   d0, [x0, #0x20]
+0x74ccf2d894  add   x1, x0, #0x18
+0x74ccf2d898  mov   w2, #1
+0x74ccf2d89c  fadd  d0, d0, d8
+0x74ccf2d8a0  str   d0, [x0, #0x20]
+0x74ccf2d8a4  mov   x0, x8
+0x74ccf2d8a8  bl    step
+```
+
+So the counter the loop feeds incrementally is fed *once*, by argument, elsewhere — and
+`w2` is the only thing distinguishing the two. Inside `step`, `w2` is consumed at exactly
+one place:
+
+```
+0x74ccf2cf84  and   w3, w21, #1     ; w21 = w2 at entry
+0x74ccf2cf90  bl    #0x74ccf2c1d0    ; the per-ball integrator
+```
+
+and the target keeps it as `w28`. So `w2` is not a "mode bit" for the whole step; it is a
+flag handed to **each ball's integrate call**. That is the real difference between the
+drivers: one loops and passes 0, the others fire once and pass 1 or 0.
+
+Neither single-step site was reachable at rest (`traps=0` on both the driver loop's
+`mov x20,x0` and, separately, on the loop's own entry at `0x74ccf2cd70`), so it is not
+established which of the three the game uses for a normal break. Not guessed here.
+
 This closes the loop on every open question:
 
 - **`traps=0` is the resting state.** The flag is clear, `cbz` skips the whole step, the
