@@ -243,6 +243,32 @@ Nothing here suggests the crash is caused by the hardware breakpoint being detec
 Nothing in `.text` is written and no signal reaches the game's userspace, so AppDome has
 nothing to see; the abort is a plain race in the vendor GL driver.
 
+## Measured: a velocity write does NOT open the gate
+
+The obvious simplification, and it does not work. If the gate were merely "are any balls
+moving", writing the cue velocity at rest would start the loop by itself — no power-bar
+charge, no spin widget (`Xv 1.875 Yv -5.250`), no moving-table precondition, and a
+prediction with no uncontrolled input at all. Worth trying before assuming the gesture is
+required.
+
+```
+cue 0x748920b788  pos=(-100.837,-5.965) v=(-0.000000,-0.000000)
+[1] zeroed: v=(0.000000,0.000000)  at_rest=True
+    balls still moving: [3, 6, 14, 15]
+[2] writing v=(250.0,120.0)
+    readback v=(250.000,120.000) survived=True
+[3] gated loop entered: False in 0.53s
+```
+
+The write **succeeds and persists** (`survived=True`) and the loop still does not run. So
+the timestep accumulator advances only when the engine itself decides to step, which is
+the same conclusion as the `dt+8` round-trip above, arrived at from the other side.
+
+Note the `[1]` line: four balls (ids 3, 6, 14, 15) were still rolling while the cue sat
+at rest, and the loop *still* did not run. The gate is therefore not a test of whether
+balls are moving — something the engine alone tracks decides it. **The gesture is
+unavoidable**, and any predictor has to live with the shot's own state.
+
 ## Measured: the engine is deterministic, and the gate cannot be opened from outside
 
 Two results that decide how the predictor has to be built. Both measured on the
