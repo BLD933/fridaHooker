@@ -325,18 +325,76 @@ This closes the loop on every open question:
 
 - **`traps=0` is the resting state.** The flag is clear, `cbz` skips the whole step, the
   body is never entered. Not a bad address, ever.
-- **The gate cannot be written open.** The accumulator is engine-owned — the driver
-  rewrites `alpha` every iteration — and the threshold `d8` is a vtable return. Measured
-  both ways, including holding the accumulator at 1e6 from a device-side write loop.
-- **`bl step` itself never traps at rest**, and neither does the driver, because the
-  driver is only entered when the game decides to simulate. Confirmed: `traps=0` at
-  `step`, at the driver's `mov x20,x0`, and at the `bl step` site.
+- **The gate cannot be written open.** ~~The accumulator is engine-owned — the driver
+  rewrites `alpha` every iteration — and the threshold `d8` is a vtable return.~~ **False:
+  this measured the timestep, not the flag.** The flag is `x22+0` and it *can* be held.
 - **The predictor's only external dependency is one pointer-up from a trusted source.**
+  ~~and it is unavoidable~~ **False: `predict_open.py` predicts with no gesture at all.**
 
 `predict_shot.py` gates on the probe's trap count rather than on whether an address came
 back — conflating the two is what made every miss read as an address bug.
 
+> **Two of those bullets were wrong, and the correction is the whole result.** The next
+> section replaces them. Keep the disassembly above; distrust the conclusions.
+
+### The gate is one byte, and it is writable
+
+`open.py`, `hold.py` and `imp.py` all wrote **the wrong field**. They wrote `x22+8`, which
+is the timestep — read at rest as 0.0022, a small positive number trending down, and
+rewritten by the engine every frame. Of course it stayed shut. Every "the gate cannot be
+written open" was measuring a field nobody was reading.
+
+The body's first instruction is the gate:
+
+```
+0x74ccf2ce7c  ldrb  w8, [x22]
+0x74ccf2ce80  cbz   w8, #0x..ea0   ; flag == 0 -> the ENTIRE body is skipped
+```
+
+That byte is `0x00` at rest, and it is ordinary heap memory — not a vtable return, not
+engine-computed. Measured on an idle table:
+
+```
+x22 = 0x74db156cf8
+  byte[+0] = 0x00        <-- the flag
+  +0x08    = 0.004899326  <-- dt, what everyone was writing
+  +0x10    = 0
+  +0x18    = 1
+  +0x20    = 0x74ce435f00
+  +0x28    = 8
+```
+
+Two measurements were needed to reach it at all.
+
+**`step` is entered on an idle table.** Measured 3 traps at the step entry, giving
+`x1 = x22`. The earlier `traps=0` at rest readings were taken *while an armed watcher held
+the same thread's debug registers* — two perf events on one tid contend for the arm64
+debug registers, and my own probes were corrupting each other's results. Once the watcher
+was stopped, step fired at rest. **Do not run two probes against one tid at once.** That
+artifact produced a confidently wrong answer twice: once here, and once when site B
+appeared to fire continuously when it was really only being disturbed by the watcher.
+
+**`procwrite` cannot win the race.** It forks and execs per write and the engine resets
+the flag at ~700 Hz; five samples caught exactly one landed write. `holdbyte.c` does the
+`pwrite(2)` in-process — **1,385,625 writes in 3 s, ~460k/s** — and held the byte high
+across six consecutive samples. It is bounded by `SIGALRM` on purpose: `hold.py` once
+outlived its own timeout and drained a 1e6 counter to 90860.
+
+With the byte held, the fetch traps **48 times**, `x8 = 0x74956b0480`, 16 balls decode,
+the cue is injected, and all 16 move. `predict_open.py` does the whole thing — capture,
+inject, read, restore — with no gesture at all.
+
+**One honest limit.** The injected velocity is overwritten before it can be read back:
+run 1 wrote `(250, 0)` and read `(3.6, -0.76)`; run 2 wrote `(-180, 140)` and read
+`(42.5, -26.5)`. With the gate open the engine owns those fields every frame. The impulse
+still selects the shot — the two runs sent the cue opposite ways and the table resolved
+differently — but `vx/vy` **seed** the shot, they do not parameterise the result.
+
 ### No synthetic shot: measured, not assumed
+
+> **Superseded.** Everything below is still true of the *gesture* — no touch synthesis
+> reaches the release — but the gesture is no longer required. The gate byte can be held
+> open directly, so the array is captured and the prediction runs on an idle table.
 
 Since the loop is only reachable mid-shot, and the array can only be captured mid-shot,
 every measurement depends on firing one. That was tried from four directions and every
@@ -444,10 +502,17 @@ the same conclusion as the `dt+8` round-trip above, arrived at from the other si
 
 Note the `[1]` line: four balls (ids 3, 6, 14, 15) were still rolling while the cue sat
 at rest, and the loop *still* did not run. The gate is therefore not a test of whether
-balls are moving — something the engine alone tracks decides it. **The gesture is
-unavoidable**, and any predictor has to live with the shot's own state.
+balls are moving — something the engine alone tracks decides it.
+
+**The conclusion drawn here — "the gesture is unavoidable" — was wrong, and the reason is
+above: every write in this section went to `x22+8`, the timestep, not to the flag byte at
+`x22+0` that the body actually tests.** The gate *is* opened from outside; see "The gate
+is one byte, and it is writable".
 
 ## Measured: the engine is deterministic, and the gate cannot be opened from outside
+
+> **Title superseded.** The determinism result below stands. The second half does not:
+> the gate *can* be opened, by holding `x22+0`.
 
 Two results that decide how the predictor has to be built. Both measured on the
 Practice Offline table, and both worth having in writing because together they rule out
