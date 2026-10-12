@@ -31,7 +31,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-static int memfd;
+static int memfd = -1;
 
 static ssize_t rd(pid_t pid, uint64_t addr, void *dst, size_t n)
 {

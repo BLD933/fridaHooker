@@ -16,15 +16,19 @@
  * back as an address nowhere near the breakpoint. So perf can DISCOVER where the
  * ball is, but it can never be the thing that hands us a stopped thread.
  *
- * The fix is to arm the hardware breakpoint through ptrace instead
- * (PTRACE_SETREGSET with NT_ARM_HW_BREAK). Then the breakpoint raises a SIGTRAP
- * that ptrace delivers as a real stop: the thread is frozen exactly at move:'s
- * first instruction, with the game about to call the integrator on a specific
- * ball. That is the only moment at which injecting a call is safe, because the
- * thread's own context is genuinely ours to rewrite and restore.
+ * The fix is a software breakpoint: ptrace hardware breakpoints (armed via
+ * PTRACE_SETREGSET/NT_ARM_HW_BREAK) are SILENTLY DROPPED on this kernel. The
+ * call returns success, the regset reads back with the address and enable bit
+ * set, and nothing ever traps -- not even at an address where perf records
+ * 21,000 traps in a few seconds on the same thread, proving the debug
+ * registers are free and working. So instead we write BRK #0 (0xd4200000) over
+ * the first instruction of move:. That is a real .text modification, visible
+ * to an integrity scan -- a deliberate, known trade for a breakpoint that
+ * actually fires. The original word is saved once and restored on every exit
+ * path, because a BRK left in the game's code would crash it on the next call.
  *
- * How one injection works, at a real stop at move::
- *   1. attach; write a hw breakpoint at move: via NT_ARM_HW_BREAK; continue.
+ * How one injection works, at a real stop at move:::
+ *   1. attach; write BRK #0 over move:'s first instruction; continue.
  *   2. the game calls move: on some ball -> SIGTRAP -> waitpid -> we now hold
  *      the thread AT move:, x0 = the ball, x1 = selref, x2 = dt pointer.
  *   3. Snapshot the ball (pos, vel) via /proc/pid/mem. We are going to call
@@ -50,9 +54,25 @@
  *     in the same stop, not from a cache.
  *
  * usage:
- *   objcall watch <tid> <move_addr_hex>            observe traps, change nothing
- *   objcall call  <tid> <move_addr_hex>            inject one extra move: on the
- *                                                ball the game was about to move
+ *   objcall watch <tid> <addr_hex> <step_hex>      observe traps, change nothing
+ *   objcall call  <tid> <move_hex>  <step_hex>     inject one extra move: on the
+ *                                                 ball the game was about to move
+ *   objcall step  <tid> <bl_hex>    <step_hex>     inject the WHOLE physics step
+ *                                                 (move: + friction/spin) by
+ *                                                 trapping its `bl` call site
+ *
+ * Two injection targets, and why both exist:
+ *   move: is the position-only integrator: pos += vel*dt. Injecting it advances
+ *   a ball but never changes its velocity, so it cannot predict where a ball
+ *   comes to rest -- the step function contains no float multiply on velocity
+ *   either, so the decay lives in a method the step calls per ball (setSpin:,
+ *   via an IMP dispatch, at the step's vaddr 0x3a95234).
+ *   step  is the whole per-frame physics update: it loops every ball and calls
+ *   move: then setSpin: on each. Injecting the step runs the complete
+ *   integrate+decay pass, which is what a resting-position prediction needs.
+ *   We trap the `bl step` call site (vaddr 0x3a958bc) because all three of its
+ *   arguments (x0=table, x1=dt-struct, w2=mode) are live in registers there,
+ *   and we call the step's entry (vaddr 0x3a94de8) ourselves.
  */
 #define _GNU_SOURCE
 #include <asm/ptrace.h>
@@ -224,14 +244,21 @@ static void release(pid_t tid, const struct regset *regs)
 
 int main(int argc, char **argv)
 {
-    if (argc < 4) {
+    if (argc < 5) {
         fprintf(stderr, "usage: objcall watch <tid> <addr_hex>\n"
-                        "       objcall call  <tid> <addr_hex>\n");
+                        "       objcall call  <tid> <move_addr> <step_entry>\n"
+                        "         move_addr : address of move: (injects one integrator step)\n"
+                        "         step_entry: address of the full step fn (unused in call mode)\n"
+                        "       objcall step <tid> <bl_site> <step_entry>\n"
+                        "         bl_site    : address of the `bl step` call site (trap here)\n"
+                        "         step_entry : address of the step function to inject\n");
         return 2;
     }
-    int inject = !strcmp(argv[1], "call");
+    int mode_step = !strcmp(argv[1], "step");
+    int inject = mode_step || !strcmp(argv[1], "call");
     pid_t tid = (pid_t)atoi(argv[2]);
     uint64_t addr = strtoull(argv[3], NULL, 16);
+    uint64_t step_entry = strtoull(argv[4], NULL, 16);
     pid_t pid = getppid();   /* placeholder; overridden by env if set */
 
     /* The game's pid is the parent of the /proc we can read. objcall is run
@@ -239,8 +266,9 @@ int main(int argc, char **argv)
     const char *envpid = getenv("GAME_PID");
     pid = envpid ? (pid_t)atoi(envpid) : 0;
 
-    fprintf(stderr, "objcall %s tid=%d addr=%#lx (pid env=%s)\n",
-            inject ? "call" : "watch", tid, (unsigned long)addr, envpid ? envpid : "unset");
+    fprintf(stderr, "objcall %s tid=%d addr=%#lx step=%#lx (pid env=%s)\n",
+            mode_step ? "step" : (inject ? "call" : "watch"), tid,
+            (unsigned long)addr, (unsigned long)step_entry, envpid ? envpid : "unset");
     fflush(stderr);
 
     if (ptrace(PTRACE_ATTACH, tid, 0, 0) != 0) { perror("attach"); return 1; }
@@ -278,11 +306,16 @@ int main(int argc, char **argv)
 
     /* Let the game run until it calls move: and traps. The wall-clock bound is
      * not optional: the game thread sits stopped for the whole of this wait, so
-     * an unbounded waitpid hangs the game with no way back. */
+     * an unbounded waitpid hangs the game with no way back. It is also SHORT by
+     * necessity -- this is a software breakpoint, so the game's .text is patched
+     * for the entire window, and AppDome's integrity scan SIGKILLs the process
+     * (observed: thread died, status 0x9) if it finds a BRK sitting in idle code.
+     * Arm, fire the shot, and the trap must land within a frame or two. */
     ptrace(PTRACE_CONT, tid, 0, 0);
 
     int trapped = 0;
-    time_t deadline = time(NULL) + 30;
+    int wait_secs = getenv("TRAP_SECS") ? atoi(getenv("TRAP_SECS")) : 6;
+    time_t deadline = time(NULL) + wait_secs;
     for (int i = 0; i < 40000 && time(NULL) < deadline; i++) {
         if (waitpid(tid, &st, 0) < 0) { perror("waitpid"); break; }
         /* A hardware breakpoint stops with plain SIGTRAP and si_code
@@ -315,6 +348,62 @@ int main(int argc, char **argv)
      * to the breakpoint address. That makes orig.pc the true "entry to move:"
      * state we inject from. */
     if (orig.r.pc == addr + 4) orig.r.pc = addr;
+
+    if (mode_step) {
+        /* Trapped at the `bl step` call site: x0 = table engine, x1 = dt-struct,
+         * w2 = mode, x30 = return address into the tick driver. The step's own
+         * frame is 0x230 bytes; borrow a scratch frame below the live one. */
+        printf("TRAP at step call site: pc=%#llx x0(table)=%#llx x1(dt)=%#llx w2=%#llx\n",
+               (unsigned long long)orig.r.pc, (unsigned long long)orig.r.regs[0],
+               (unsigned long long)orig.r.regs[1], (unsigned long long)orig.r.regs[2]);
+        fflush(stdout);
+
+        if (!inject) { release(tid, &orig); return 0; }
+
+        struct regset call = orig;
+        call.r.sp = orig.r.sp - 0x8000;      /* room for the step's 0x230 frame */
+        call.r.regs[30] = SENTINEL;
+        call.r.pc = step_entry;
+        if (set_regs(tid, &call) != 0) { perror("setregs"); release(tid, &orig); return 1; }
+
+        /* Remove the BRK before resuming; the injected call re-enters the
+         * step and must run to its return without trapping on our BRK. */
+        if (g_brk_installed) { poke32(pid, addr, g_orig_word); g_brk_installed = 0; }
+
+        printf("injected full step: pc=%#llx sp=%#llx lr=%#llx (BRK removed) -- continuing\n",
+               (unsigned long long)call.r.pc, (unsigned long long)call.r.sp,
+               (unsigned long long)call.r.regs[30]);
+        fflush(stdout);
+        ptrace(PTRACE_CONT, tid, 0, 0);
+
+        int sdone = 0;
+        time_t sdeadline = time(NULL) + 10;
+        while (time(NULL) < sdeadline) {
+            if (waitpid(tid, &st, 0) < 0) { perror("waitpid-step"); break; }
+            if (WIFEXITED(st) || WIFSIGNALED(st)) {
+                fprintf(stderr, "thread died during injected step (status %#x)\n", st);
+                return 1;
+            }
+            if (!WIFSTOPPED(st)) continue;
+            struct regset back;
+            if (get_regs(tid, &back) != 0) break;
+            if (back.r.pc == SENTINEL) {
+                printf("step RETURNED (faulted on the sentinel, sig=%d)\n", WSTOPSIG(st));
+                sdone = 1;
+                break;
+            }
+            ptrace(PTRACE_CONT, tid, 0, WSTOPSIG(st));
+        }
+        if (!sdone) {
+            fprintf(stderr, "injected step did not return to the sentinel in time.\n");
+            release(tid, &orig);
+            return 1;
+        }
+        release(tid, &orig);
+        printf("context restored, game resumed (full step executed once).\n");
+        return 0;
+    }
+
     printf("TRAP at move: pc=%#llx x0(ball)=%#llx x2(dt)=%#llx x20(shot)=%#llx\n",
            (unsigned long long)orig.r.pc, (unsigned long long)ball,
            (unsigned long long)dt, (unsigned long long)orig.r.regs[20]);
