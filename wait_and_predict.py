@@ -82,6 +82,33 @@ def main():
         return 1
     print(f"traps={traps}  ball array={array:#x}  timestep={dt and hex(dt)}")
 
+    # x22 was captured at the same trap that yielded x8, and step's gate is
+    # `d0 = [x22+8]; fcmp d0, d8; b.le` -- so x22's layout decides what the gate
+    # actually compares. Two readings have to be told apart by the live values, not
+    # by the labels they were given:
+    #
+    #   timestep struct  [+0]=0, [+8]=small dt, [+0x10]=1, [+0x18]=ptr, [+0x20]=8
+    #   hash map         [+0]=buckets ptr, [+8]=bucket count, [+0x18]=node count
+    #
+    # The vcall that produces the object the drivers pass as x1 is an open-addressing
+    # map (buckets/mask/count, linear probe, grow path), so it is worth printing the
+    # whole struct rather than trusting either label. The qword at +8 is the one the
+    # gate compares, so it is also the only one worth acting on.
+    x22 = None
+    for line in out.splitlines():
+        if "x22=" in line:
+            x22 = int(line.split("x22=")[1].split()[0], 16)
+            break
+    if x22 is not None:
+        blob = P.read_mem(pid, x22, 0x28)
+        print(f"\nx22 = {x22:#x}   (step reads [x22+8] as the gate's double)")
+        for i in range(5):
+            off = i * 8
+            q = struct.unpack_from("<Q", blob, off)[0]
+            d = struct.unpack_from("<d", blob, off)[0]
+            mark = "   <-- compared against the threshold" if off == 8 else ""
+            print(f"  +{off:#04x}  q={q:#018x}  f64={d:.9g}{mark}")
+
     before = P.wait_rest(pid, array, timeout=90.0)
     print(f"\nBEFORE  {len(before)} balls at rest")
     for _, _, b in before:
