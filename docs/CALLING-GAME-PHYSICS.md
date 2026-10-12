@@ -460,6 +460,62 @@ pointers, and `snapshot()` decodes 16/16 at `halfw=136.0`, `r=3.800`); **x22** i
 timestep struct whose `+8` accumulator is the gate; **x26** is the live per-ball struct
 for this iteration, and goes to 0 as the loop terminates.
 
+### What x8 is, exactly, and what it is not
+
+Dumping the engine's `.text` and disassembling the fetch settles the slot arithmetic,
+and corrects two things this section previously got wrong:
+
+```
+0x74ccf2cf24  ldur  x8, [x29, #-0x50]
+0x74ccf2cf2c  ldr   x28, [x8]
+0x74ccf2cf30  mov   x27, xzr           ; <-- index starts at 0
+0x74ccf2cf4c  ldur  x8, [x29, #-0x58] ; <-- array base, from the frame
+0x74ccf2cf50  ldr   x26, [x8, x27, lsl #3]   ; slot 0 on the first iteration
+0x74ccf2cf54  mov   x0, x26
+0x74ccf2cf58  mov   x1, x24
+0x74ccf2cf5c  bl    #0x74cd1522bc      ; resolver: x20 = [x0]; returns x20
+0x74ccf2cf60  mov   x8, x0             ; x8 becomes the RESOLVED object
+0x74ccf2cf6c  blr   x8                 ; a virtual call on it
+```
+
+So at the fetch, `x8` is the array base and `x27` is 0 — the first slot. Two corrections
+follow, and neither is cosmetic:
+
+- **The array is 8 bytes per slot** (`lsl #3`), not `BALL_SIZE`. The old `snapshot()`
+  read `0x180` bytes and unpacked every qword in it, walking **48** slots to find 16
+  balls, discarding the rest only because they failed the ball validator. The count was
+  a side effect of the filter rather than a known fact. `snapshot()` now steps slot by
+  slot, stops at the first pointer outside the heap, and caps at 16.
+- **`x8` is not the array on the far side of the fetch.** The resolver at
+  `0x74cd1522bc` is a smart-pointer deref (`ldr x20, [x0]`, returns `x20`), so at
+  `0x74ccf2cf50` `x8` is still the base — but the *value* the loop is resolving is
+  dereferenced before use. Reading the captured `x8` as if it were itself the pointer
+  table returns heap objects that hold no ball fields.
+
+### A dead slot is not a lost prediction
+
+A shot fired while the watcher was armed and the capture succeeded — `traps=2108`,
+array `0x75b1843a80` — then died three lines later:
+
+```
+RuntimeError: short read at 0x7400000000: wanted 384, got 0
+```
+
+`0x7400000000` is inside `MIN_POS..MAX_POS`, so the range check passed, but it is not
+mapped. One dead slot in the middle of the array threw away a capture that had already
+worked. `read_mem` now returns `None` for a short read — that is what "not mapped"
+looks like, and a caller walking pointers needs it as a value, not an exception. The
+two `.text` reads, which are always mapped, still raise rather than handing `None` to
+capstone. `snapshot()` skips an unmapped slot and continues to the next one.
+
+By the time that array was inspected the shot had finished and the engine had recycled
+it: the slots held the integers `1`, `0x11`, `0x20` and a 0x180-byte read at the first
+in-range slot returned `-1.6e+276` where `tableHalfWidth` should be `136.0`. So the
+capture could not be replayed after the fact. **The window is short: a prediction has to
+run inside the shot, not after it.** That is the argument for `wait_and_predict.py`
+doing the whole thing — capture, inject, read, restore — in one pass, with the probe as
+the clock rather than a sleep.
+
 **Build the mask arithmetically, never by hand.** `(1<<8)|(1<<22)|(1<<26)` is `0x4400100`.
 A hand-written `0x4040004` is bits 2, 18 and 26 — and `rdwatch` does exactly what it is
 told, so it dutifully reported `slot order: x2 x18 x26`, returned `traps=128`, and
