@@ -1,17 +1,19 @@
-/* procread — read a live process's memory via pread on /proc/<pid>/mem.
+/* procread — read a live process's memory via lseek+read on /proc/<pid>/mem.
  *
- * Why pread and not process_vm_readv: on this device the `su` shell has an
- * empty capability set (CapEff: 0), so there is no CAP_SYS_PTRACE and
- * process_vm_readv fails with EPERM. Opening /proc/<pid>/mem and pread()ing from
- * it works, because reading the mem file needs only the same DAC check, not
- * CAP_SYS_PTRACE. (Confirmed by measurement, 2026-10-12.)
+ * Why not process_vm_readv: on this device the `su` shell has an empty capability
+ * set (CapEff: 0), so there is no CAP_SYS_PTRACE and process_vm_readv fails with
+ * EPERM. Opening /proc/<pid>/mem and reading from it works, because reading the
+ * mem file needs only the same DAC check, not CAP_SYS_PTRACE.
+ * (Confirmed by measurement, 2026-10-12.)
  *
  * Why not `dd` over `adb shell`: dd's skip counts BLOCKS, so
  * `bs=4096 skip=addr/4096` silently reads the wrong address for any unaligned
  * target, and `bs=1` loses bytes to the shell. Both failures are silent and
  * produce plausible-looking data from the wrong place -- an afternoon was lost
- * to a phantom "address drift" that was really a misaligned dd. pread takes an
- * explicit offset, so the address requested is the address read.
+ * to a phantom "address drift" that was really a misaligned dd. An explicit
+ * offset means the address requested is the address read.
+ *
+ * Why not pread: pread() returns EINVAL ("Illegal seek") on this kernel.
  *
  * usage:
  *   procread <pid> <addr_hex> <n>                 hex dump to stdout
@@ -37,16 +39,25 @@ static ssize_t rd(pid_t pid, uint64_t addr, void *dst, size_t n)
 {
     char path[64];
     snprintf(path, sizeof path, "/proc/%d/mem", (int)pid);
-    if (memfd < 0) {
-        memfd = open(path, O_RDONLY);
-        if (memfd < 0) return -1;
-    }
-    /* /proc/<pid>/mem is a seekable mem file; the canonical access is
-     * lseek to the address then read(). pread() returns EINVAL ("Illegal seek")
-     * on this kernel, so use lseek+read. */
+    /* Reopen every time. lseek() alone is not a reliable reset here: after any
+     * read the offset is left at the end of the page just read, so a later
+     * lseek to a target far below that page can leave f_pos still past it and
+     * read() returns 0. A short read used to look exactly like "the data is all
+     * zeros", which is how a whole rack of balls was briefly reported empty. */
+    if (memfd >= 0) close(memfd);
+    memfd = open(path, O_RDONLY);
+    if (memfd < 0) return -1;
     if (lseek(memfd, (off_t)addr, SEEK_SET) == (off_t)-1)
         return -1;
-    return read(memfd, dst, n);
+    {
+        size_t got = 0;
+        while (got < n) {
+            ssize_t r = read(memfd, (char *)dst + got, n - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        return (ssize_t)got;
+    }
 }
 
 static void hexdump(const unsigned char *p, size_t n)
@@ -117,7 +128,16 @@ int main(int argc, char **argv)
 
     pid_t pid = (pid_t)atoi(argv[ai]);
     uint64_t addr = strtoull(argv[ai + 1], NULL, 16);
+    /* Base 0 here: it accepts 0x-prefixed sizes, but a bare hex count like "c00"
+     * parses as an invalid decimal and yields 0, which makes the read return
+     * nothing and looks exactly like the address having moved. Require a prefix
+     * and reject an unparseable size rather than reading zero bytes. */
     size_t n = as_struct ? 0 : (size_t)strtoul(argv[ai + 2], NULL, 0);
+    if (!as_struct && n == 0) {
+        fprintf(stderr, "size %s parsed as 0 -- pass it as 0x%llx\n",
+                argv[ai + 2], (unsigned long long)strtoull(argv[ai + 2], NULL, 16));
+        return 2;
+    }
 
     if (as_struct) {
         /* Read generously, print only what the format asks for. */

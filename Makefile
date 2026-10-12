@@ -9,7 +9,7 @@ HOST_CC ?= gcc
 # Android NDK Clang for native ARM64 userspace binaries.
 # Optional: if the NDK is absent we skip arm64 userspace binaries rather than
 # failing the whole build (the KPMs and host tools still build).
-NDK_BIN ?= /home/bld/Android/Sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin
+NDK_BIN ?= /home/bld/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin
 ANDROID_CC ?= $(NDK_BIN)/aarch64-linux-android33-clang
 HAVE_ANDROID_CC := $(shell $(ANDROID_CC) --version >/dev/null 2>&1 && echo 1 || echo 0)
 
@@ -30,6 +30,24 @@ endif
 
 kfrida.kpm: kfrida.o kpm_compat.o
 	${KPM_CC} -r -o $@ $^
+
+kuprobe.kpm: kuprobe.o
+	${KPM_CC} -r -o $@ $^
+
+kuprobe.o: kuprobe.c
+	${KPM_CC} $(KPM_CFLAGS) $(INCLUDE_FLAGS) -c -o $@ $<
+
+khwbp.kpm: khwbp.o
+	${KPM_CC} -r -o $@ $^
+
+khwbp.o: khwbp.c
+	${KPM_CC} $(KPM_CFLAGS) $(INCLUDE_FLAGS) -c -o $@ $<
+
+kregs.kpm: kregs.o
+	${KPM_CC} -r -o $@ $^
+
+kregs.o: kregs.c
+	${KPM_CC} $(KPM_CFLAGS) $(INCLUDE_FLAGS) -c -o $@ $<
 
 genhook.kpm: genhook.o
 	${KPM_CC} -r -o $@ $^
@@ -76,6 +94,20 @@ arm64_bins: test_target.c kfrida_cli.c
 	${ANDROID_CC} -O2 -Wall -o test_target_arm64 test_target.c
 	${ANDROID_CC} -O2 -Wall -o kfrida_cli_arm64 kfrida_cli.c
 	@echo "[+] arm64 userspace binaries built (NDK present)"
+
+# The /proc/<pid>/mem pair. These are separate targets because the shot predictor
+# drives them as a pair: read the rack, write an impulse, read it back, restore.
+procwrite_arm64: procwrite.c
+	${ANDROID_CC} -O2 -Wall -o $@ $<
+procwrite: procwrite_arm64
+	cp $@ /data/local/tmp/procwrite 2>/dev/null || true
+
+procread_arm64: tools/procread.c
+	${ANDROID_CC} -O2 -Wall -o $@ $<
+procread: procread_arm64
+	cp $@ /data/local/tmp/procread 2>/dev/null || true
+
+arm64_bins: procwrite_arm64 procread_arm64
 else
 arm64_bins:
 	@echo "[!] NDK not found at $(NDK_BIN) — skipping arm64 userspace binaries"
@@ -83,6 +115,12 @@ arm64_bins:
 endif
 
 clean:
-	rm -f *.o *.kpm test_target kfrida_cli test_target_arm64 kfrida_cli_arm64
+	rm -f *.o *.kpm test_target kfrida_cli test_target_arm64 kfrida_cli_arm64 procwrite_arm64 procread_arm64
 
 .PHONY: all clean arm64_bins
+
+kprobe.kpm: kprobe.o
+	${KPM_CC} -r -o $@ $^
+
+kprobe.o: kprobe.c
+	${KPM_CC} $(KPM_CFLAGS) $(INCLUDE_FLAGS) -c -o $@ $<
