@@ -178,15 +178,26 @@ A fixed sleep is not a settle. The same reasoning applies to any comparison that
 state fixed between runs: the state has to be put back *and* allowed to come to rest
 before the next impulse, or the next run inherits the previous run's motion.
 
-## Trap #7: trapping the loop in a storm kills the process
+## Trap #7: the game dies in a vendor GL teardown race
 
-The ball fetch runs ~700 times a second. `rdwatch` used to stay armed for its entire
-window — up to 30 s for a capture — which is roughly **20,000 traps on a thread that
-is also the game's render thread**. One sample is all the caller needs (x8 is the
-array, and it does not change for the whole loop), so every one of those traps after
-the first was pure cost.
+The ball fetch runs ~700 times a second, so a probe left armed for a long window would
+put thousands of traps on MCRenderer — which is also the game's render thread. The
+assumption was that starving it that way delayed GL teardown past the driver's destroy.
 
-The cost was not just slow. It killed the game:
+**That was wrong, and the measurement says so.** `rdwatch` was assumed to sit armed for
+its whole window, but it exits as soon as it has 8 samples, so a probe was never armed
+longer than ~0.2 s:
+
+| form | traps per probe | wall time | hit |
+|------|-----------------|-----------|-----|
+| armed-for-window | 192, 144 (mean 112) | 0.18 s | yes |
+| `n_want=1` | 160, 160 | 0.20 s | yes |
+
+No meaningful difference, and nothing like a trap storm. The `n_want` argument and the
+50 ms poll interval are kept — strictly less work, and a tighter injection point — but
+they are **not** the fix for this crash, and the crash is not solved.
+
+The game did abort on MCRenderer at 19:36:39:
 
 ```
 FORTIFY: pthread_mutex_lock called on a destroyed mutex (0x748c7b3a90)
@@ -198,28 +209,31 @@ FORTIFY: pthread_mutex_lock called on a destroyed mutex (0x748c7b3a90)
 ```
 
 A MediaTek GL mutex the driver had already destroyed, locked from an EGL call on the
-MCRenderer thread. Holding that thread in a trap storm delays GL teardown past the
-driver's destroy, and the next EGL call aborts the process — which looks like the
-game "dying for no reason", and did so twice across this work.
+MCRenderer thread. The backtrace is entirely vendor + engine; nothing in it is our code
+or our breakpoint.
 
-The fix is `rdwatch`'s new `n_want` argument: **disarm as soon as the requested samples
-are in.** `rdwatch <tid> <addr> [mask] [max_secs] [n_want]`, default 8, and the poll
-interval dropped from 200 ms to 50 ms so the disarm lands promptly. One trap instead of
-thousands, and the caller stops holding the render thread at all.
+What the same measurement does establish is the real shape of the intermittent failures:
 
-Two things fall out of this beyond the crash:
+- a **hit** returns in ~0.2 s, having caught the loop;
+- a **miss** returns in ~0.63 s — 10 polls at the 50 ms interval, i.e. `rdwatch`
+  exhausting its loop, *not* the 10 s timeout.
 
-- `wait_for_break` no longer needs a 10 s window to notice the loop started — it now
-  returns in ~50–100 ms, at a *specific* iteration of the engine's loop rather than
-  "somewhere inside a 30 s trap storm". That is the difference between a reproducible
-  injection point and a wall-clock guess.
-- Any experiment that reported "the break never entered the loop" while the process was
-  crashing is void. The 2/6 hit rate in the run that died at 19:36:39 was measured
-  against a process that was already aborting, not a flaky trigger.
+So on a miss the gated loop genuinely never ran for the length of the probe: the gesture
+did not produce a moving table. That points at the shot not being *accepted* — turn state,
+cue ball in hand, menu focus — rather than at anything about the probe.
 
-Note the crash is *not* caused by the hardware breakpoint being detected — it is a
-plain race in the vendor GL driver, made reachable by starving the thread. Nothing in
-`.text` is written and no signal reaches the game's userspace, so AppDome sees nothing.
+The crash also invalidates one earlier result: the 2/6 hit rate in `armfirst.py` was
+measured against pid 19763, which aborted at 19:36:39 partway through. Those probes are
+void and need retaking on a healthy process.
+
+The `n_want` change is kept regardless, for the injection-point reason rather than the
+crash: `wait_for_break` now takes a single sample and disarms, so it returns at a
+specific iteration of the engine's loop instead of somewhere inside a window. That is
+the difference between a reproducible injection point and a wall-clock guess.
+
+Nothing here suggests the crash is caused by the hardware breakpoint being detected.
+Nothing in `.text` is written and no signal reaches the game's userspace, so AppDome has
+nothing to see; the abort is a plain race in the vendor GL driver.
 
 ## Measured: the engine is deterministic, and the gate cannot be opened from outside
 
