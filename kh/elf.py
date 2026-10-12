@@ -124,19 +124,32 @@ class MappedElf:
         seg = segment_for(self.blob, vaddr)
         if seg is None:
             raise ElfError(f"vaddr {vaddr:#x} is not in any PT_LOAD segment")
-        p_offset, p_vaddr, _filesz, _memsz, _flags = seg
+        p_offset, p_vaddr, _filesz, p_memsz, _flags = seg
         want = p_offset + (vaddr - p_vaddr)
 
-        best = None
         for line in maps_text.splitlines():
             parts = line.split()
             if len(parts) < 6 or parts[-1] != self.path:
                 continue
             lo, hi = (int(x, 16) for x in parts[0].split("-"))
             file_off = int(parts[2], 16)
-            # a mapping covers [file_off, file_off + size)
+            # A file-backed mapping covers [file_off, file_off + size). A
+            # .bss mapping has no file offset (shown as 0) but still covers
+            # the tail of the segment, so fall back to size for those.
             if file_off <= want < file_off + (hi - lo):
                 return lo + (want - file_off)
+
+        # .bss / anonymous tail: find the mapping that contains the address
+        # by converting through each mapping's own offset.
+        for line in maps_text.splitlines():
+            parts = line.split()
+            if len(parts) < 6 or parts[-1] != self.path:
+                continue
+            lo, hi = (int(x, 16) for x in parts[0].split("-"))
+            file_off = int(parts[2], 16)
+            mapped = lo + (want - file_off)
+            if lo <= mapped < hi:
+                return mapped
 
         raise ElfError(
             f"no mapping of {self.path} covers file offset {want:#x} "
