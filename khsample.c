@@ -8,6 +8,17 @@
  * target's .text is modified and no signal reaches userspace, so this is
  * invisible to the process being observed.
  *
+ * Two facts about this kernel (4.19.191, SM-A037G), each established by
+ * measurement in rdwatch.c:
+ *
+ *   1. A record carries one 8-byte slot per set bit of sample_regs_user, in
+ *      increasing bit order. The record's own regs_mask word is a constant 0x2
+ *      and is NOT the layout — gating the decode on it yields the first slot
+ *      and zeros for everything after. The requested mask drives the walk.
+ *   2. The data ring lives INSIDE the mmap, at data_offset, with its size
+ *      derived from the mapping length. Mapping one page leaves no ring
+ *      (data_size == 0); 9 pages is metadata + 8 ring pages.
+ *
  * usage: khsample <tid> <addr_hex> <reg_mask_hex> <duration_secs>
  *
  *   tid          thread id (arm64 breakpoints are PER-THREAD; a pid that is
@@ -76,6 +87,7 @@ int main(int argc, char **argv)
 	uint64_t addr, want_mask, tail;
 	size_t data_size;
 	long count = 0;
+	int nslot = 0;
 	int tid, secs, fd;
 
 	if (argc != 5) {
@@ -95,6 +107,18 @@ int main(int argc, char **argv)
 	}
 	if (addr == 0) {
 		fprintf(stderr, "ERROR addr must be non-zero\n");
+		return 2;
+	}
+
+	{
+		uint64_t m2 = want_mask;
+		while (m2) {
+			nslot += m2 & 1;
+			m2 >>= 1;
+		}
+	}
+	if (nslot == 0) {
+		fprintf(stderr, "ERROR reg_mask selects no registers\n");
 		return 2;
 	}
 
@@ -189,7 +213,9 @@ int main(int argc, char **argv)
 
 		uint16_t hdr_size;
 		memcpy(&hdr_size, p + 6, 2);
-		if (hdr_size < 40)
+		/* header(8) + ip(8) + pid/tid(8) + mask(8) + one slot per
+		 * requested register */
+		if (hdr_size < 32 + 8 * nslot)
 			break; /* truncated / corrupt record */
 
 		p += 8;
@@ -201,22 +227,33 @@ int main(int argc, char **argv)
 
 		printf("SAMPLE ip=%#llx mask=%#llx", (unsigned long long)ip,
 		       (unsigned long long)mask);
-		/* Register values follow in register-INDEX order for each bit set
-		 * in the mask, not in the order they were requested. Reading them
-		 * back in request order shifts every value after the first gap. */
-		for (k = 0; k <= 32; k++) {
-			uint64_t v;
-			const char *nm;
+		/* One 8-byte slot per set bit of sample_regs_user, in increasing
+		 * bit order. The record's regs_mask word is a constant 0x2 on this
+		 * kernel and is NOT the layout -- gating the decode on it yields the
+		 * first slot and zeros for everything after -- so the requested
+		 * mask drives the walk and the record's mask is only echoed. */
+		{
+			uint64_t bits = want_mask;
 
-			if (!(mask & (1ULL << k)))
-				continue;
-			memcpy(&v, p, 8);
-			p += 8;
-			nm = (k >= 31) ? (k == 31 ? "sp" : "pc") : NULL;
-			if (nm)
-				printf(" %s=%#llx", nm, (unsigned long long)v);
-			else
-				printf(" x%d=%#llx", k, (unsigned long long)v);
+			for (k = 0; k < nslot; k++) {
+				uint64_t v;
+				int b = __builtin_ctzll(bits);
+				const char *nm;
+
+				bits &= bits - 1;
+				memcpy(&v, p, 8);
+				p += 8;
+				if (b == 31)
+					nm = "sp";
+				else if (b == 32)
+					nm = "pc";
+				else
+					nm = NULL;
+				if (nm)
+					printf(" %s=%#llx", nm, (unsigned long long)v);
+				else
+					printf(" x%d=%#llx", b, (unsigned long long)v);
+			}
 		}
 		printf("\n");
 		count++;
