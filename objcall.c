@@ -219,11 +219,46 @@ static int read_ball(pid_t pid, uint64_t b, struct ball *out)
     return 0;
 }
 
+/* Write n bytes into the game process. */
+__attribute__((unused))
+static ssize_t write_proc(pid_t pid, uint64_t addr, const void *src, size_t n)
+{
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/mem", (int)pid);
+    int fd = open(path, O_RDWR);
+    if (fd < 0) return -1;
+    if (lseek(fd, (off_t)addr, SEEK_SET) == (off_t)-1) { close(fd); return -1; }
+    ssize_t put = write(fd, src, n);
+    close(fd);
+    return put;
+}
+
 /* State needed to always give the game its code back. */
 static pid_t g_pid;
 static uint64_t g_brk_addr;
 static uint32_t g_orig_word;
 static int g_brk_installed;
+
+/* CPU time this thread has burned, in jiffies. A thread whose utime never moves
+ * across a probe was never scheduled, which is a different problem entirely from
+ * one that runs but does not reach the breakpoint. */
+static unsigned long thread_utime(pid_t tid)
+{
+    char path[64], buf[256];
+    snprintf(path, sizeof path, "/proc/%d/stat", (int)tid);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    /* The comm field is parenthesised and may itself contain spaces, so skip
+     * past its closing paren rather than counting fields from the start. */
+    char *p = strrchr(buf, ')');
+    if (!p) return 0;
+    long long v = 0;
+    if (sscanf(p + 2, "%*c %lld", &v) != 1) return 0;
+    return (unsigned long)v;
+}
 
 /* Put the original instruction back, then release the thread.
  * Every exit path after the breakpoint is installed goes through here. */
@@ -242,16 +277,123 @@ static void release(pid_t tid, const struct regset *regs)
     ptrace(PTRACE_DETACH, tid, 0, 0);
 }
 
+/* Continue the thread and wait for the breakpoint to trap. Returns 1 on a trap
+ * (regs filled in), 0 on timeout, -1 if the thread is gone. Every signal that
+ * is not our trap is passed straight through to the game, so a debugger-
+ * unfriendly signal does not get swallowed.
+ *
+ * The wait is deliberately non-blocking. A trap can fail to arrive -- the physics
+ * tick stops if the game pauses -- and a blocking waitpid could never reach its
+ * deadline, so the loop would hang with the game frozen and a BRK still sitting in
+ * .text. That is exactly the state AppDome kills the process over. WNOHANG plus a
+ * short sleep makes the timeout reachable. */
+static int trap_once(pid_t tid, struct regset *regs)
+{
+    int wait_secs = getenv("TRAP_SECS") ? atoi(getenv("TRAP_SECS")) : 6;
+    time_t deadline = time(NULL) + wait_secs;
+
+    if (ptrace(PTRACE_CONT, tid, 0, 0) != 0) { perror("cont"); return -1; }
+    for (;;) {
+        if (time(NULL) >= deadline) return 0;
+        int st;
+        pid_t w = waitpid(tid, &st, WNOHANG);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            perror("waitpid"); return -1;
+        }
+        if (w == 0) { usleep(500); continue; }          /* still running */
+        if (WIFSTOPPED(st) && (WSTOPSIG(st) == SIGTRAP || WSTOPSIG(st) == (SIGTRAP | 0x80))) {
+            if (get_regs(tid, regs) != 0) { perror("getregs"); return -1; }
+            /* A BRK advances pc by 4; rewind so the caller sees a true entry. */
+            if (regs->r.pc == g_brk_addr + 4) regs->r.pc = g_brk_addr;
+            return 1;
+        }
+        if (WIFEXITED(st) || WIFSIGNALED(st)) {
+            fprintf(stderr, "thread gone (status %#x)\n", st);
+            return -1;
+        }
+        if (ptrace(PTRACE_CONT, tid, 0, WSTOPSIG(st)) != 0) { perror("cont"); return -1; }
+    }
+}
+
+/* Run the game's own physics step once, synchronously, on a thread that is
+ * currently stopped and whose registers are `regs`.
+ *
+ * The step needs (x0 = table engine, x1 = dt-struct, w2 = mode). Those only exist
+ * inside the tick driver's own call frame, so this borrows them from the context
+ * the driver was stopped in, runs the step on a scratch stack 0x8000 below the
+ * live one, and points LR at a sentinel address so the step's `ret lr` faults
+ * instead of returning into garbage. Nothing of the driver's own frame is
+ * touched, and the caller restores `regs` when it is done. */
+__attribute__((unused))
+static int inject_step(pid_t tid, uint64_t step_entry)
+{
+    struct regset cur, call;
+    if (get_regs(tid, &cur) != 0) return -1;
+    call = cur;
+    call.r.sp = cur.r.sp - 0x8000;       /* room for the step's 0x230 frame */
+    call.r.regs[30] = SENTINEL;
+    call.r.pc = step_entry;
+    if (set_regs(tid, &call) != 0) { perror("setregs-inject"); return -1; }
+    if (ptrace(PTRACE_CONT, tid, 0, 0) != 0) { perror("cont-inject"); return -1; }
+
+    int st, done = 0;
+    time_t deadline = time(NULL) + 10;
+    while (time(NULL) < deadline) {
+        if (waitpid(tid, &st, 0) < 0) { perror("waitpid-inject"); break; }
+        if (WIFEXITED(st) || WIFSIGNALED(st)) {
+            fprintf(stderr, "thread died during injected step (status %#x)\n", st);
+            return -1;
+        }
+        if (!WIFSTOPPED(st)) continue;
+        struct regset back;
+        if (get_regs(tid, &back) != 0) break;
+        if (back.r.pc == SENTINEL) { done = 1; break; }
+        ptrace(PTRACE_CONT, tid, 0, WSTOPSIG(st));
+    }
+    if (!done) { fprintf(stderr, "injected step did not return to the sentinel\n"); return -1; }
+    return 0;
+}
+
+/* Owns the whole patch/wait/restore cycle for one trap.
+ *
+ * The physics fetch runs every frame, so the trap arrives within a frame or two
+ * and the window during which the game's code is actually modified is only the
+ * gap between two syscalls. The original word goes back on every path out --
+ * trap, timeout, error -- because AppDome SIGKILLs the process while a BRK sits
+ * in .text, and leaving one there while we bail out is how we get killed. */
+static int trap_trap_once(pid_t tid, uint64_t bp, struct regset *regs)
+{
+    if (poke32(g_pid, bp, BRK_INSN) != 0) return -1;
+
+    int r = trap_once(tid, regs);
+
+    if (poke32(g_pid, bp, g_orig_word) != 0)
+        fprintf(stderr, "!! FAILED to restore the original instruction at %#lx\n",
+                (unsigned long)bp);
+    if (r < 0) return -1;
+    /* A BRK advances pc by 4; rewind so the caller sees a true entry. */
+    if (regs->r.pc == bp + 4) regs->r.pc = bp;
+    return r;
+}
+
 int main(int argc, char **argv)
 {
+    /* stdout goes to a file, where it is block-buffered -- so if we are killed
+     * mid-run (which we are, routinely: AppDome SIGKILLs the game and the trap
+     * is what does it) the tail of our own diagnostics never reaches disk. */
+    setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc < 5) {
-        fprintf(stderr, "usage: objcall watch <tid> <addr_hex>\n"
-                        "       objcall call  <tid> <move_addr> <step_entry>\n"
-                        "         move_addr : address of move: (injects one integrator step)\n"
-                        "         step_entry: address of the full step fn (unused in call mode)\n"
-                        "       objcall step <tid> <bl_site> <step_entry>\n"
-                        "         bl_site    : address of the `bl step` call site (trap here)\n"
-                        "         step_entry : address of the step function to inject\n");
+        fprintf(stderr, "usage: objcall watch <tid> <addr_hex> <step_hex>\n"
+                        "       objcall call  <tid> <move_hex>  <step_hex>\n"
+                        "         move_hex   : address of move: (injects one integrator step)\n"
+                        "         step_hex   : address of the full step fn (unused in call mode)\n"
+                        "       objcall step <tid> <bl_hex>    <step_hex>\n"
+                        "         bl_hex     : address of the `bl step` call site (trap here)\n"
+                        "         step_hex   : address of the step function to inject\n"
+                        "       objcall walk <tid> <fetch_hex>  <step_hex>\n"
+                        "         fetch_hex  : the step's `ldr x28,[x8,xN,lsl #3]`; lists balls\n"
+                        "\n");
         return 2;
     }
     int mode_step = !strcmp(argv[1], "step");
@@ -267,7 +409,8 @@ int main(int argc, char **argv)
     pid = envpid ? (pid_t)atoi(envpid) : 0;
 
     fprintf(stderr, "objcall %s tid=%d addr=%#lx step=%#lx (pid env=%s)\n",
-            mode_step ? "step" : (inject ? "call" : "watch"), tid,
+            mode_step ? "step" :
+                   (!strcmp(argv[1], "walk") ? "walk" : (inject ? "call" : "watch")), tid,
             (unsigned long)addr, (unsigned long)step_entry, envpid ? envpid : "unset");
     fflush(stderr);
 
@@ -287,6 +430,10 @@ int main(int argc, char **argv)
     }
     printf("original instruction at %#lx = %#010x\n",
            (unsigned long)addr, g_orig_word);
+    /* Validate the breakpoint address by installing, reading back and instantly
+     * removing it. trap_trap_once does the real patching, and this leaves .text
+     * pristine through the first -- and by far longest -- phase of the wait,
+     * which is the window AppDome actually kills us over. */
     if (poke32(pid, addr, BRK_INSN) != 0) {
         fprintf(stderr, "could not write BRK at %#lx (.text may be read-only)\n",
                 (unsigned long)addr);
@@ -295,53 +442,123 @@ int main(int argc, char **argv)
     }
     uint32_t check;
     peek32(pid, addr, &check);
-    if (check != BRK_INSN) {
+    int stuck = (check == BRK_INSN);
+    poke32(pid, addr, g_orig_word);
+    if (!stuck) {
         fprintf(stderr, "BRK did not stick (read back %#010x)\n", check);
         ptrace(PTRACE_DETACH, tid, 0, 0);
         return 1;
     }
-    g_brk_installed = 1;
-    printf("software breakpoint installed at %#lx\n", (unsigned long)addr);
-    fflush(stdout);
+    printf("breakpoint site validated at %#lx\n", (unsigned long)addr);
 
-    /* Let the game run until it calls move: and traps. The wall-clock bound is
-     * not optional: the game thread sits stopped for the whole of this wait, so
-     * an unbounded waitpid hangs the game with no way back. It is also SHORT by
-     * necessity -- this is a software breakpoint, so the game's .text is patched
-     * for the entire window, and AppDome's integrity scan SIGKILLs the process
-     * (observed: thread died, status 0x9) if it finds a BRK sitting in idle code.
-     * Arm, fire the shot, and the trap must land within a frame or two. */
-    ptrace(PTRACE_CONT, tid, 0, 0);
+    /* Arm, then immediately hand the game's .text back; it is only re-patched for
+     * the resume that should trap. AppDome SIGKILLs the process while a BRK sits
+     * in code (observed: thread died, status 0x9) and it cannot object to a BRK
+     * that has already fired. */
+    struct regset orig;
 
-    int trapped = 0;
-    int wait_secs = getenv("TRAP_SECS") ? atoi(getenv("TRAP_SECS")) : 6;
-    time_t deadline = time(NULL) + wait_secs;
-    for (int i = 0; i < 40000 && time(NULL) < deadline; i++) {
-        if (waitpid(tid, &st, 0) < 0) { perror("waitpid"); break; }
-        /* A hardware breakpoint stops with plain SIGTRAP and si_code
-         * TRAP_HWBKPT. It is NOT SIGTRAP|0x80 -- that is PTRACE_EVENT_STOP.
-         * Matching only 0x80 made every breakpoint stop fall through to the
-         * pass-through branch below, which re-signalled SIGTRAP and continued
-         * straight past the breakpoint: armed, verified by readback, and never
-         * once observed firing. */
-        if (WIFSTOPPED(st) && (WSTOPSIG(st) == SIGTRAP || WSTOPSIG(st) == (SIGTRAP | 0x80))) {
-            trapped = 1;
-            break;
+    /* "probe <n>" names how many MCRenderer threads to try in turn instead of
+     * only the one. The physics runs on whichever renderer the build happens to
+     * schedule it on, and which one that is varies with launch, so picking a
+     * single thread is a coin flip; probing them in order from one attach avoids
+     * paying for a game relaunch per experiment. The thread's utime is read from
+     * /proc/<tid>/stat either side of each probe, because "ran but never reached
+     * the breakpoint" and "never ran at all" need different fixes. */
+    if (getenv("PROBE")) {
+        pid_t cands[8];
+        int nc = 0;
+        for (int t = 5; t < argc && nc < 8; t++)
+            cands[nc++] = (pid_t)atoi(argv[t]);
+        for (int k = 0; k < nc; k++) {
+            if (cands[k] == tid) continue;   /* already attached */
+            if (ptrace(PTRACE_ATTACH, cands[k], 0, 0) != 0) {
+                fprintf(stderr, "attach %d failed: %s\n", (int)cands[k], strerror(errno));
+                continue;
+            }
+            { int s2; waitpid(cands[k], &s2, 0); }
+            unsigned long u0 = thread_utime(cands[k]);
+            fprintf(stderr, "probing tid %d ...\n", (int)cands[k]);
+            int tr = trap_trap_once(cands[k], addr, &orig);
+            unsigned long u1 = thread_utime(cands[k]);
+            if (tr == 1) {
+                fprintf(stderr, "TRAP on tid %d (utime %lu -> %lu)\n", (int)cands[k], u0, u1);
+                release(cands[k], &orig);
+                release(tid, NULL);
+                return 0;
+            }
+            fprintf(stderr, "  tid %d: %s (utime %lu -> %lu)\n", (int)cands[k],
+                    tr < 0 ? "error" : "no trap", u0, u1);
+            ptrace(PTRACE_DETACH, cands[k], 0, 0);
         }
-        if (WIFEXITED(st) || WIFSIGNALED(st)) {
-            fprintf(stderr, "thread gone (status %#x)\n", st);
-            return 1;
+        /* The attached thread is still stopped; probe it last, on its own, so it
+         * gets the full wait rather than whatever budget the others used up. */
+        fprintf(stderr, "probing tid %d (attached) ...\n", (int)tid);
+        if (trap_trap_once(tid, addr, &orig) == 1) {
+            fprintf(stderr, "TRAP on tid %d\n", (int)tid);
+            release(tid, &orig);
+            return 0;
         }
-        /* any other signal: pass it through and keep waiting */
-        ptrace(PTRACE_CONT, tid, 0, WSTOPSIG(st));
-    }
-    if (!trapped) {
-        fprintf(stderr, "no trap at move: before the deadline -- releasing thread\n");
         release(tid, NULL);
         return 3;
     }
 
-    struct regset orig;
+    int tr = trap_trap_once(tid, addr, &orig);
+    if (tr < 0) { release(tid, NULL); return 1; }
+    if (tr == 0) {
+        fprintf(stderr, "no trap before the deadline -- releasing thread\n");
+        release(tid, NULL);
+        return 3;
+    }
+
+    if (!strcmp(argv[1], "walk")) {
+        /* Enumerate the balls.
+         *
+         * We trap the step's ball fetch (`ldr x28, [x8, xN, lsl #3]`), which runs
+         * once per ball per frame and has no side effect. Trapping move:'s own
+         * dispatch instead would re-call move: on the same ball when we rewind,
+         * which corrupts the very state we are trying to observe.
+         *
+         * The BRK fires BEFORE the load executes, so x28 does not yet hold the
+         * ball -- it is at [x8 + xN*8]. But one trap is all we need: x8 is the
+         * array of ball pointers and the index is in the instruction, so the
+         * whole rack is readable straight out of process memory with no further
+         * breakpoint and no further patch window. */
+        unsigned int w = g_orig_word;
+        unsigned int rn = (w >> 5) & 0x1f;
+        unsigned int rm = (w >> 16) & 0x1f;
+        if ((w & 0x1f) != 28 || rn != 8) {
+            fprintf(stderr, "breakpoint is not `ldr x28,[x8,xN,lsl #3]` "
+                            "(Rt=%u Rn=%u)\n", w & 0x1f, rn);
+            release(tid, &orig);
+            return 1;
+        }
+        uint64_t arr = orig.r.regs[rn];
+        unsigned int idx = (unsigned int)orig.r.regs[rm];
+        printf("ball array at %#llx, first index %u\n",
+               (unsigned long long)arr, idx);
+
+        uint64_t seen[128];
+        int nseen = 0;
+        for (unsigned int i = idx; i < 128 && nseen < 128; i++) {
+            unsigned char ptrbuf[8];
+            uint64_t b = 0;
+            if (read_proc(pid, arr + (uint64_t)i * 8, ptrbuf, 8) == 8)
+                memcpy(&b, ptrbuf, 8);
+            if (b == 0) break;          /* end of the array */
+            int isnew = 1;
+            for (int k = 0; k < nseen; k++) if (seen[k] == b) { isnew = 0; break; }
+            struct ball bb;
+            if (isnew && read_ball(pid, b, &bb) == 0) {
+                seen[nseen++] = b;
+                printf("BALL %2d  %#llx  pos=(%.3f,%.3f) vel=(%.3f,%.3f) r=%.4f\n",
+                       nseen, (unsigned long long)b, bb.px, bb.py,
+                       bb.vx, bb.vy, bb.radius);
+            }
+        }
+        printf("walked %d distinct ball(s)\n", nseen);
+        release(tid, &orig);
+        return 0;
+    }
     if (get_regs(tid, &orig) != 0) { perror("getregs"); release(tid, NULL); return 1; }
     uint64_t ball = orig.r.regs[0], dt = orig.r.regs[2];
     /* A BRK traps with pc already advanced past the instruction, so rewind it
