@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 # enter_table.sh — relaunch the game and get into a Practice Offline table.
 #
 # `am start -n .../.MainActivity` does NOT work on this build — it returns
@@ -10,34 +10,39 @@
 # matters and is not the obvious one: the tournament panel covers the mode row,
 # so it has to be collapsed before Play 1 on 1 can be hit. Tapping through the
 # panel instead lands on the Clubs screen or an offer popup.
+#
+# Every root command runs inside ONE `su` shell. Over adb there is no cached su
+# credential, so each separate `su -c` would stop to ask for a password and then
+# fail; one shell authenticates once and reads the whole script from stdin.
 PKG=com.miniclip.eightballpool
-OFFER=1283 40        # close X on the "Cursed Circus" offer popup
-COLLAPSE=88 665      # collapse arrow on the tournament panel
-PLAY11=180 360       # "Play 1 on 1" row, once the menu is clean
-PRACTICE=1435 355    # "Practice Offline" in the Play 1 on 1 submenu
+SUKEY=bouloud2006    # KernelPatch/APatch superkey
 
-su -c "am force-stop $PKG"
+adb shell "su -c 'sh -s' <<'EOS'
+set -e
+am force-stop $PKG
 sleep 1
-su -c "monkey -p $PKG -c android.intent.category.LAUNCHER 1" >/dev/null 2>&1
+monkey -p $PKG -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
+EOS" <<< "$SUKEY"
 
 # The splash holds on a loading bar for a while and the button row is not there
 # yet, so wait for the game window to actually take focus before tapping.
-i=0
-while [ $i -lt 40 ]; do
+for _ in $(seq 40); do
     sleep 3
-    su -c "dumpsys window | grep -q 'mCurrentFocus=.*eightballpool'" && break
-    i=$((i + 1))
+    adb shell "su -c 'sh -s' <<'EOS'
+dumpsys window | grep -q \"mCurrentFocus=.*eightballpool\"
+EOS" <<< "$SUKEY" >/dev/null 2>&1 && break
 done
 sleep 6
 
-su -c "input tap $OFFER"      # the offer popup may or may not be there
+adb shell "su -c 'sh -s' <<'EOS'
+input tap 1283 40      # close X on the \"Cursed Circus\" offer popup; may be absent
 sleep 2
-su -c "input tap $COLLAPSE"   # tournament panel -> clean menu
+input tap 88 665       # tournament panel -> clean menu
 sleep 3
-su -c "input tap $PLAY11"     # Play 1 on 1 -> submenu
+input tap 180 360      # Play 1 on 1 -> submenu
 sleep 5
-su -c "input tap $PRACTICE"   # Practice Offline -> table
+input tap 1435 355     # Practice Offline -> table
 sleep 5
-
-su -c "pidof $PKG"
-su -c "screencap -p /data/local/tmp/tbl.png"
+pidof $PKG
+screencap -p /data/local/tmp/tbl.png
+EOS" <<< "$SUKEY"

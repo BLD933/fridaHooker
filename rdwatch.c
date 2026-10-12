@@ -22,22 +22,32 @@
  *
  * usage: rdwatch <tid> <addr_hex> [regs_hex_mask] [max_secs] [n_want]
  *   regs_hex_mask: bits to capture, default 0x80003 (x0,x1,x19,sp)
+ *   max_secs:      how long to wait for the FIRST sample, default 20
  *   n_want:        disarm after this many samples, default 8; 0 = wait for max_secs
  *
- * Disarming as soon as the samples are in is not an optimisation, it is the whole
- * point. The engine's ball loop runs about 700 times a second, so leaving the
- * breakpoint enabled for the full window costs thousands of traps on a thread
- * that is also the game's render thread -- and it showed up as a hard crash:
+ * Disarming as soon as the samples are in is not an optimisation. The engine's
+ * ball loop runs about 700 times a second, so a breakpoint left enabled costs
+ * traps on a thread that is also the game's render thread.
+ *
+ * It was long assumed that those traps CAUSED the crash:
  *
  *   FORTIFY: pthread_mutex_lock called on a destroyed mutex
  *   #04 libsrv_um.so  #05 libGLESv2_mtk.so  #06 libGLESv2_mtk.so  #07 engine
  *
  * a MediaTek GL mutex the driver had already torn down, locked from an EGL call
- * on the physics thread. Holding that thread in a trap storm delays teardown
- * past the driver's destroy, and the next EGL call aborts the process. One trap
- * is enough to learn x8, so take one and get out of the thread's way.
+ * on the physics thread. That story is wrong, and measuring it is what exposed the
+ * real bug below: this program was never armed long enough to storm anything, so
+ * the traps cannot have been the cause. See docs/CALLING-GAME-PHYSICS.md "Trap #7".
+ * One trap is enough to learn x8, so take one and get out of the thread's way.
+ *
+ * max_secs is SECONDS. It used to be a raw poll count, which made the documented
+ * "timeout 12" a 0.6 s window -- and since the shot gesture takes 2.8 s to release,
+ * every probe was disarmed before the ball loop ever ran. That is what the misses
+ * actually were, and it is why "the arming does not take effect" looked like a
+ * mystery in Trap #7 of docs/CALLING-GAME-PHYSICS.md.
  */
 #define _GNU_SOURCE
+#define POLLS_PER_SEC 20
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,6 +111,7 @@ int main(int argc, char **argv)
 	if (argc > 4) maxs = atoi(argv[4]);
 	if (argc > 5) nwant = atoi(argv[5]);
 	if (nwant > 8) nwant = 8;              /* the ring walk below stops at 8 anyway */
+	if (maxs < 1) maxs = 1;
 	nslot = (uint64_t)popcnt(regs);
 
 	memset(&a, 0, sizeof a);
@@ -145,10 +156,10 @@ int main(int argc, char **argv)
 	 * the kernel's head on wrap and silently skipped every record. Since we
 	 * exit after a handful of samples the ring cannot lap us in the meantime,
 	 * so re-reading an old record costs nothing. */
-	for (i = 0; i < maxs && nshown < nwant; i++) {
+	for (i = 0; i < maxs * POLLS_PER_SEC && nshown < nwant; i++) {
 		unsigned long p;
 
-		usleep(50000);
+		usleep(1000000 / POLLS_PER_SEC);
 		head = H(m, OFF_HEAD);
 		tail = H(m, OFF_TAIL);
 		if (head == tail) { printf("."); fflush(stdout); continue; }

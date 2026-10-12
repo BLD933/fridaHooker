@@ -1,29 +1,47 @@
 #!/bin/sh
-# fire_shot.sh — charge the power bar and flick across the table.
+# fire_shot.sh — pull the cue back and release, as one held drag.
 #
-# Kept in its own script because it has to start and keep running while something
-# else arms underneath it. Driving it from the host with a plain backgrounded
-# pipeline returns the moment the pipeline forks, so the swipes were landing
-# before the perf event was even open.
+# usage: fire_shot.sh <from_x> <from_y> <to_x> <to_y> [steps]
+#   from_x/from_y  touch-down, ON the cue ball, in screen pixels
+#   to_x/to_y      where the cue is pulled back to, in screen pixels
+#   steps:         number of MOVE events in the pull, default 10
 #
-# usage: fire_shot.sh [charge_ms] [power_ms]
-#   charge_ms: duration of the power-bar drag, default 2000
-#   power_ms:  duration of the flick, default 80
+# WHY NOT `input swipe`. swipe synthesizes one short flick. The game reads that as a
+# direction change and nothing more: measured, a swipe across the cue moved dX/dY and
+# rotated the aim line while Prs stayed 0.0 forever and the ball loop never ran. It
+# wants a drag that is HELD -- down, move, move, up -- because power is the distance
+# the cue is pulled back at release, not the speed of the flick.
 #
-# The power bar is charged by dragging UP THE BAR ITSELF (the vertical control on the
-# left edge), and the release flick is a separate short drag over the table. Both
-# gestures need to actually MOVE: `input swipe y1 y1` is rejected by the game, which
-# reads it as a tap, and the screenshot afterwards shows the shot still charged --
-# dX/dY populated, aim line drawn, Prs: 0.0 -- with traps=0 at the ball fetch.
+# `input motionevent` is the only shell command that emits that sequence, so the
+# gesture is spelled out here. Each `input` is its own process, which is slow, hence
+# the step count: too few MOVE events and the drag looks like a tap.
 #
-# charge_ms must stay long (2 s). At 200 ms the shot is charged but too weak to move
-# anything, which looks identical from here: Prs goes to 0 and nothing runs.
+# The pull geometry is NOT decided here. Two things it cannot know: where the cue ball
+# is (it moves after every break) and which way the shot is aimed (so the pull is
+# opposite it). The caller passes both, which also makes sweeping one of them a
+# one-argument change instead of an edit to this file.
 #
-# A "missed" gated loop is NOT this. A probe reporting fired=False while the same
-# snapshot reports balls still moving means the loop was not running at that moment --
-# correct behaviour once the game has advanced past the break and the balls are back at
-# rest. See docs/CALLING-GAME-PHYSICS.md "Trap #7".
-sleep 0.2
-su -c "input swipe 95 380 95 180 ${1:-2000}"
-sleep 0.6
-su -c "input swipe 750 620 900 200 ${2:-80}"
+# Touching down off the ball is not a weaker shot, it is a rejected one: the game
+# paints a red "no" circle at the touch point and nothing happens, so a miss there
+# looks identical to a miss from a wrong release. Only trust this script's output
+# from a known-good from_x/from_y.
+#
+# A "missed" gated loop is NOT a failed gesture. A probe reporting traps=0 while the
+# same snapshot reports balls still moving means the loop was not running at that
+# moment -- correct behaviour once the game has advanced past the break and the balls
+# are back at rest. See docs/CALLING-GAME-PHYSICS.md "Trap #7".
+
+FROM_X=$1
+FROM_Y=$2
+TO_X=$3
+TO_Y=$4
+STEPS=${5:-10}
+
+su -c "input motionevent DOWN $FROM_X $FROM_Y"
+i=1
+while [ "$i" -le "$STEPS" ]; do
+	su -c "input motionevent MOVE $((FROM_X + (TO_X - FROM_X) * i / STEPS)) $((FROM_Y + (TO_Y - FROM_Y) * i / STEPS))"
+	i=$((i + 1))
+done
+sleep 0.15
+su -c "input motionevent UP $TO_X $TO_Y"

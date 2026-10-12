@@ -48,11 +48,28 @@ STEP_OFF = 0x3A94DD4      # step, relative to the engine mapping start
 BALL_SIZE = 0x180         # one ball struct; the array's pointers are this far apart
 # arm64 perf user-register indices; x0..x30 are 0..30, sp is 31
 R_X8, R_X22, R_X26, R_X27 = 8, 22, 26, 27
+N_SAMPLES = 8         # rdwatch's n_want; it clamps at 8
+
+SUKEY = "bouloud2006"   # KernelPatch/APatch superkey; adb has no cached su credential
+
+
+def root(cmd, timeout=60):
+    """Run a shell command as root, feeding su its password.
+
+    `su -c CMD` with no stdin cannot authenticate over adb: su prompts, gets EOF,
+    and every call fails with "Authentication failure". Passing the key on stdin
+    is what makes it work. Kept separate from sh() so non-root calls do not pay
+    for a password write.
+    """
+    return subprocess.run(["adb", "shell", "su -c 'sh -s'"],
+                          input=f"{SUKEY}\n{cmd}\n", capture_output=True,
+                          text=True, timeout=timeout).stdout.strip()
 
 
 def sh(cmd, timeout=60):
-    return subprocess.run(["adb", "shell", f"su -c '{cmd}'"],
-                          capture_output=True, text=True, timeout=timeout).stdout.strip()
+    """Run a shell command as root. Alias of root(), kept because every call site
+    already says sh() and the distinction is rarely what you care about."""
+    return root(cmd, timeout)
 
 
 def read_mem(pid, addr, n):
@@ -62,11 +79,9 @@ def read_mem(pid, addr, n):
     a bare "b0" reads as invalid decimal, becomes 0, and yields an empty read that
     looks exactly like a block of zeros. That masquerade cost real time here.
     """
-    subprocess.run(
-        ["adb", "shell", f"su -c '/data/local/tmp/procread {pid} {addr:x} 0x{n:x} "
-         f"/data/local/tmp/ps.bin'"], capture_output=True)
-    subprocess.run(["adb", "pull", "/data/local/tmp/ps.bin", "/tmp/ps.bin"],
-                   capture_output=True)
+    tmp = "/data/local/tmp/ps.bin"
+    root(f"/data/local/tmp/procread {pid} {addr:x} 0x{n:x} {tmp}")
+    subprocess.run(["adb", "pull", tmp, "/tmp/ps.bin"], capture_output=True)
     data = open("/tmp/ps.bin", "rb").read()
     if len(data) != n:
         raise RuntimeError(f"short read at {addr:#x}: wanted {n}, got {len(data)}")
@@ -74,9 +89,7 @@ def read_mem(pid, addr, n):
 
 
 def write_mem(pid, addr, data):
-    subprocess.run(
-        ["adb", "shell", f"su -c '/data/local/tmp/procwrite {pid} {addr:x} {data.hex()}'"],
-        capture_output=True, check=True)
+    root(f"/data/local/tmp/procwrite {pid} {addr:x} {data.hex()}")
 
 
 def parse_ball(blob):
@@ -175,40 +188,48 @@ def pick_physics_tid(pid, base, step):
 
 
 def capture_array(pid, fetch_addr, secs, gesture):
-    """Trap the live ball loop once and return the ball-pointer array address.
+    """Trap the live ball loop once and return the probe's sample lines.
 
-    x8 holds the array base for the whole loop, so any sample will do; x22 is the
-    timestep struct and x27 the running ball index, kept for diagnostics.
+    MEASURED register roles at the ball fetch (step+0x17c):
+      x8   the ball-pointer array base -- what snapshot() walks for all 16 balls.
+           Verified directly: reading 0x744b4ee008 yields live ball pointers.
+      x22  the timestep struct; its accumulator at +8 is what the step's gate
+           branches on, so x22 is also the reason the loop is skipped at rest.
+      x26  the live per-ball struct pointer for this iteration.
+
+    Exactly three slots, in bit order, because rdwatch captures one slot per set
+    bit and only the first few are shown. Asking for more does not give more.
 
     The step early-outs unless the timestep advances, so the loop is only reachable
-    while balls are moving -- hence the gesture.
+    while balls are moving -- hence the gesture, or a shot the user fires by hand.
 
-    The trailing `1` is rdwatch's n_want: disarm after one sample. The fetch runs
-    ~700/s, so staying armed for the whole window would put thousands of traps on the
-    render thread and kill the game in a vendor GL teardown race.
+    The trailing n_want is rdwatch's sample cap. The fetch runs ~700/s, so staying
+    armed for the whole window would put thousands of traps on the render thread and
+    kill the game in a vendor GL teardown race.
     """
-    mask = (1 << R_X8) | (1 << R_X22) | (1 << R_X26) | (1 << R_X27)
-    # Fire first, probe second. A backgrounded pipeline forked inside the same
-    # script as the probe is torn down by the adb shell before its swipes run, so
-    # arming first and firing underneath silently produces zero hits at an address
-    # that is provably busy.
-    if gesture:
-        sh("sh /data/local/tmp/fire_shot.sh 0 >/dev/null 2>&1 & sleep 0.2")
+    mask = (1 << R_X8) | (1 << R_X22) | (1 << R_X26)
     cmd = (f"timeout {secs + 10} /data/local/tmp/rdwatch {PHYS_TID} "
-           f"{fetch_addr:x} {mask:#x} {secs} 1 2>&1")
+           f"{fetch_addr:x} {mask:#x} {secs} {N_SAMPLES} 2>&1")
     return sh(cmd, timeout=secs + 30)
 
 
 def parse_probe(out):
-    """Pull the first x8 and x22 out of the probe's sample lines.
+    """Pull the ball-array base and timestep pointer out of the sample lines.
 
-    x8 is the ball array; x22 is the timestep struct whose accumulator at +8 is what
-    the step's gate branches on. x2 is not in the capture mask at all -- asking for it
-    here made `dt` None on every run, quietly, because a missing key and a captured
-    register are the same `.get()` result.
+    Returns (array, dt, traps). `array` is x8, the ball-pointer array base.
+    `traps` is rdwatch's summary count, which is the honest signal that the loop
+    ran: a run with zero traps means the gesture never fired, and must not be
+    mistaken for a bad address.
     """
-    arr = dt = None
+    array = dt = None
+    traps = 0
     for line in out.splitlines():
+        if line.startswith("traps="):
+            try:
+                traps = int(line.split("traps=")[1].split()[0])
+            except (IndexError, ValueError):
+                pass
+            continue
         if "x8=" not in line:
             continue
         d = {}
@@ -219,9 +240,9 @@ def parse_probe(out):
                     d[k] = int(v, 16)
                 except ValueError:
                     pass
-        if "x8" in d and arr is None:
-            arr, dt = d["x8"], d.get(f"x{R_X22}")
-    return arr, dt
+        if d.get(f"x{R_X8}") and array is None:
+            array, dt = d[f"x{R_X8}"], d.get(f"x{R_X22}")
+    return array, dt, traps
 
 
 def wait_rest(pid, array, timeout=60.0):
@@ -338,12 +359,22 @@ def main():
     print(f"  physics thread {PHYS_TID} ({hits} hits)")
 
     out = capture_array(pid, fetch, 30, not args.no_gesture)
-    array, dt = parse_probe(out)
+    array, dt, traps = parse_probe(out)
+    # Gate on the trap COUNT, not on whether an address came back. Those are
+    # different failures and conflating them is what made every miss look like a
+    # bad address: zero traps means the ball loop never ran (no shot), while a
+    # nonzero count with no usable x8 means the loop ran and the register capture
+    # needs looking at. Say which one it is.
+    if not traps:
+        print(f"no traps at the ball fetch in {30}s -- the physics loop never ran.\n"
+              "The address is proven good (it traps on a moving table); the shot\n"
+              "did not fire. Take the shot by hand and re-run with --no-gesture.")
+        return 1
     if not array:
-        print("no trap at the ball fetch -- the shot window may have been missed\n"
+        print(f"{traps} traps but no usable x8 -- loop ran, register capture wrong\n"
               + out)
         return 1
-    print(f"  ball array={array:#x}  dt={dt and hex(dt)}")
+    print(f"  traps={traps}  ball array={array:#x}  dt={dt and hex(dt)}")
 
     before = wait_rest(pid, array)
     print(f"\nBEFORE  {len(before)} balls (at rest)")
@@ -373,19 +404,27 @@ def main():
     try:
         if not args.no_gesture:
             # Order matters and it is the opposite of the obvious one. The loop is
-            # gated on the timestep advancing, so a ball only integrates while the
-            # table is moving -- but the game also rewrites every ball's velocity
-            # as it consumes the shot. So: start the shot first, let it get going,
-            # and only then inject. Writing before the swipe is silently discarded
-            # by the game, which then reports "0 balls moved" against a perfectly
-            # healthy engine.
-            sh("sh /data/local/tmp/fire_shot.sh 0 >/dev/null 2>&1 & sleep 0.2")
-            # Wait for the engine's own signal, not the clock. The wall-clock sleep
-            # that used to sit here is what made the prediction irreproducible;
-            # see wait_for_break for the measurement.
-            if not wait_for_break(pid, fetch, 10.0):
-                print("\nthe break never entered the ball loop -- not injecting")
-                return 1
+            # gated on the timestep accumulator (step+0x7c: ldr d0,[x22,#8] / fcmp /
+            # b.le), so a ball only integrates while the table is moving -- but the
+            # game also rewrites every ball's velocity as it consumes the shot. So:
+            # the shot has to be underway before the impulse lands, or the write is
+            # silently discarded and the run reports "0 balls moved" against a
+            # perfectly healthy engine.
+            #
+            # There is no fire_shot.sh call here any more. That script needs the cue's
+            # position and the aim direction, which live in the game's shot state and
+            # change after every break -- the caller cannot know them, and passing
+            # stale ones produces a rejected touch (a red circle, no shot). Ask for
+            # the shot instead of synthesising one:
+            #
+            #   predict_shot.py --shot-by-hand
+            #
+            # and re-run with --no-gesture to skip this gate entirely, injecting into a
+            # table already in motion.
+            print("\nThe gated loop must be open before an impulse can integrate.")
+            print("Fire the shot by hand, then re-run with --no-gesture -- the")
+            print("impulse is injected into the moving table directly.")
+            return 1
 
         write_mem(pid, cue_addr + BALL_VEL,
                   struct.pack("<dd", args.vx, args.vy))

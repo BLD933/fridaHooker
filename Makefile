@@ -107,7 +107,14 @@ procread_arm64: tools/procread.c
 procread: procread_arm64
 	cp $@ /data/local/tmp/procread 2>/dev/null || true
 
-arm64_bins: procwrite_arm64 procread_arm64
+# The hardware-breakpoint probe. Kept in the build because it was missing from
+# it: out-of-tree rebuilds drifted and its 4th argument silently changed meaning.
+rdwatch_arm64: rdwatch.c
+	${ANDROID_CC} -O2 -Wall -o $@ $<
+rdwatch: rdwatch_arm64
+	cp $@ /data/local/tmp/rdwatch 2>/dev/null || true
+
+arm64_bins: procwrite_arm64 procread_arm64 rdwatch_arm64
 else
 arm64_bins:
 	@echo "[!] NDK not found at $(NDK_BIN) — skipping arm64 userspace binaries"
@@ -115,7 +122,7 @@ arm64_bins:
 endif
 
 clean:
-	rm -f *.o *.kpm test_target kfrida_cli test_target_arm64 kfrida_cli_arm64 procwrite_arm64 procread_arm64
+	rm -f *.o *.kpm test_target kfrida_cli test_target_arm64 kfrida_cli_arm64 procwrite_arm64 procread_arm64 rdwatch_arm64
 
 .PHONY: all clean arm64_bins
 

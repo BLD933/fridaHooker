@@ -184,18 +184,24 @@ The ball fetch runs ~700 times a second, so a probe left armed for a long window
 put thousands of traps on MCRenderer — which is also the game's render thread. The
 assumption was that starving it that way delayed GL teardown past the driver's destroy.
 
-**That was wrong, and the measurement says so.** `rdwatch` was assumed to sit armed for
-its whole window, but it exits as soon as it has 8 samples, so a probe was never armed
-longer than ~0.2 s:
+**That was wrong, and two separate mistakes produced the claim.** First, `rdwatch`
+exits as soon as it has `n_want` samples, so a probe was never armed longer than ~0.2 s:
 
 | form | traps per probe | wall time | hit |
 |------|-----------------|-----------|-----|
 | armed-for-window | 192, 144 (mean 112) | 0.18 s | yes |
 | `n_want=1` | 160, 160 | 0.20 s | yes |
 
-No meaningful difference, and nothing like a trap storm. The `n_want` argument and the
-50 ms poll interval are kept — strictly less work, and a tighter injection point — but
-they are **not** the fix for this crash, and the crash is not solved.
+Second — and this is the one that made the whole diagnosis pointless — **`max_secs` was a
+poll count, not seconds.** `rdwatch` polls at `POLLS_PER_SEC = 20`, and the bound was
+computed as `maxs * POLLS_PER_SEC`, so the argument that had been read as "8 seconds"
+was 160 seconds. Every "armed for the whole window" run in this table was in fact a
+~0.2 s probe. The trap-storm hypothesis was never under test at all: there was no
+storm, no long arming, and no render-thread starvation to explain.
+
+The `n_want` argument and the 50 ms poll interval are kept — strictly less work, and a
+tighter injection point — but they are **not** the fix for this crash, and the crash is
+not solved.
 
 The game did abort on MCRenderer at 19:36:39:
 
@@ -224,11 +230,36 @@ does not mean the shot failed** — measured on a healthy process, a probe that 
 probe simply was not armed when the loop ran.
 
 `fire_shot.sh` waits **2 s** charging the power bar before the flick, and callers open the
-probe after a 0.2 s sleep, so the probe is armed long before the shot — which is correct
-in principle and yet still misses. The open question is why the arming does not take
-effect for the whole 10 s window it nominally has. Until that is answered, "the break
-never entered the loop" must be read as "the probe did not observe it", never as "the
-game did not run the loop".
+probe after a 0.2 s sleep, so the probe is armed long before the shot. With `max_secs`
+really meaning seconds this is finally testable rather than merely plausible; a miss is
+now a miss because the loop did not run, and the gate below is why that can happen while
+the table is plainly alive.
+
+## The gate, exactly
+
+The whole reason the loop is reachable only mid-shot is three instructions, at
+`step+0x7c`:
+
+```
+0x74c7ebae48  movi  d8, #0            ; d8 = 0 on the null-x0 path
+0x74c7ebae50  ldr   d0, [x22, #8]     ; accumulator
+0x74c7ebae54  fcmp  d0, d8
+0x74c7ebae58  b.le  #0x74c7ebb678     ; <= 0 skips the entire body
+```
+
+`x22` is the timestep struct and `+8` its accumulator, so **the body runs only while the
+accumulator is positive**. `d8` is loaded from a stack local at `+0x40` on the other path
+(`ldr d8, [sp, #0x40]`), which is zeroed for the same comparison — so this is a signed
+`<= 0` test against a threshold that is 0 in practice.
+
+This settles the question `traps=0` keeps raising. The accumulator is a *time budget*, not
+a clock reading: sampled a second apart on an idle table it moves (0.000229 → 0.004797 →
+0.002662), so it is never literally zero — but it is also never large enough to keep the
+body entered, because the game drains it every frame it runs the step. **"0 traps" means
+the budget was drained, which is the normal resting state. It is not evidence of a bad
+address, and it must never be reported as one.** The probe's own `traps=` count is the
+only honest signal, and `predict_shot.py` gates on that count rather than on whether an
+address came back — conflating the two is what made every miss read as an address bug.
 
 The crash also invalidates one earlier result: the 2/6 hit rate in `armfirst.py` was
 measured against pid 19763, which aborted at 19:36:39 partway through. Those probes are
@@ -306,6 +337,49 @@ collision is seeded by frame timing: the balls that agreed are the ones the cue 
 reached, and everything downstream of the first collision split because the cue met a
 different ball. Gating the injection on the engine's own loop entry (Trap #7's
 `n_want=1`) replaces the clock with a position the engine defines.
+
+## Ball pointer array: capturing x8 at the fetch
+
+To snapshot the rack you need the **array of 16 ball pointers**, not a single ball. That
+array is `x8` at the fetch, and it is captured rather than recomputed:
+
+```
+mask 0x4400100 = (1<<8)|(1<<22)|(1<<26)      ->  slot order: x8 x22 x26
+  ip=0x74c7ebaf50 x8=0x748ea32880 x22=0x74f25d7068 x26=0x753be1ab30
+  ip=0x74c7ebaf50 x8=0x748ea32880 x22=0x74f25d7068 x26=0
+traps=160
+```
+
+Roles, measured: **x8** is the ball-pointer array base (reading it yields 16 live ball
+pointers, and `snapshot()` decodes 16/16 at `halfw=136.0`, `r=3.800`); **x22** is the
+timestep struct whose `+8` accumulator is the gate; **x26** is the live per-ball struct
+for this iteration, and goes to 0 as the loop terminates.
+
+**Build the mask arithmetically, never by hand.** `(1<<8)|(1<<22)|(1<<26)` is `0x4400100`.
+A hand-written `0x4040004` is bits 2, 18 and 26 — and `rdwatch` does exactly what it is
+told, so it dutifully reported `slot order: x2 x18 x26`, returned `traps=128`, and
+captured no x8 at all. There is no hidden 3-register cap: `nslot` is `popcnt(regs)`, so
+asking for more slots than bits set is how that mistake hid. **Always read back the
+`slot order:` line** — it is printed before any sample and it is the only thing standing
+between a wrong mask and a silently empty result.
+
+The array is only capturable mid-shot, because the gate above is shut at rest. That is
+the whole reason `capture_array` exists as a separate step from `snapshot()`.
+
+## Root access over adb
+
+There is no cached `su` credential for the adb shell, so **every root command must feed
+the superkey on stdin**:
+
+```sh
+adb shell "su -c 'sh -s'" <<< "$SUKEY"     # or: input=f"{key}\n{cmd}\n" from python
+```
+
+`su -c CMD` with no stdin cannot authenticate: su prompts, gets EOF, and returns
+`su: Authentication failure` — for *every* call, which looks like a broken probe rather
+than an auth failure. `predict_shot.py` centralises this in `root()`; `enter_table.sh`
+collapses its nine root commands into one shell for the same reason (one authentication,
+whole script from stdin).
 
 ## Ball pointer
 
