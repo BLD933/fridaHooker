@@ -218,9 +218,17 @@ What the same measurement does establish is the real shape of the intermittent f
 - a **miss** returns in ~0.63 s — 10 polls at the 50 ms interval, i.e. `rdwatch`
   exhausting its loop, *not* the 10 s timeout.
 
-So on a miss the gated loop genuinely never ran for the length of the probe: the gesture
-did not produce a moving table. That points at the shot not being *accepted* — turn state,
-cue ball in hand, menu focus — rather than at anything about the probe.
+So on a miss the gated loop genuinely never ran for the length of the probe. But **a miss
+does not mean the shot failed** — measured on a healthy process, a probe that reported
+`fired=False` was followed by `moving=8 changed=yes`: the table was very much alive. The
+probe simply was not armed when the loop ran.
+
+`fire_shot.sh` waits **2 s** charging the power bar before the flick, and callers open the
+probe after a 0.2 s sleep, so the probe is armed long before the shot — which is correct
+in principle and yet still misses. The open question is why the arming does not take
+effect for the whole 10 s window it nominally has. Until that is answered, "the break
+never entered the loop" must be read as "the probe did not observe it", never as "the
+game did not run the loop".
 
 The crash also invalidates one earlier result: the 2/6 hit rate in `armfirst.py` was
 measured against pid 19763, which aborted at 19:36:39 partway through. Those probes are
