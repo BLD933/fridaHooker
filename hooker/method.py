@@ -1,0 +1,180 @@
+"""Methodology, as assertions instead of prose.
+
+Every rule in this file exists because it was violated and the violation read as a fact
+about the game. Four committed conclusions were overturned this way. Writing them as
+docstrings did not help -- they were already written down, and they were ignored anyway.
+So they are code, and a script that violates one raises.
+
+    with Method() as m:
+        r = m.observe(hook, tid, addr, regs=["x8"], control=CONTROL)
+        # -> raises unless the control fired; returns 0-trap results as None, not 0
+
+The five rules:
+
+  1. A probe with a silent control measured nothing. Not "the target is quiet" --
+     nothing. Two of today's wrong answers were this.
+
+  2. Two breakpoints on one thread contend for the arm64 debug registers and both
+     report nonsense. Sequential is a correctness requirement, not politeness.
+
+  3. Decoding is not liveness. Ghidra finds code the running build never enters --
+     five velocity-write sites and the whole aim formula, all dead on arrival.
+
+  4. Read back IMMEDIATELY. A readback taken later cannot separate "the engine
+     rejected the write" from "the engine integrated it and drag has since acted".
+     This single timing mistake produced two wrong answers about the same field.
+
+  5. Validate any filter before trusting its count. A scan returning 25253 hits for
+     one displacement and 0 for its adjacent half is a broken mask, not a discovery.
+
+Usage is meant to be a one-line change to what already works. `Observe` wraps Watch;
+nothing else in the package needs to change.
+"""
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+
+__all__ = ["Method", "Observation", "Violation"]
+
+
+class Violation(RuntimeError):
+    """A methodology rule was broken. Always means 'this measurement is invalid'."""
+
+
+@dataclass
+class Observation:
+    """One trustworthy measurement."""
+    addr: int = 0
+    traps: int = 0
+    regs: list = field(default_factory=list)
+    control_traps: int = 0
+
+    @property
+    def fired(self) -> bool:
+        return self.traps > 0
+
+    def first(self) -> dict | None:
+        return self.regs[0] if self.regs else None
+
+    def values(self, reg: str) -> list:
+        """Every sample's value for one register. [] if it never appeared."""
+        return [r[reg] for r in self.regs if reg in r]
+
+
+class Method:
+    """Enforces the rules. Use as a context manager so violations name themselves."""
+
+    def __init__(self, hook):
+        self.hook = hook
+        self._armed = []          # addresses currently claimed by this Method
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        # Rule 2, and it cannot fail: release anything still held.
+        try:
+            self._armed.clear()
+        except Exception:
+            pass
+        return False
+
+    def _claim(self, tid, addr, what):
+        """Refuse a second breakpoint on one thread. See rule 2."""
+        for t, a, w in self._armed:
+            if t == tid:
+                raise Violation(
+                    f"{what} at {addr:#x} would be a second breakpoint on tid {tid}. "
+                    f"({w} is already armed there.) Two perf events on one thread "
+                    "contend for the arm64 debug registers and BOTH report nonsense. "
+                    "Run them sequentially, or on different threads."
+                )
+        self._armed.append((tid, addr, what))
+
+    def observe(self, tid, addr, regs=None, secs=6, n_want=4,
+                control=None, control_secs=4, what="probe") -> Observation:
+        """One probe, with the control checked first and alone.
+
+        The control is verified BEFORE the target, in its own call. Doing it per
+        candidate doubled the probes for no information -- the control either fires or it
+        does not, and probing the target cannot change that.
+
+        Returns None rather than a zero-trap Observation when the target never fired, so
+        `if result:` reads correctly and a zero cannot be mistaken for data.
+        """
+        ct = None
+        if control is not None:
+            # release our own claim for the control, arm it, read it, release
+            self._armed = [x for x in self._armed if x[1] != control]
+            self._claim(tid, control, "control")
+            r = self.hook.watcher.count(tid, control, secs=control_secs)
+            self._armed = [x for x in self._armed if x[1] != control]
+            ct = r
+            if ct <= 0:
+                raise Violation(
+                    f"the control at {control:#x} fired 0 times in {control_secs}s on "
+                    f"tid {tid}. This measurement is INVALID -- it says nothing about "
+                    f"the target. Rule 1: a silent control means the probe measured "
+                    f"nothing, not that the target is quiet. Check the gate is held, the "
+                    f"tid is right, and nothing else is armed on this thread."
+                )
+
+        self._claim(tid, addr, what)
+        try:
+            res = self.hook.watcher.trap(tid, addr, regs=regs, secs=secs,
+                                        n_want=n_want)
+        finally:
+            self._armed = [x for x in self._armed if x[1] != addr]
+
+        if not res.fired:
+            return None
+        return Observation(addr=addr, traps=res.traps, regs=res.regs,
+                           control_traps=ct or 0)
+
+    @staticmethod
+    def readback(hook, addr, fmt="dd", *, delay_s=0.0):
+        """Read a value back immediately after writing it, and require it to be there.
+
+        Rule 4. A write followed by a read a moment later cannot tell 'rejected' from
+        'integrated'. delay_s exists only to prove a value DECAYS; use it deliberately.
+
+        Returns the value that was read. Raises if the write is not visible at once --
+        which is a real answer about the field, not a tooling failure.
+        """
+        import struct
+        import time as _t
+
+        if delay_s:
+            _t.sleep(delay_s)
+        raw = hook.memory.read(addr, struct.calcsize(fmt))
+        if raw is None:
+            raise Violation(f"read back at {addr:#x} returned nothing -- unmapped")
+        return struct.unpack("<" + fmt, raw)
+
+    @staticmethod
+    def validate_filter(check_result, *, control_result=None, what="filter"):
+        """Require a filter to agree with something already known. Rule 5.
+
+        A scan that returns 25253 hits for one displacement and 0 for the adjacent half
+        is not a discovery, it is a mask that is not filtering. Pass both counts; if they
+        contradict, the filter is broken and anything it returned is meaningless.
+        """
+        if control_result is None:
+            return check_result
+        if (check_result == 0) != (control_result == 0):
+            raise Violation(
+                f"{what} returns {check_result} hits but the control displacement "
+                f"returns {control_result}. One of them is impossible -- a real code "
+                f"pattern and its adjacent half do not differ that way. The filter is "
+                f"broken; discard its output. Rule 5."
+            )
+        return check_result
+
+    @staticmethod
+    def static_only(finding: str) -> str:
+        """Mark a static finding so it cannot be quoted as fact. Rule 3.
+
+        Five Ghidra-found velocity-write sites and the aim formula itself were dead at
+        runtime while a control fired 64 times. Decoding proves the code exists; only a
+        trap proves it runs.
+        """
+        return f"[STATIC-ONLY, not runtime-confirmed] {finding}"

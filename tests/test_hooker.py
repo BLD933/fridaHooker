@@ -315,3 +315,133 @@ class _Reader:
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+# ---------------------------------------------------------------------------
+# Method: the rules as assertions
+# ---------------------------------------------------------------------------
+import pytest
+
+from hooker import Method, Observation, Violation
+
+
+class _W:
+    """Stands in for Watch; counts are scripted per address."""
+    def __init__(self, counts, samples=None):
+        self.counts = counts
+        self.samples = samples or {}
+        self.calls = []
+
+    def count(self, tid, addr, secs=4, **kw):
+        self.calls.append(("count", tid, addr))
+        return self.counts.get(addr, 0)
+
+    def trap(self, tid, addr, regs=None, secs=6, n_want=4, **kw):
+        self.calls.append(("trap", tid, addr))
+        n = self.counts.get(addr, 0)
+        return type("R", (), {
+            "traps": n, "regs": self.samples.get(addr, []),
+            "fired": n > 0, "first": (self.samples.get(addr, [None])[0]),
+        })()
+
+
+class _M:
+    def __init__(self, w):
+        self.watcher = w
+        self.memory = None
+
+
+def test_silent_control_is_rejected_not_reported_as_zero():
+    """Rule 1. The control firing 0 means the measurement is invalid."""
+    m = Method(_M(_W({0xAAA: 5, 0xBBB: 0})))          # target 5, control 0
+    with pytest.raises(Violation) as e:
+        m.observe("1", 0xAAA, control=0xBBB)
+    assert "INVALID" in str(e.value)
+    assert "measured nothing" in str(e.value)
+
+
+def test_second_breakpoint_on_one_thread_is_refused():
+    """Rule 2. Contention on the debug registers silently corrupts both results."""
+    m = Method(_M(_W({0xAAA: 5, 0xBBB: 5})))
+    m._claim("1", 0xAAA, "first")
+    with pytest.raises(Violation) as e:
+        m._claim("1", 0xBBB, "second")
+    assert "contend" in str(e.value)
+
+
+def test_same_address_on_different_threads_is_allowed():
+    m = Method(_M(_W({0xAAA: 5})))
+    m._claim("1", 0xAAA, "on tid 1")
+    m._claim("2", 0xAAA, "on tid 2")                  # must not raise
+    assert len(m._armed) == 2
+
+
+def test_zero_trap_target_returns_none_not_a_zero():
+    """A zero must not be mistakable for data. `if result:` has to be correct."""
+    m = Method(_M(_W({0xC71: 9, 0xDEA: 0})))
+    with m:
+        obs = m.observe("1", 0xDEA, control=0xC71)
+    assert obs is None
+    assert not obs                                  # falsy, and not an Observation
+
+
+def test_fired_target_reports_traps_and_registers():
+    w = _W({0xC71: 9, 0xAAA: 4}, samples={0xAAA: [{"x1": 7}, {"x1": 9}]})
+    m = Method(_M(w))
+    with m:
+        obs = m.observe("1", 0xAAA, regs=["x1"], control=0xC71)
+    assert obs.fired and obs.traps == 4
+    assert obs.values("x1") == [7, 9]
+
+
+def test_claim_is_released_after_observe():
+    """Leaving a claim behind would make the next probe look like contention."""
+    m = Method(_M(_W({0xC71: 9, 0xAAA: 4})))
+    with m:
+        m.observe("1", 0xAAA, control=0xC71)
+        assert m._armed == []                        # both released
+        m.observe("1", 0xAAA, control=0xC71)        # same tid again, must work
+
+
+def test_control_is_checked_before_the_target_and_only_once():
+    """Checking the control per candidate doubled probes for no extra information."""
+    w = _W({0xC71: 9, 0xAAA: 4})
+    m = Method(_M(w))
+    with m:
+        m.observe("1", 0xAAA, control=0xC71)
+    # call tuples are (kind, tid, addr); the control's address is index 2.
+    assert [c[2] for c in w.calls].count(0xC71) == 1
+
+
+def test_filter_contradiction_is_rejected():
+    """Rule 5. A pattern and its adjacent half do not differ as 25253 vs 0."""
+    # The contradiction we actually hit: +0x20 returned 25253, its adjacent half
+    # +0x28 returned 0. One non-zero, one zero, same encoding -- impossible, so the
+    # filter is broken and everything it returned is meaningless.
+    with pytest.raises(Violation) as e:
+        Method.validate_filter(25253, control_result=0, what="imm12 scan")
+    assert "broken" in str(e.value)
+    with pytest.raises(Violation):
+        Method.validate_filter(0, control_result=25253, what="imm12 scan")
+
+
+def test_filter_agreement_passes_through():
+    assert Method.validate_filter(7, control_result=9) == 7
+    assert Method.validate_filter(0, control_result=0) == 0
+
+
+def test_static_findings_are_marked():
+    """Rule 3. Two Ghidra finds were dead at runtime with a healthy control."""
+    s = Method.static_only("aim formula at 0x7888D06720")
+    assert s.startswith("[STATIC-ONLY")
+    assert "0x7888D06720" in s
+
+
+def test_exit_clears_claims_even_on_exception():
+    m = Method(_M(_W({})))
+    m._claim("1", 0xAAA, "x")
+    try:
+        with m:
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+    assert m._armed == []

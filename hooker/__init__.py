@@ -22,6 +22,13 @@ For the 8 Ball Pool target:
     with PhysicsGate(hook) as g:
         g.cue()
 
+To measure something honestly:
+
+    from hooker import Method
+    with Method(hook) as m:
+        obs = m.observe(hook.tid, addr, regs=["x8"], control=CONTROL)
+        # raises if the control is silent; returns None rather than a misleading 0
+
 The primitives wrap predict_shot.py and four device-side tools; they are not
 reimplemented here.
 """
@@ -29,8 +36,10 @@ from .device import Device
 from .gate import Gate
 from .hook import Hook
 from .memory import Memory
+from .method import Method, Observation, Violation
 from .watch import Watch, WatchResult, mask_for
 
 __all__ = [
     "Hook", "Device", "Memory", "Watch", "WatchResult", "Gate", "mask_for",
+    "Method", "Observation", "Violation",
 ]
