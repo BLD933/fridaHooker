@@ -127,14 +127,22 @@ class PhysicsGate(Gate):
         return sorted(rest, key=lambda b: b["id"])
 
     def __exit__(self, *exc):
-        if self._gold:
-            self.hook.memory.restore(self._gold)
-        if self._dt is not None:
-            try:
+        # Stop the holder FIRST. Restoring 16 balls is 16 adb round-trips -- several
+        # seconds -- and every one of them runs with the gate still held, so the engine
+        # is simulating a table that is half-restored underneath it. Dropping the gate
+        # closes that window; balls are inert data when nothing is simulating.
+        #
+        # The flip side, and the reason the flag byte goes back LAST: restoring it while
+        # a holder is still alive just gets overwritten by the next write.
+        self.hook.device.stop_holdbyte()
+        try:
+            if self._gold:
+                self.hook.memory.restore(self._gold)
+            if self._dt is not None:
                 self.hook.memory.device.write_mem(
                     self.hook.pid, self.addr + 8, self._dt)
-            except Exception:
-                pass
+        except Exception:
+            pass
         Gate.__exit__(self, *exc)
 
     def verify_restored(self) -> tuple:

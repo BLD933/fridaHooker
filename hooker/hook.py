@@ -181,13 +181,16 @@ class Hook:
         tid = self.tid
         if not tid:
             raise RuntimeError("hook.tid is unset; set it or pass one via self.tid first")
+
+        # Verify the control ONCE. Doing it per candidate doubled the probes for no
+        # extra information: the control either fires or it does not, and nothing about
+        # probing a candidate changes that.
         if control is not None:
             self.watcher.liveness(tid, [control], secs=secs, control=control)
+
         out = []
         for c in candidates:
-            n = self.watcher.count(tid, c, secs=secs,
-                                   control=control) if control else \
-                self.watcher.count(tid, c, secs=secs)
+            n = self.watcher.count(tid, c, secs=secs)
             if n > 0:
                 out.append((c, n))
         return out

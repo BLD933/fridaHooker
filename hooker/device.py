@@ -7,6 +7,7 @@ The primitives are NOT reimplemented here -- they are wrapped from predict_shot.
 is where they are already proven. Reimplementation is what produced four wrong arm64
 encodings and a duplicate of every loop in this project.
 """
+import atexit
 import os
 import subprocess
 
@@ -136,11 +137,45 @@ class Device:
 
         procwrite cannot do this job. It forks and execs per write and the engine resets
         the flag at ~700 Hz, so it lands roughly one write in five.
+
+        Registers an atexit hook the first time, so a script that dies mid-gate does not
+        leave a holder rewriting a live game's memory until its alarm fires.
         """
-        cmd = (f"/data/local/tmp/holdbyte {pid} {addr:X} {value:02X} {secs}")
+        cmd = f"/data/local/tmp/holdbyte {pid} {addr:X} {value:02X} {secs}"
         if background:
+            self._arm_cleanup()
             return self.sh(f"nohup {cmd} >/dev/null 2>&1 &")
         return self.sh(cmd)
+
+    def _arm_cleanup(self) -> None:
+        """Make sure an orphaned holder is killed when this process exits.
+
+        Not decorative: a SIGKILLed or crashed run skipped __exit__ repeatedly and left
+        holdbyte rewriting a live process. The device-side alarm is the backstop, but it
+        is the wrong backstop -- the gate stays up for the whole of it.
+        """
+        if getattr(self, "_cleanup_armed", False):
+            return
+        self._cleanup_armed = True
+
+        def _cleanup():
+            try:
+                self.sh("pkill -9 -f holdbyte")
+            except Exception:
+                pass
+
+        atexit.register(_cleanup)
+        try:                       # signals we can catch; SIGKILL we cannot
+            import signal
+
+            def _on_signal(signum, frame):
+                _cleanup()
+                os._exit(1)
+
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                signal.signal(sig, _on_signal)
+        except Exception:
+            pass
 
     def stop_holdbyte(self) -> None:
         """Kill any holder, orphaned or not."""
