@@ -1,0 +1,179 @@
+"""Device: adb/su execution, memory access, and the device-side tools.
+
+Lowest layer. Everything else in this package goes through a Device, so there is exactly
+one place that knows about adb, su, and the serial.
+
+The primitives are NOT reimplemented here -- they are wrapped from predict_shot.py, which
+is where they are already proven. Reimplementation is what produced four wrong arm64
+encodings and a duplicate of every loop in this project.
+"""
+import os
+import subprocess
+
+import predict_shot as P
+
+
+class Device:
+    """One attached Android device, reachable as root.
+
+    Two devices can be attached at once, and bare `adb` then fails with "more than one
+    device" -- which surfaces as an empty pid and looks like the target not running. So
+    the serial is always explicit: ADB_DEV from the environment, or the constructor.
+    """
+
+    def __init__(self, serial: str | None = None, sukey: str | None = None):
+        self.serial = serial or os.environ.get("ADB_DEV", "")
+        self.sukey = sukey or P.SUKEY
+        self._adb = ["adb", "-s", self.serial] if self.serial else ["adb"]
+
+    # ---------------------------------------------------------------- shell
+
+    def sh(self, cmd: str, timeout: int = 60) -> str:
+        """Run a shell command as root on the device.
+
+        `su -c CMD` with no stdin cannot authenticate over adb: su prompts, gets EOF and
+        fails with "Authentication failure". The key goes on stdin, which is the whole
+        reason this is a function rather than a subprocess call at each site.
+        """
+        return subprocess.run(
+            self._adb + ["shell", "su -c 'sh -s'"],
+            input=f"{self.sukey}\n{cmd}\n",
+            capture_output=True, text=True, timeout=timeout).stdout.strip()
+
+    root = sh          # alias; every call site here says sh()
+
+    def pull(self, remote: str, local: str) -> None:
+        subprocess.run(self._adb + ["pull", remote, local], capture_output=True)
+
+    # ---------------------------------------------------------------- memory
+
+    def read_mem(self, pid, addr: int, n: int) -> bytes | None:
+        """Read n bytes. None means the address is not mapped.
+
+        None rather than an exception, deliberately: every caller here walks pointer
+        arrays where one dead slot is normal, and raising turned a dead slot into a lost
+        capture.
+        """
+        tmp = "/data/local/tmp/hooker_read.bin"
+        self.sh(f"/data/local/tmp/procread {pid} {addr:x} 0x{n:x} {tmp}")
+        subprocess.run(self._adb + ["pull", tmp, "/tmp/hooker_read.bin"],
+                       capture_output=True)
+        try:
+            data = open("/tmp/hooker_read.bin", "rb").read()
+        except OSError:
+            return None
+        return data if len(data) == n else None
+
+    def write_mem(self, pid, addr: int, data: bytes) -> None:
+        """Write bytes into the target.
+
+        A dict is rejected at the call. A restore path that raises on a type AFTER the
+        game has already been mutated is not a restore path -- that exact bug stranded the
+        cue ball at x=100.883 for a session.
+        """
+        if isinstance(data, dict):
+            raise TypeError(
+                f"write_mem got a dict at {addr:#x}. If this came from a snapshot, it is "
+                "the parsed element, not the bytes: pass element 1, not element 2.")
+        if not isinstance(data, (bytes, bytearray)):
+            raise TypeError(f"write_mem expects bytes at {addr:#x}, "
+                            f"got {type(data).__name__}")
+        self.sh(f"/data/local/tmp/procwrite {pid} {addr:x} {bytes(data).hex()}")
+
+    # ---------------------------------------------------------------- layout
+
+    def pid_of(self, package: str) -> str | None:
+        pids = self.sh(f"pidof {package}").split()
+        return pids[0] if pids else None
+
+    def engine_base(self, pid) -> int:
+        """The engine mapping's start address, from /proc/pid/maps."""
+        line = self.sh(f"grep VHx1KJM /proc/{pid}/maps | head -1")
+        return int(line.split("-")[0], 16)
+
+    def text_range(self, pid) -> tuple[int, int]:
+        """(start, end) of the engine's first executable mapping.
+
+        This is the slice Ghidra was given, and knowing its end is what makes an
+        address outside it suspicious rather than merely unlucky: the touch-input layer
+        begins above it, which is why a plausible-looking aim function was found in code
+        this build never executes.
+        """
+        best = None
+        for line in self.sh(f"grep VHx1KJM /proc/{pid}/maps").splitlines():
+            parts = line.split()
+            if "r-xp" not in parts[1]:
+                continue
+            a, b = (int(x, 16) for x in parts[0].split("-"))
+            if best is None or (b - a) > (best[1] - best[0]):
+                best = (a, b)
+        if best is None:
+            raise RuntimeError(f"no executable engine mapping in pid {pid}")
+        return best
+
+    def dump_text(self, pid, local: str = "/tmp/hooker_text.bin") -> str:
+        """Pull the engine's executable mapping to the host for offline scanning."""
+        lo, hi = self.text_range(pid)
+        self.sh(f"/data/local/tmp/procread {pid} {lo:x} 0x{hi - lo:x} "
+                f"/data/local/tmp/hooker_text.bin")
+        self.pull("/data/local/tmp/hooker_text.bin", local)
+        return local
+
+    # ------------------------------------------------------- device-side tools
+
+    def deploy(self, local: str, remote: str = None) -> str:
+        """Push a locally-built device tool and make it executable."""
+        remote = remote or f"/data/local/tmp/{os.path.basename(local)}"
+        subprocess.run(self._adb + ["push", local, remote], capture_output=True)
+        self.sh(f"chmod 755 {remote}")
+        return remote
+
+    def hold_byte(self, pid, addr: int, value: int, secs: int, background: bool = True):
+        """Start holdbyte, which rewrites one byte at ~460k writes/s.
+
+        SIGALRM-bounded on the device side, and that bound is not optional: an earlier
+        unbounded loop outlived its own timeout and drained a counter from 1e6 to 90860.
+
+        procwrite cannot do this job. It forks and execs per write and the engine resets
+        the flag at ~700 Hz, so it lands roughly one write in five.
+        """
+        cmd = (f"/data/local/tmp/holdbyte {pid} {addr:X} {value:02X} {secs}")
+        if background:
+            return self.sh(f"nohup {cmd} >/dev/null 2>&1 &")
+        return self.sh(cmd)
+
+    def stop_holdbyte(self) -> None:
+        """Kill any holder, orphaned or not."""
+        self.sh("pkill -9 -f holdbyte")
+
+    def probe(self, tid, addrs, secs: int = 6) -> dict:
+        """Trap-count several addresses in one device-side pass. {addr: traps}.
+
+        Sequential by necessity: two perf events on one thread contend for the arm64
+        debug registers and both report nonsense. That has produced two confidently
+        wrong answers, so there is no concurrent path here.
+        """
+        args = " ".join(hex(a) for a in addrs)
+        out = self.sh(f"sh /data/local/tmp/probesites.sh {tid} {secs} {args}",
+                      timeout=len(addrs) * (secs + 8) + 30)
+        got = {}
+        for line in out.splitlines():
+            p = line.split()
+            if len(p) == 4 and p[0] == "ADDR":
+                got[int(p[1], 16)] = int(p[3])
+        return got
+
+    def watch_changes(self, pid, addrs, watch_secs: int = 60,
+                      rec_secs: int = 3) -> str:
+        """Run shotwatch on the device and return its SNAP lines.
+
+        Device-side because adb polling cannot catch a shot: one pass over 16 balls is 16
+        round trips and a shot resolves in about two seconds, so the sampler is always
+        slower than the event. Two host-side attempts failed this way and both read as
+        "the shot never happened".
+        """
+        n = len(addrs)
+        args = " ".join(hex(a) for a in addrs)
+        self.sh(f"/data/local/tmp/shotwatch {pid} {n} {watch_secs} {rec_secs} {args} "
+                f"> /data/local/tmp/hooker_sw.out 2> /data/local/tmp/hooker_sw.err")
+        return self.sh("cat /data/local/tmp/hooker_sw.out 2>/dev/null")
