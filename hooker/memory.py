@@ -22,11 +22,29 @@ MAX_POS = 0x8000000000
 class Memory:
     def __init__(self, device: Device):
         self.device = device
+        # When set, every method below may be called without an explicit pid. A Memory
+        # bound to a live target stops threading `pid` through every line of a script,
+        # which is pure friction -- but it is bound, so `bind()` makes the target explicit
+        # once instead of implicit everywhere.
+        self.pid = None
+
+    def bind(self, pid) -> "Memory":
+        """Bind to a target process, so calls need no pid argument."""
+        self.pid = str(pid)
+        return self
+
+    def _pid(self, pid):
+        p = self.pid if pid is None else pid
+        if p is None:
+            raise RuntimeError(
+                "no target process: call hook.memory.bind(hook.pid), or pass pid= "
+                "explicitly to this call.")
+        return p
 
     # ------------------------------------------------------------------ read
 
     def read(self, pid, addr: int, n: int) -> bytes | None:
-        return self.device.read_mem(pid, addr, n)
+        return self.device.read_mem(self._pid(pid), addr, n)
 
     def read_int32(self, pid, addr: int) -> int | None:
         b = self.read(pid, addr, 4)
@@ -66,22 +84,22 @@ class Memory:
     # ----------------------------------------------------------------- write
 
     def write_int32(self, pid, addr: int, val: int) -> None:
-        self.device.write_mem(pid, addr, struct.pack("<i", val))
+        self.device.write_mem(self._pid(pid), addr, struct.pack("<i", val))
 
     def write_uint32(self, pid, addr: int, val: int) -> None:
-        self.device.write_mem(pid, addr, struct.pack("<I", val))
+        self.device.write_mem(self._pid(pid), addr, struct.pack("<I", val))
 
     def write_int64(self, pid, addr: int, val: int) -> None:
-        self.device.write_mem(pid, addr, struct.pack("<q", val))
+        self.device.write_mem(self._pid(pid), addr, struct.pack("<q", val))
 
     def write_float64(self, pid, addr: int, val: float) -> None:
-        self.device.write_mem(pid, addr, struct.pack("<d", val))
+        self.device.write_mem(self._pid(pid), addr, struct.pack("<d", val))
 
     def write_struct(self, pid, addr: int, fmt: str, *vals) -> None:
-        self.device.write_mem(pid, addr, struct.pack(fmt, *vals))
+        self.device.write_mem(self._pid(pid), addr, struct.pack(fmt, *vals))
 
     def write_byte(self, pid, addr: int, val: int) -> None:
-        self.device.write_mem(pid, addr, bytes([val & 0xFF]))
+        self.device.write_mem(self._pid(pid), addr, bytes([val & 0xFF]))
 
     def read_byte(self, pid, addr: int) -> int | None:
         b = self.read(pid, addr, 1)
@@ -127,7 +145,7 @@ class Memory:
         n = 0
         for a, blob in gold.items():
             try:
-                self.device.write_mem(pid, a, blob)
+                self.device.write_mem(self._pid(pid), a, blob)
                 n += 1
             except Exception:
                 pass

@@ -31,6 +31,11 @@ class Hook:
         self._base = None
         self.tid = None              # set by physics_gate, or supplied
 
+    def _bind_memory(self, pid) -> None:
+        """Bind Memory once the pid is known, so scripts need not thread it through."""
+        if self.memory.pid != str(pid):
+            self.memory.bind(pid)
+
     # ------------------------------------------------------------- identity
 
     @property
@@ -48,16 +53,19 @@ class Hook:
                     f"{self.package} is not running on {self.device.serial or 'the default'}. "
                     "If more than one device is attached, set ADB_DEV or pass serial.")
             self._pid = p
+            self._bind_memory(p)
         return self._pid
 
     def refresh(self) -> None:
         """Forget the cached pid and base -- call after the target restarts.
 
         Every address in this project is per-process, so a relaunch invalidates all of
-        them. A stale pid read as "the code never runs" more than once.
+        them. A stale pid read as "the code never runs" more than once. Memory's binding
+        goes with it: the next `pid` access rebinds to the new process.
         """
         self._pid = None
         self._base = None
+        self.memory.pid = None
 
     @property
     def base(self) -> int:

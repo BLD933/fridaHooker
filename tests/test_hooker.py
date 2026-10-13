@@ -4,18 +4,26 @@ These cover the parts that produced wrong answers when they were hand-rolled: re
 mask arithmetic, rdwatch output parsing, typed memory packing, pointer-array bounds, and
 the Gate cleanup path.
 """
+import os
 import struct
 import sys
-import types
 
-sys.path.insert(0, "/home/bld/fridaHooker/.claude/worktrees/hooker-api")
+# Relative to this file, not an absolute path to some other checkout. The tests were
+# silently importing a DIFFERENT copy of hooker and passing against it while the code
+# under test went unexercised.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from hooker.memory import Memory
 from hooker.watch import Watch, mask_for
 
 
 class FakeDevice:
-    """An in-memory process, byte-addressed."""
+    """An in-memory process, byte-addressed, per pid.
+
+    Keyed by pid so that "an explicit pid writes elsewhere" is actually testable --
+    with one shared map, a write under any pid lands in the same place and the test
+    cannot tell the two apart.
+    """
 
     def __init__(self):
         self.mem = {}
@@ -23,12 +31,19 @@ class FakeDevice:
         self.commands = []
         self.running = True
 
+    def _m(self, pid):
+        key = str(pid)
+        if key not in self.mem:
+            self.mem[key] = {}
+        return self.mem[key]
+
     def sh(self, cmd, timeout=60):
         self.commands.append(cmd)
         return self.sh_out
 
     def read_mem(self, pid, addr, n):
-        out = bytes(self.mem.get(addr + i, 0) for i in range(n))
+        m = self._m(pid)
+        out = bytes(m.get(addr + i, 0) for i in range(n))
         return out if len(out) == n else None
 
     def write_mem(self, pid, addr, data):
@@ -41,8 +56,9 @@ class FakeDevice:
         if not isinstance(data, (bytes, bytearray)):
             raise TypeError(f"write_mem expects bytes at {addr:#x}, "
                             f"got {type(data).__name__}")
+        m = self._m(pid)
         for i, b in enumerate(bytes(data)):
-            self.mem[addr + i] = b
+            m[addr + i] = b
 
     def stop_holdbyte(self):
         self.running = False
@@ -157,6 +173,31 @@ except TypeError as e:
     check("dict rejected", True)
     check("message explains the snapshot tuple shape",
           "parsed" in str(e) and "element 1" in str(e), str(e))
+
+print("\nunbound Memory demands a pid")
+m2 = Memory(fake)
+try:
+    m2.read_float64(None, 0x1000)
+    check("unbound read raises", False, "no exception")
+except RuntimeError as e:
+    check("unbound read raises", True)
+    check("message says how to fix it", "bind(" in str(e), str(e))
+
+print("\nbound Memory needs no pid argument")
+m2.bind(pid)
+m2.write_float64(None, 0x8000, 2.5)
+check("read with pid=None works when bound", m2.read_float64(None, 0x8000) == 2.5)
+m2.write_int32(None, 0x8100, 11)
+check("int32 too", m2.read_int32(None, 0x8100) == 11)
+
+print("\nexplicit pid still overrides the binding")
+m2.write_float64(9999, 0x8200, 4.5)
+check("explicit pid used", m2.read_float64(9999, 0x8200) == 4.5)
+check("the bound target is untouched by it", m2.read_float64(None, 0x8200) != 4.5)
+
+print("\nrebinding follows a restart")
+m2.bind(4242)
+check("pid updated", m2.pid == "4242")
 
 print(f"\n{'ALL PASS' if not FAILS else str(len(FAILS)) + ' FAILURES: ' + ', '.join(FAILS)}")
 sys.exit(1 if FAILS else 0)
