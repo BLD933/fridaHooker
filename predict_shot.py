@@ -92,7 +92,23 @@ def read_mem(pid, addr, n):
 
 
 def write_mem(pid, addr, data):
-    root(f"/data/local/tmp/procwrite {pid} {addr:x} {data.hex()}")
+    """Write bytes into the game.
+
+    Rejects a dict outright. snapshot() returns (addr, bytes, parsed) triples and the
+    parsed element is a dict -- passing that here raised AttributeError on .hex() AFTER
+    the test had already mutated the game, which stranded the cue at x=100.883 for the
+    rest of a session. A restore path that fails on a type is not a restore path, so
+    this fails loudly at the call instead of quietly at the end.
+    """
+    if isinstance(data, dict):
+        raise TypeError(
+            f"write_mem got a dict at {addr:#x} -- this is a parsed ball, not bytes. "
+            "snapshot() returns (addr, blob, parsed); pass the blob (element 1), "
+            "not the parsed dict (element 2)."
+        )
+    if not isinstance(data, (bytes, bytearray)):
+        raise TypeError(f"write_mem expects bytes at {addr:#x}, got {type(data).__name__}")
+    root(f"/data/local/tmp/procwrite {pid} {addr:x} {bytes(data).hex()}")
 
 
 def parse_ball(blob):
@@ -478,6 +494,174 @@ def main():
                 write_mem(pid, p, blob)
             print(f"\nrestored {len(before)} balls byte for byte")
     return 0
+
+
+class Gate:
+    """Hold the gate byte for the duration of a block, and restore everything after.
+
+    Every mutating test needs the same four things, and getting them wrong is expensive:
+    the gate up before the array is captured (the array is only reachable while the body
+    runs), the flag verified rather than assumed, the flag released even if the body
+    raises, and the balls restored byte for byte.
+
+    A plain try/finally in each script is exactly the shape that failed -- in whoowns.py
+    the restore itself raised on a wrong type, so the cleanup never happened. Here the
+    cleanup cannot depend on the caller passing the right thing, because it keeps its
+    own bytes and never re-derives them.
+
+    with Gate(pid, base, step):
+        ...            # the gate is held for the whole block
+
+    On exit: holdbyte is killed, the flag byte and dt are put back, and every ball is
+    restored from the snapshot taken on entry.
+    """
+
+    def __init__(self, pid, secs=600, verbose=True):
+        self.pid, self.secs, self.verbose = pid, secs, verbose
+        self.x22 = None
+        self._flag = None
+        self._dt = None
+        self._gold = {}
+
+    def __enter__(self):
+        # The game can exit under us -- it did, cleanly, at 01:31 with
+        # "scheduleCrash for 'can't deliver broadcast' failed" -- and a stale pid then
+        # reads as "step did not trap", which looks like a probe failure and is not.
+        # Fail with the real reason instead.
+        live = sh(f"pidof {PKG}").split()
+        if not live or self.pid not in live:
+            raise RuntimeError(
+                f"the game is not running (pidof {PKG} -> {live or 'nothing'}). "
+                f"Gate was asked for pid {self.pid}. Relaunch the app and retry -- every "
+                "address in this project is per-process, so a restart invalidates them."
+            )
+
+        base = engine_base(self.pid)
+        step, fetch = find_step_and_fetch(self.pid, base)
+        self.step, self.fetch = step, fetch
+        self.PHYS_TID, _ = pick_physics_tid(self.pid, base, step)
+
+        # x22 from step, which fires even at rest -- only the BODY is gated.
+        out = sh(f"timeout 20 /data/local/tmp/rdwatch {self.PHYS_TID} {step:x} "
+                 f"{(1 << 1):#x} 15 1 2>&1", timeout=40)
+        for line in out.splitlines():
+            if "x1=" in line:
+                self.x22 = int(line.split("x1=")[1].split()[0], 16)
+                break
+        if self.x22 is None:
+            if not sh(f"pidof {PKG}").split():
+                raise RuntimeError(
+                    "the game exited during Gate.__enter__ -- addresses are per-process "
+                    "and a restart invalidates every one of them. Relaunch and retry.")
+            raise RuntimeError(
+                f"step did not trap on a live game (tid {self.PHYS_TID}, "
+                f"{step:#x}). Either the physics thread changed -- there are two threads "
+                "named MCRenderer and which one reaches step varies between launches, so "
+                "it must be picked by hit count -- or the engine is idle this instant. "
+                "Retry before concluding anything from a single miss.")
+
+        self._flag = read_mem(self.pid, self.x22, 1)
+        self._dt = read_mem(self.pid, self.x22 + 8, 8)
+
+        # Hold FIRST: the array is only reachable while the body runs.
+        sh(f"rm -f /data/local/tmp/gate.stop")
+        root(f"nohup /data/local/tmp/holdbyte {self.pid} {self.x22:X} 01 {self.secs} "
+             f">/dev/null 2>&1 &")
+        time.sleep(1.2)
+        if read_mem(self.pid, self.x22, 1)[0] != 1:
+            raise RuntimeError(f"the gate byte at {self.x22:#x} did not stick -- "
+                               "refusing to touch the table without a verified gate")
+
+        self.arr = self.capture_array()
+        self._gold = {p: blob for p, blob, _ in snapshot(self.pid, self.arr)}
+        if self.verbose:
+            print(f"gate open at {self.x22:#x}, array {self.arr:#x}, "
+                  f"{len(self._gold)} balls snapshotted")
+        return self
+
+    def capture_array(self):
+        out = sh(f"timeout 25 /data/local/tmp/rdwatch {self.PHYS_TID} {self.fetch:x} "
+                 f"{(1 << 8):#x} 15 1 2>&1", timeout=45)
+        arr, _, traps = parse_probe(out)
+        if not traps or not arr:
+            raise RuntimeError("fetch did not trap even with the gate held")
+        return arr
+
+    def cue(self):
+        """The cue ball's address.
+
+        Identified as the leftmost ball on the table, not by id: assuming slot order ==
+        ball id was disproved when the captured array turned out to hold stale integers,
+        and a selector built on it silently picked nothing.
+        """
+        cur = [e for e in snapshot(self.pid, self.arr)
+               if e[2]["state"] == STATE_ONTABLE]
+        if not cur:
+            raise RuntimeError("no balls on the table")
+        return min(cur, key=lambda e: e[2]["x"])[0]
+
+    def verify_restored(self):
+        """True only if every ball is bit-identical to the entry snapshot."""
+        bad = [p for p, blob in self._gold.items()
+               if read_mem(self.pid, p, BALL_SIZE) != blob]
+        return not bad, bad
+
+    def check_gate(self):
+        """Is the gate still held?
+
+        __enter__ checks once, on entry. That is not enough: holdbyte is SIGALRM-bounded
+        and any interruption -- a killed process, a device-side stop -- drops the flag
+        silently. Every result measured after that point is then a measurement of a
+        closed gate, which is how "traps=0" read as physics for six sessions.
+
+        Call this between phases. Cheap, and it is the difference between a real zero and
+        a fabricated one.
+        """
+        if self.x22 is None:
+            return False
+        b = read_mem(self.pid, self.x22, 1)
+        return b is not None and b[0] == 1
+
+    def require_gate(self):
+        """Raise unless the gate is still up. For use before a measurement."""
+        if not self.check_gate():
+            raise RuntimeError(
+                f"the gate byte at {self.x22:#x} is no longer held -- results measured "
+                "from here would be meaningless. Re-enter the with-block."
+            )
+
+    def __exit__(self, exc_type, exc, tb):
+        # Nothing here may raise. A cleanup that can fail is a cleanup that will.
+        try:
+            sh("pkill -9 -f holdbyte")
+            time.sleep(0.4)
+        except Exception:
+            pass
+        for p, blob in self._gold.items():
+            try:
+                write_mem(self.pid, p, blob)
+            except Exception:
+                pass
+        try:
+            if self._flag is not None:
+                write_mem(self.pid, self.x22, self._flag)
+            if self._dt is not None:
+                write_mem(self.pid, self.x22 + 8, self._dt)
+        except Exception:
+            pass
+        ok, bad = (True, [])
+        if self._gold:
+            try:
+                ok, bad = self.verify_restored()
+            except Exception:
+                ok, bad = False, []
+        if self.verbose:
+            if ok:
+                print(f"restored {len(self._gold)} balls, the flag byte and the dt")
+            else:
+                print(f"WARNING: {len(bad)} balls NOT restored: "
+                      + ", ".join(hex(p) for p in bad[:8]))
+        return False        # never swallow the exception that caused this
 
 
 if __name__ == "__main__":
