@@ -52,7 +52,7 @@ class PhysicsGate(Gate):
 
     def __enter__(self):
         hook = self.hook
-        self.step, self.fetch = hook.find_step_and_fetch()
+        self.step, self.fetch = find_step_and_fetch(hook)
 
         self.hook.tid = self._tid or hook.thread_reaching(self.step)
 
