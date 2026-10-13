@@ -743,3 +743,51 @@ name.
 - The injected call must be the game's own leaf integrator. It runs on the game's
   thread inside the game's time budget, so anything that allocates, locks or
   blocks will stall or hang the game.
+## What the engine owns, and what it does not
+
+Both measured with a no-injection control (zero balls moved over 12 s, so any movement
+is ours), released with no restore so reconciliation could be observed, then restored.
+
+**Cue ball, injected `v=(60,0)` with the gate held:**
+
+```
+t+1.5s   0 differ   cue (25.573, 0.000)    our write, standing
+t+3.0s   1 differ   cue (-63.500, 0.000)    reverted to its exact start
+...stable 12s        15/16 other balls untouched
+```
+
+**Two object balls, written with the gate held:**
+
+```
+A  BALL_STATE -> 4    held 4.5 s, reverted to 1 at t+6.0     NOT committable
+B  BALL_POS   ->(0,0) held 13.5 s, unchanged                 committable
+```
+
+So the first correction is that the boundary is **not** cue-versus-object, which is what
+the cue result alone suggested. It is per-field: `BALL_POS` is data the engine reads and
+never reconciles at rest, while `BALL_STATE` is derived state it reasserts roughly 6 s
+after the gate is released.
+
+**The second correction is that the cue's position is not owned either.** A later run
+injected `v=(120,0)` into the cue and watched the struct tick by tick:
+
+```
+injected  pos=(104.807, 9.752)  vel=(-13.510, 0.000)
+t+1s      pos=(100.883,  9.752)  vel=( -9.866, 0.000)
+          +0x020 104.8 -> 100.9      position, decelerating
+          +0x030 -13.51 -> -9.866    velocity, decaying
+          +0x050 3.555 -> 2.596      drag coefficient
+          +0x070 594.4 -> 598.3      something cumulative
+t+2s .. t+8s   no change at all
+```
+
+The cue came to rest at `100.883` and **stayed there for 8 s**. So the revert in
+`commit_test.py` was not a standing rule about the cue; something specific to that run
+put it back, and the most likely candidate is that it was aimed back to where the game
+expected it. `BALL_POS` written for a cue that is not in a shot may simply be read as
+"place the cue here" once, while one written during motion is taken as the integrator's
+output.
+
+That distinction is the whole of the commit story, and it is not settled: the honest
+statement is that a position written *and released* persists, and that which holds was
+not isolated to a rule. Only `BALL_STATE` has been shown to be actively reasserted.
