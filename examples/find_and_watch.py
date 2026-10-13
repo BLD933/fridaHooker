@@ -5,9 +5,10 @@
 Shows the three steps that used to be copied around: locate by prologue, find the thread
 that runs it, and capture registers at entry.
 """
+import os
 import sys
 
-sys.path.insert(0, "/home/bld/fridaHooker/.claude/worktrees/hooker-api")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hooker import Hook
 
 PKG = "com.miniclip.eightballpool"

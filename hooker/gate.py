@@ -39,7 +39,7 @@ class Gate:
             raise RuntimeError(f"gate byte at {self.addr:#x} is unmapped")
         self.hook.device.hold_byte(pid, self.addr, self.value, self.secs)
         time.sleep(self.settle)
-        now = self.hook.memory.read_byte(pid, self.addr)
+        now = self.hook.memory.read_byte(self.addr)
         if now != self.value:
             raise RuntimeError(
                 f"the gate byte at {self.addr:#x} did not stick: wanted "
@@ -51,7 +51,7 @@ class Gate:
     def is_held(self) -> bool:
         """Still held? Cheap, and worth checking between phases."""
         try:
-            return self.hook.memory.read_byte(self.hook.pid, self.addr) == self.value
+            return self.hook.memory.read_byte(self.addr) == self.value
         except Exception:
             return False
 

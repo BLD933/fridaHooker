@@ -6,9 +6,10 @@ The whole thing, and it is meant to be this short. Everything it does -- finding
 step, locating the gate byte, capturing the ball array, restoring every byte afterwards
 -- used to be fifty lines copied between scripts.
 """
+import os
 import sys
 
-sys.path.insert(0, "/home/bld/fridaHooker/.claude/worktrees/hooker-api")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hooker import Hook
 
 PKG = "com.miniclip.eightballpool"

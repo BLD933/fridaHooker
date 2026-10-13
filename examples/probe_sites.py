@@ -8,9 +8,10 @@ broken probe into a confident conclusion about the game.
 
 liveness() raises rather than returning zeros when the control is silent.
 """
+import os
 import sys
 
-sys.path.insert(0, "/home/bld/fridaHooker/.claude/worktrees/hooker-api")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hooker import Hook
 from hooker.gate import PhysicsGate
 
