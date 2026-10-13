@@ -865,3 +865,56 @@ in this project is per-process.
 Practical consequence: **before attributing a vanished process to the work, read
 `exit-info`.** A missing pid on its own is ambiguous — it looks identical to a crash, to a
 kill, and to the app closing normally.
+
+## Task #9: the pocketed state was never validated
+
+This section exists because the win/pocket detection was never found, and because
+searching for it exposed a wrong belief that had been load-bearing.
+
+**The belief.** `BALL_STATE == 4` meant "pocketed". Where that came from: the first
+snapshot on the first successful run showed three balls with `state=4` and the rest `1`,
+and 4 was written next to a comment saying 1 = on table, 4 = pocketed. Everything since
+has been built on it — including the claim that the engine reasserts `BALL_STATE`, which
+turned out to be the cue reverting.
+
+**It is not established.** Three measurements, each with the gate verified up:
+
+1. *Is 4 ever produced by the engine?* No. Across three shots and 48 samples of every
+   ball's state, the only value the engine ever wrote was `1`.
+   ```
+   state values seen during resolution: [1]
+   counts: {1: 48}
+   final state of every ball: [1, 1, 1, ... 16 times]
+   ```
+2. *Did the cue actually reach the rack?* Yes — the negative in (1) would otherwise be a
+   fact about aim rather than about pocket detection.
+   ```
+   v=( 70,   0)  travel 119.4   object balls displaced: 12   non-on-table states: 0
+   v=(110,   0)  travel 119.4   object balls displaced: 15   non-on-table states: 0
+   ```
+3. *Does any code compare state against 4?* No. Scanning all 70 MB for `cmp #4` returns
+   **two** instructions, and probing both across six threads with the gate open returns
+   **zero** traps — while the control, the ball fetch, returns **64**.
+
+So: the engine runs full collision physics, displaces 15 balls over 119 units of travel,
+and never transitions a single ball off the table. `state=4` is a value the struct
+tolerates. It is not the game's pocketed state, and treating a successful write as proof
+of an enum's meaning was the error — the write proves only that the field accepts the
+value.
+
+Two methods closed off here, worth recording so they are not re-attempted:
+
+- **Strings are exhausted.** All 82 readable mappings, 184 hits, every one Kotlin, Java or
+  ad SDK (`isVXWinner`, `WPACKET_`, `OMX.`). Shot resolution goes through enums and a
+  vtable, never through text.
+- **`cmp #4` is exhausted.** Two sites in the whole engine, neither reachable.
+
+What is left for #9 is not a scan. It is an observation: a ball has to be pocketed *by
+the game*, and the game only pockets a ball it believes was aimed at a pocket. Three
+blind shots displaced the rack and potted nothing. Getting a genuine pocket needs the
+aim, and the aim is the same problem as task #7 — which is why #7 stopped being optional.
+
+Consequence for the larger goal: **"win 100%" has no definition yet.** Not because the
+detection is hard to find, but because it has never been seen happen. Everything
+downstream — what state a pocketed ball takes, what the win check reads, whether a
+committed rack is recognised — is unknown until one real pocket is captured.
