@@ -57,3 +57,56 @@ FUN_7888D06720 at file offset 0x3A93720 -- probed with a real shot and a control
 32 traps, so the sampler was fine).
 
 Decoding proves the code exists. Only a trap proves it runs.
+
+## The engine is fully dumped now, and the aim path still is not in it
+
+The engine is not one 70 MB mapping. It is four, and the three above the first were
+never captured:
+
+```
+0x788deca000 .. 0x78921bc000   70,197,248 bytes   <- the original dump
+0x78921bc000 .. 0x78921bd000        4,096 bytes   <- never analysed
+0x78921bd000 .. 0x78921c6000       36,864 bytes   <- never analysed
+0x78d1803000 .. 0x78d1813000       65,536 bytes   <- never analysed
+```
+
+So the gap was 106 KB, not a mystery. All three were pulled and imported, and they
+analyse cleanly -- 40, 14 and 35 functions respectively, in 5.3 s, 0.3 s and 4.4 s. The
+wedge was purely a function of the 70 MB blob, not of the analyzer set.
+
+**The search for a writer of the gate byte came back negative, and that is the result.**
+
+The shot object's gate at `+0x18` has 171 readers in the physics cluster and exactly one
+writer in the original dump -- `strb w8, [x0, #0x18]` at `0x7888D06A40`, inside
+`FUN_7888D06720`, the function proven dead at runtime (0 traps, real shot, control 32).
+
+Searching the three newly-analysed mappings for the same store:
+
+```
+0x78921BFD2C   strb w8, [x20, #0x18]   (m11)   traps=0
+0x78921BCDF0   strb w9, [x19, #0x18]   (m10)   traps=0
+control        ball fetch              traps=48
+```
+
+Control 48 with both candidates at zero, so the sampler was working and the answer is
+real: **neither candidate writes the gate byte during a shot load.**
+
+So across the engine's entire code, every write of the byte that gates the physics is in
+code this build does not execute. The live writer is outside all four engine mappings.
+
+Where that leaves it. Three independent lines now agree:
+
+  1. the only in-engine writer of the gate byte is dead code
+  2. neither `physics_step` nor `IntegrateBall` contains any trig or libm call, so the
+     live chain consumes a pre-set velocity and never computes one
+  3. the two newly-analysed mappings contain no live writer either
+
+The aim path is not hidden in a slice we failed to dump. It is in code that is not part
+of this engine image at all -- most likely the game's Java/Kotlin layer calling into the
+engine through a JNI boundary, or a separate library. The remaining lead is
+`RunShotSingleStepCaller` at `0x7888BCB7F4`, which itself has no caller in the engine.
+
+**Method note worth keeping.** The first probe of these two candidates returned zero for
+the candidates AND zero for the control. That is the signature of a test measuring
+nothing, and it is why the control is run first and alone. A control that is silent
+invalidates the run; it is not evidence of absence.
