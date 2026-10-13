@@ -16,6 +16,20 @@ from .gate import Gate
 from .memory import Memory
 from .watch import Watch
 
+_DECODER = None
+
+
+def _decoder():
+    """A shared Capstone disassembler for arm64 little-endian.
+
+    Built once: find_function decodes a window per candidate, and a common prologue can
+    occur thousands of times, so constructing a Cs each time is the cost.
+    """
+    global _DECODER
+    if _DECODER is None:
+        _DECODER = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
+    return _DECODER
+
 
 class Hook:
     """One target process on one device."""
@@ -79,74 +93,128 @@ class Hook:
 
     # ---------------------------------------------------------- finding code
 
-    def find_function(self, pattern, verify: bool = True) -> int:
-        """Find a function by prologue bytes, scanning the target's first .text.
+    def find_functions(self, pattern, verify: bool = True,
+                       expect_callers=None, limit: int = 64) -> list:
+        """Candidate function entries matching `pattern`, in address order.
 
-        The match is VERIFIED against the decoder by default. `bytes.find` matches
-        anywhere, including inside another instruction, and aligning the result with
-        `& ~3` does not make it an instruction boundary -- it only makes it 4-byte
-        aligned. After four hand-rolled arm64 attempts in this project produced
-        confidently wrong results, a byte finder that quietly returns mid-instruction
-        offsets is the same failure wearing a friendlier hat.
+        THIS IS A CANDIDATE LIST, NOT A FINDER. Measured against the engine: the
+        prologue `fd7bbda9` (stp x28, x27) yields MORE THAN 4,000 verified matches, and
+        the physics step at 0x789195edd4 is not among the first 4,000. Narrowing by
+        caller count does not rescue it -- (1,50) gave a function with 19 callers, (2,4)
+        gave one with 4, and both were wrong. No single prologue identifies one function
+        in a binary this size.
 
-        With verify=True, every candidate is decoded with Capstone from a window before
-        it, and only one where the pattern begins a decoded instruction is returned. That
-        costs one decode per candidate and removes the whole failure class.
+        So use it when you want to REDUCE a region, not when you want to locate a known
+        function. For that:
 
-        Returns the FIRST verified match. Raises if the pattern is absent or if it only
-        ever matched mid-instruction -- which are different problems and deserve
-        different errors.
+          * a rare pattern, distinctive enough to be unique in this binary
+          * find_step_and_fetch(), which checks the body for a second instruction as
+            well as the prologue, and is what the 8 Ball Pool target uses
+          * Ghidra, which has call graphs
+
+        Probing candidates is a real discriminator -- of 12 probed, 6 fired, and those
+        were genuinely different live functions -- so this is useful for "which of these
+        does the target actually execute", just not for "where is function X".
+
+        verify=True decodes a window ENDING at each candidate and accepts only ones
+        where the pattern begins an instruction, which removes mid-instruction matches.
         """
         want = bytes.fromhex(pattern) if isinstance(pattern, str) else bytes(pattern)
         if len(want) % 4:
             raise ValueError(f"pattern {want.hex()} is {len(want)} bytes, "
                              "not a whole number of instructions")
 
-        local = self.device.dump_text(self.pid)
-        data = open(local, "rb").read()
-        start = self.device.text_range(self.pid)[0]
+        data = open(self.device.dump_text(self.pid), "rb").read()
+        text = self.device.text_range(self.pid)[0]
 
-        if not verify:
-            idx = data.find(want)
+        md = _decoder()
+        targets = self._branch_targets(data, text) if expect_callers else {}
+        out, pos, skipped = [], 0, 0
+        while len(out) < limit:
+            idx = data.find(want, pos)
             if idx < 0:
-                raise LookupError(self._not_found(want, start))
-            return start + (idx & ~3)
+                break
+            pos = idx + 4
+            if not verify:
+                out.append(text + idx)
+                continue
+            if idx % 4 or not self._starts_an_instruction(md, data, idx):
+                continue
+            addr = text + idx
+            if expect_callers:
+                lo_n, hi_n = expect_callers
+                if not (lo_n <= targets.get(addr, 0) <= hi_n):
+                    skipped += 1
+                    continue
+            out.append(addr)
 
-        addr = self._find_verified(data, start, want)
-        if addr is not None:
-            return addr
-
-        # Distinguish "absent" from "present but never on an instruction boundary" --
-        # the second means the pattern or the architecture assumption is wrong.
-        if data.find(want) >= 0:
+        if not out:
             raise LookupError(
-                f"pattern {want.hex()} occurs in .text but never at an instruction "
-                "boundary. Either it is not a prologue, or it sits in data or in "
-                "another architecture's code. find_function(verify=False) returns the "
-                "raw offset if you want to look yourself.")
-        raise LookupError(self._not_found(want, start))
+                f"no verified function matches {want.hex()}"
+                + (f" with {expect_callers[0]}-{expect_callers[1]} direct callers "
+                   f"({skipped} skipped)" if expect_callers else "")
+                + ". The pattern may be absent, may never fall on an instruction "
+                  "boundary, or may be too common to identify one function.")
+        return out
+
+    def find_function(self, pattern, verify: bool = True,
+                      expect_callers=None) -> int:
+        """The first verified match -- ONLY trustworthy for a pattern that is rare.
+
+        In a binary this size most prologues are not rare: the engine's common one
+        matches 4,000+ functions. Use find_functions() and discriminate, or use a
+        target-specific finder that checks a second instruction.
+        """
+        return self.find_functions(pattern, verify, expect_callers, limit=1)[0]
+
+    def find_by_probe(self, candidates, secs: int = 4, control=None) -> list:
+        """Keep only the candidates this target actually executes. [(addr, traps)].
+
+        The discriminator that works where prologue matching does not: of 12 candidates
+        probed against the physics thread, 6 fired and those were genuinely different
+        live functions. Requires hook.tid, or pass one; a wrong address simply does not
+        fire, which is the honest signal.
+
+        Pass `control` -- an address known to fire -- or the result means nothing when
+        everything returns zero.
+        """
+        tid = self.tid
+        if not tid:
+            raise RuntimeError("hook.tid is unset; set it or pass one via self.tid first")
+        if control is not None:
+            self.watcher.liveness(tid, [control], secs=secs, control=control)
+        out = []
+        for c in candidates:
+            n = self.watcher.count(tid, c, secs=secs,
+                                   control=control) if control else \
+                self.watcher.count(tid, c, secs=secs)
+            if n > 0:
+                out.append((c, n))
+        return out
+
+    def _branch_targets(self, data: bytes, start: int) -> dict:
+        """Address -> how many direct branches point at it. {addr: count}.
+
+        Built in one pass. BL is op 0b100101, B is 0b000101, and the 26-bit signed
+        immediate is scaled by 4 from the instruction after the branch.
+        """
+        counts = {}
+        for off in range(0, len(data) - 4, 4):
+            w = int.from_bytes(data[off:off + 4], "little")
+            op = (w >> 26) & 0x3F
+            if op not in (0x25, 0x05):
+                continue
+            imm = w & 0x03FFFFFF
+            if imm & 0x02000000:
+                imm -= 0x04000000
+            t = start + off + (imm << 2)
+            counts[t] = counts.get(t, 0) + 1
+        return counts
 
     def _not_found(self, want: bytes, start: int) -> str:
         return (f"prologue {want.hex()} not found in the first executable mapping "
                 f"(starting {start:#x}). If the code lives above that mapping's end, "
                 "widen the scan -- that boundary is where a lot of real code starts.")
-
-    def _find_verified(self, data: bytes, start: int, want: bytes):
-        """First offset in `data` where `want` begins a decoded arm64 instruction.
-
-        Decodes a window ending at each candidate so the instruction AT the candidate is
-        covered -- decoding forward from the candidate cannot tell whether the candidate
-        itself is an instruction boundary.
-        """
-        md = Cs(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN)
-        pos = 0
-        while True:
-            idx = data.find(want, pos)
-            if idx < 0:
-                return None
-            if idx % 4 == 0 and self._starts_an_instruction(md, data, idx):
-                return start + idx
-            pos = idx + 4
 
     def _starts_an_instruction(self, md, data: bytes, idx: int) -> bool:
         """Does a decoded instruction begin exactly at `idx`?
@@ -213,3 +281,4 @@ class Hook:
     def gate(self, addr: int, value: int = 1, secs: int = 600) -> Gate:
         """Hold any byte, for the duration of a block."""
         return Gate(self, addr, value, secs)
+

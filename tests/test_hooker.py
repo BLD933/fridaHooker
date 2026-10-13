@@ -14,6 +14,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from hooker.hook import Hook
 from hooker.memory import Memory
 from hooker.watch import Watch, mask_for
 
@@ -30,6 +31,15 @@ class FakeDevice:
         self.sh_out = ""
         self.commands = []
         self.running = True
+        self.text = None          # set by finder tests to supply a .text image
+
+    def dump_text(self, pid, local="/tmp/x.bin"):
+        if self.text is None:
+            raise RuntimeError("FakeDevice.text not set")
+        return local
+
+    def text_range(self, pid):
+        return (0x1000, 0x1000 + len(self.text or b""))
 
     def _m(self, pid):
         key = str(pid)
@@ -252,15 +262,55 @@ def test_rebinding_follows_a_restart(dev):
 
 def test_find_function_rejects_a_partial_instruction_pattern(dev):
     """A pattern that is not a whole number of instructions cannot be a prologue."""
-    class H:
-        package = "x"
-        device = dev
-        def pid(self): return "1"
-    from hooker.hook import Hook
     h = Hook.__new__(Hook)          # bypass __init__, which needs a device
     h.device, h.package = dev, "x"
     with pytest.raises(ValueError, match="whole number of instructions"):
         h.find_function("fd7b")
+
+
+def test_a_common_prologue_returns_many_candidates(dev, monkeypatch):
+    """The lesson from the live run: a prologue is not a unique key.
+
+    `fd7bbda9` occurs thousands of times in the engine, and find() returning the first
+    match produced a 7,182-caller utility rather than the physics step. The API must
+    offer the candidate list, not only a single confident answer.
+    """
+    blob = bytearray(b"\x00" * 4096)
+    prologue = bytes.fromhex("fd7bbda9")
+    for at in (0x40, 0x80, 0xC0, 0x100):
+        blob[at:at + 4] = prologue
+    for at in (0x20, 0x60):                      # decodable filler before each
+        blob[at:at + 4] = bytes.fromhex("fd030091")   # add x29, sp, #imm
+
+    dev.text = bytes(blob)
+    h = Hook.__new__(Hook)
+    h.device, h.package, h._pid = dev, "x", "1"
+    monkeypatch.setattr("builtins.open", lambda *a, **k: _Reader(bytes(blob)))
+
+    found = h.find_functions("fd7bbda9")
+    assert len(found) == 4, found
+
+
+def test_find_function_is_the_first_candidate(dev, monkeypatch):
+    blob = bytearray(b"\x00" * 2048)
+    prologue = bytes.fromhex("fd7bbda9")
+    for at in (0x40, 0x80):
+        blob[at:at + 4] = prologue
+    dev.text = bytes(blob)
+    h = Hook.__new__(Hook)
+    h.device, h.package, h._pid = dev, "x", "1"
+    monkeypatch.setattr("builtins.open", lambda *a, **k: _Reader(bytes(blob)))
+    assert h.find_function("fd7bbda9") == h.find_functions("fd7bbda9")[0]
+
+
+class _Reader:
+    """Minimal file-like over bytes, so tests need no temp files."""
+
+    def __init__(self, data):
+        self._d = data
+
+    def read(self):
+        return self._d
 
 
 if __name__ == "__main__":
