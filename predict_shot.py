@@ -25,6 +25,7 @@ advances, so the ball loop only runs while balls are actually moving. The window
 therefore has to be opened by firing a shot, which is what --gesture does.
 """
 import argparse
+import os
 import struct
 import subprocess
 import sys
@@ -52,6 +53,15 @@ N_SAMPLES = 8         # rdwatch's n_want; it clamps at 8
 
 SUKEY = "bouloud2006"   # KernelPatch/APatch superkey; adb has no cached su credential
 
+# Which device to talk to. Two can be attached at once -- a second handset with no root
+# and no game on it -- and bare `adb` then fails with "more than one device", which
+# surfaces as an empty pid and looks like the game not running. Override with ADB_DEV.
+ADB_DEV = os.environ.get("ADB_DEV", "R9YRB07CKZH")
+
+
+def _adb():
+    return ["adb", "-s", ADB_DEV] if ADB_DEV else ["adb"]
+
 
 def root(cmd, timeout=60):
     """Run a shell command as root, feeding su its password.
@@ -61,7 +71,7 @@ def root(cmd, timeout=60):
     is what makes it work. Kept separate from sh() so non-root calls do not pay
     for a password write.
     """
-    return subprocess.run(["adb", "shell", "su -c 'sh -s'"],
+    return subprocess.run(_adb() + ["shell", "su -c 'sh -s'"],
                           input=f"{SUKEY}\n{cmd}\n", capture_output=True,
                           text=True, timeout=timeout).stdout.strip()
 
@@ -81,7 +91,7 @@ def read_mem(pid, addr, n):
     """
     tmp = "/data/local/tmp/ps.bin"
     root(f"/data/local/tmp/procread {pid} {addr:x} 0x{n:x} {tmp}")
-    subprocess.run(["adb", "pull", tmp, "/tmp/ps.bin"], capture_output=True)
+    subprocess.run(_adb() + ["pull", tmp, "/tmp/ps.bin"], capture_output=True)
     data = open("/tmp/ps.bin", "rb").read()
     if len(data) != n:
         # A short read means the address is not mapped, not that the read failed.
@@ -516,8 +526,13 @@ class Gate:
     restored from the snapshot taken on entry.
     """
 
-    def __init__(self, pid, secs=600, verbose=True):
+    def __init__(self, pid, secs=600, verbose=True, tid=None):
         self.pid, self.secs, self.verbose = pid, secs, verbose
+        # An explicit tid skips pick_physics_tid, which probes ~280 threads one at a time
+        # and costs about two minutes. That delay is long enough that a real shot lands
+        # and finishes before the watcher is armed, which has happened twice and made it
+        # look like the shot went unregistered.
+        self._tid = tid
         self.x22 = None
         self._flag = None
         self._dt = None
@@ -539,7 +554,15 @@ class Gate:
         base = engine_base(self.pid)
         step, fetch = find_step_and_fetch(self.pid, base)
         self.step, self.fetch = step, fetch
-        self.PHYS_TID, _ = pick_physics_tid(self.pid, base, step)
+
+        if self._tid is not None:
+            if not sh(f"ls /proc/{self.pid}/task/{self._tid}").strip():
+                raise RuntimeError(
+                    f"tid {self._tid} is not in pid {self.pid} -- the game relaunched "
+                    "and the tid is stale. Drop the tid argument to rediscover it.")
+            self.PHYS_TID = self._tid
+        else:
+            self.PHYS_TID, _ = pick_physics_tid(self.pid, base, step)
 
         # x22 from step, which fires even at rest -- only the BODY is gated.
         out = sh(f"timeout 20 /data/local/tmp/rdwatch {self.PHYS_TID} {step:x} "
