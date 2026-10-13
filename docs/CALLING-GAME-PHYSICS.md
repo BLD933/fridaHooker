@@ -838,3 +838,30 @@ wrong answer:
   the selector still shipped, and silently picked the cue.
 - Trusting `id 0` because that is what the cue address reports, without asking whether
   the selection logic could reach it.
+
+### Exit history: what actually kills the game
+
+From `dumpsys activity exit-info com.miniclip.eightballpool`, newest first:
+
+```
+2026-10-13 11:51:03  pid=4679   EXIT_SELF                 (this session)
+2026-10-13 10:26:19  pid=27304  EXIT_SELF
+2026-10-13 08:34:06  pid=14221  OTHER KILLS BY SYSTEM     Chimera #0
+2026-10-13 07:28:42  pid=8607   OTHER KILLS BY SYSTEM     AL_Kill : over 3 sec
+2026-10-13 01:41:54  pid=24780  EXCESSIVE RESOURCE USAGE  excessive cpu 323760
+2026-10-13 01:31:01  pid=21463  EXIT_SELF  "scheduleCrash for 'can't deliver broadcast' failed"
+2026-10-12 20:45:05  pid=12598  SIGNALED   status=9       <- AppDome, the objcall BRK
+```
+
+Exactly one `SIGNALED status=9` in the whole history, at **20:45 on 2026-10-12** — hours
+before the hardware-breakpoint work began. That is the AppDome kill reproduced when a
+BRK sat in the game's `.text`, and it belongs to `objcall`, not to anything since.
+
+Everything from this session is `EXIT_SELF`: the app quitting itself, with no signal and
+no tombstone. Both occurrences happened while the game sat idle at a table, so they are
+not caused by a write. They cost an hour of re-deriving addresses, because every address
+in this project is per-process.
+
+Practical consequence: **before attributing a vanished process to the work, read
+`exit-info`.** A missing pid on its own is ambiguous — it looks identical to a crash, to a
+kill, and to the app closing normally.
