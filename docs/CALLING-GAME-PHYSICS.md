@@ -791,3 +791,50 @@ output.
 That distinction is the whole of the commit story, and it is not settled: the honest
 statement is that a position written *and released* persists, and that which holds was
 not isolated to a rule. Only `BALL_STATE` has been shown to be actively reasserted.
+
+### Correction: BALL_STATE may not be engine-owned at all
+
+The previous section says `BALL_STATE` is "the one blocking field" and "the engine
+reasserts it ~6 s after release". That was measured once, and the measurement has a flaw
+in it.
+
+`commit_balls.py` reported:
+
+```
+cue  = id 6 @0x749647d288 at (-111.421, 9.752)
+ball A = id 0 @0x744cb57588   <-- reverted 4 -> 1 at t+6.0
+ball B = id 2 @0x749647cc88   <-- position held 13.5 s
+```
+
+`0x744cb57588` is the cue address every earlier run treated as the cue. The selector
+picked `id 0` as an "object ball", and `id 0` is the cue. So the revert in that run was
+the **cue** reverting — which is precisely what `commit_test.py` already showed — and it
+was recorded as a property of `BALL_STATE` for every ball.
+
+Re-tested on a genuinely distinct object ball (`id 1 @0x74d829d248`, chosen by position,
+not by id):
+
+```
+phase 1  wrote state=4, gate HELD -> state=4
+phase 2  t+ 0.3 .. 28.1s        state=4       held 30 s
+phase 3  t+ 0.3 .. 19.5s        state=4       survived 20 s after release
+```
+
+No revert. So the working conclusion is narrower and more useful than the one it
+replaces:
+
+- **`BALL_STATE` on an object ball persists**, held or released.
+- **The cue is the ball the engine reasserts.** Not because positions are special, but
+  because the cue's state is derived from where the game thinks it is, and the game
+  owns that.
+
+That removes the last claimed blocker on writing a rack: positions and states are both
+writable on object balls, and only the cue needs the engine's own shot path.
+
+Two mistakes in this section worth keeping visible, because both produced a confident
+wrong answer:
+
+- The `b["id"] == slot` selector. Slot order was already known not to equal ball id, and
+  the selector still shipped, and silently picked the cue.
+- Trusting `id 0` because that is what the cue address reports, without asking whether
+  the selection logic could reach it.
