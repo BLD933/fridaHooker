@@ -156,7 +156,7 @@ class Hook:
 
     def ball(self, addr: int, pid=None) -> dict:
         """Parse one ball struct."""
-        b = self.memory.read(pid or self.pid, addr, self.physics_ball_size)
+        b = self.memory.read(addr, self.physics_ball_size, pid=pid)
         if b is None:
             raise RuntimeError(f"ball at {addr:#x} is unmapped")
         return P.parse_ball(b)

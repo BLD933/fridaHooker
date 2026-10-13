@@ -131,39 +131,39 @@ except RuntimeError as e:
 print("\ntyped memory")
 m = Memory(fake)
 pid = 1234
-m.write_float64(pid, 0x1000, 3.5)
-check("float64 round-trips", m.read_float64(pid, 0x1000) == 3.5)
-m.write_int32(pid, 0x2000, -7)
-check("int32 round-trips", m.read_int32(pid, 0x2000) == -7)
-m.write_pair(pid, 0x3000, 1.25, -2.5)
-check("pair round-trips", m.read_pair(pid, 0x3000) == (1.25, -2.5))
+m.write_float64(0x1000, 3.5, pid)
+check("float64 round-trips", m.read_float64(0x1000, pid) == 3.5)
+m.write_int32(0x2000, -7, pid)
+check("int32 round-trips", m.read_int32(0x2000, pid) == -7)
+m.write_pair(0x3000, 1.25, -2.5, pid)
+check("pair round-trips", m.read_pair(0x3000, pid) == (1.25, -2.5))
 
 print("\npointer reading rejects non-pointers")
 # A pointer must be planted as 8 raw bytes. write_pair would pack it as a DOUBLE,
 # which is how these two tests first failed -- 0x7480000000 as a float is 7.4e9 and
 # the resulting bytes are not a pointer at all.
 m.device.write_mem(pid, 0x4000, struct.pack("<Q", 0))
-check("zero is not a pointer", m.read_ptr(pid, 0x4000) is None)
+check("zero is not a pointer", m.read_ptr(0x4000, pid) is None)
 m.device.write_mem(pid, 0x4000, struct.pack("<Q", 0x7480000000))
-check("heap pointer is a pointer", m.read_ptr(pid, 0x4000) == 0x7480000000)
+check("heap pointer is a pointer", m.read_ptr(0x4000, pid) == 0x7480000000)
 
 print("\npointer array stops at the first gap")
 base = 0x5000
 balls = [0x7480000000, 0x7480000400, 0, 0x7480000800]
 for i, v in enumerate(balls):
     m.device.write_mem(pid, base + i * 8, struct.pack("<Q", v))
-got = m.read_pointer_array(pid, base)
+got = m.read_pointer_array(base, pid=pid)
 check("stops at the null slot, ignoring what follows", got == [0x7480000000, 0x7480000400],
       [hex(g) for g in got])
 
 print("\nsave / restore / verify")
-m.write_float64(pid, 0x6000, 99.0)
-gold = m.save(pid, [0x6000], 8)
-m.write_float64(pid, 0x6000, 1.0)
-check("verify detects the change", m.verify(pid, gold) == [0x6000])
-m.restore(pid, gold)
-check("verify clean after restore", m.verify(pid, gold) == [])
-check("restore count", m.restore(pid, gold) == 1)
+m.write_float64(0x6000, 99.0, pid)
+gold = m.save([0x6000], 8, pid)
+m.write_float64(0x6000, 1.0, pid)
+check("verify detects the change", m.verify(gold, pid) == [0x6000])
+m.restore(gold, pid)
+check("verify clean after restore", m.verify(gold, pid) == [])
+check("restore count", m.restore(gold, pid) == 1)
 
 print("\nwrite_mem rejects a dict")
 try:
@@ -177,7 +177,7 @@ except TypeError as e:
 print("\nunbound Memory demands a pid")
 m2 = Memory(fake)
 try:
-    m2.read_float64(None, 0x1000)
+    m2.read_float64(0x1000)
     check("unbound read raises", False, "no exception")
 except RuntimeError as e:
     check("unbound read raises", True)
@@ -185,15 +185,27 @@ except RuntimeError as e:
 
 print("\nbound Memory needs no pid argument")
 m2.bind(pid)
-m2.write_float64(None, 0x8000, 2.5)
-check("read with pid=None works when bound", m2.read_float64(None, 0x8000) == 2.5)
-m2.write_int32(None, 0x8100, 11)
-check("int32 too", m2.read_int32(None, 0x8100) == 11)
+m2.write_float64(0x8000, 2.5)
+check("read with no pid works when bound", m2.read_float64(0x8000) == 2.5)
+m2.write_int32(0x8100, 11)
+check("int32 too", m2.read_int32(0x8100) == 11)
+
+print("\nthe bug this signature shape prevents: addr must never land in pid")
+# With pid positional-first, write_pair(addr, a, b) binds pid=addr and leaves `b`
+# missing -- a TypeError, luckily. write_float64(addr, val) would NOT error: it would
+# silently write to process `addr`. So assert the address is used as an address.
+before = m2.read_float64(0x8200)
+m2.write_float64(0x8200, 7.5)
+check("addr went to the address, not to pid", m2.read_float64(0x8200) == 7.5)
+check("...and no process named 0x8200 was written", before is None or before != 7.5)
+m2.write_pair(0x8300, 1.5, -1.5)
+check("write_pair with 3 args lands on the address",
+      m2.read_pair(0x8300) == (1.5, -1.5))
 
 print("\nexplicit pid still overrides the binding")
-m2.write_float64(9999, 0x8200, 4.5)
-check("explicit pid used", m2.read_float64(9999, 0x8200) == 4.5)
-check("the bound target is untouched by it", m2.read_float64(None, 0x8200) != 4.5)
+m2.write_float64(0x8400, 4.5, pid=9999)
+check("explicit pid used", m2.read_float64(0x8400, pid=9999) == 4.5)
+check("the bound target is untouched by it", m2.read_float64(0x8400) != 4.5)
 
 print("\nrebinding follows a restart")
 m2.bind(4242)

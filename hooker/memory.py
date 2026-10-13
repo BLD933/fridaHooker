@@ -8,6 +8,12 @@ left the live game altered.
 Every read returns None rather than raising when the address is unmapped, matching
 Device.read_mem. Pointer walking depends on that: a null slot in the middle of an array
 is normal, and an exception there loses the whole walk.
+
+THE PID IS A KEYWORD. `bind(pid)` makes every call target one process, so the common
+call is `m.write_pair(cue + 0x30, 250.0, 0.0)`. Keeping pid positional instead would
+bind `pid` to the address on a 3-argument call -- which is not a type error, just a
+write to the wrong process, so it fails silently. It was the bug the first live run of
+the example hit, and it is why pid sits after the payload and defaults to None.
 """
 import struct
 
@@ -24,8 +30,7 @@ class Memory:
         self.device = device
         # When set, every method below may be called without an explicit pid. A Memory
         # bound to a live target stops threading `pid` through every line of a script,
-        # which is pure friction -- but it is bound, so `bind()` makes the target explicit
-        # once instead of implicit everywhere.
+        # which is pure friction.
         self.pid = None
 
     def bind(self, pid) -> "Memory":
@@ -43,78 +48,78 @@ class Memory:
 
     # ------------------------------------------------------------------ read
 
-    def read(self, pid, addr: int, n: int) -> bytes | None:
+    def read(self, addr: int, n: int, pid=None) -> bytes | None:
         return self.device.read_mem(self._pid(pid), addr, n)
 
-    def read_int32(self, pid, addr: int) -> int | None:
-        b = self.read(pid, addr, 4)
+    def read_int32(self, addr: int, pid=None) -> int | None:
+        b = self.read(addr, 4, pid)
         return struct.unpack("<i", b)[0] if b else None
 
-    def read_uint32(self, pid, addr: int) -> int | None:
-        b = self.read(pid, addr, 4)
+    def read_uint32(self, addr: int, pid=None) -> int | None:
+        b = self.read(addr, 4, pid)
         return struct.unpack("<I", b)[0] if b else None
 
-    def read_int64(self, pid, addr: int) -> int | None:
-        b = self.read(pid, addr, 8)
+    def read_int64(self, addr: int, pid=None) -> int | None:
+        b = self.read(addr, 8, pid)
         return struct.unpack("<q", b)[0] if b else None
 
-    def read_float64(self, pid, addr: int) -> float | None:
-        b = self.read(pid, addr, 8)
+    def read_float64(self, addr: int, pid=None) -> float | None:
+        b = self.read(addr, 8, pid)
         return struct.unpack("<d", b)[0] if b else None
 
-    def read_ptr(self, pid, addr: int) -> int | None:
+    def read_ptr(self, addr: int, pid=None) -> int | None:
         """Read a pointer. None if unmapped OR not a plausible heap pointer.
 
         Both failures return None on purpose. The caller walking an array wants a single
         "stop here" value, and distinguishing them costs a round trip to learn nothing
         useful.
         """
-        b = self.read(pid, addr, 8)
+        b = self.read(addr, 8, pid)
         if not b:
             return None
         v = struct.unpack("<Q", b)[0]
         return v if MIN_POS <= v <= MAX_POS else None
 
-    def read_struct(self, pid, addr: int, fmt: str) -> tuple | None:
+    def read_struct(self, addr: int, fmt: str, pid=None) -> tuple | None:
         """Read a struct with a `struct` format string, e.g. '<dd' for two doubles."""
         n = struct.calcsize(fmt)
-        b = self.read(pid, addr, n)
+        b = self.read(addr, n, pid)
         return struct.unpack(fmt, b) if b else None
+
+    def read_byte(self, addr: int, pid=None) -> int | None:
+        b = self.read(addr, 1, pid)
+        return b[0] if b else None
 
     # ----------------------------------------------------------------- write
 
-    def write_int32(self, pid, addr: int, val: int) -> None:
+    def write_int32(self, addr: int, val: int, pid=None) -> None:
         self.device.write_mem(self._pid(pid), addr, struct.pack("<i", val))
 
-    def write_uint32(self, pid, addr: int, val: int) -> None:
+    def write_uint32(self, addr: int, val: int, pid=None) -> None:
         self.device.write_mem(self._pid(pid), addr, struct.pack("<I", val))
 
-    def write_int64(self, pid, addr: int, val: int) -> None:
+    def write_int64(self, addr: int, val: int, pid=None) -> None:
         self.device.write_mem(self._pid(pid), addr, struct.pack("<q", val))
 
-    def write_float64(self, pid, addr: int, val: float) -> None:
+    def write_float64(self, addr: int, val: float, pid=None) -> None:
         self.device.write_mem(self._pid(pid), addr, struct.pack("<d", val))
 
-    def write_struct(self, pid, addr: int, fmt: str, *vals) -> None:
+    def write_struct(self, addr: int, fmt: str, *vals, pid=None) -> None:
         self.device.write_mem(self._pid(pid), addr, struct.pack(fmt, *vals))
 
-    def write_byte(self, pid, addr: int, val: int) -> None:
+    def write_byte(self, addr: int, val: int, pid=None) -> None:
         self.device.write_mem(self._pid(pid), addr, bytes([val & 0xFF]))
-
-    def read_byte(self, pid, addr: int) -> int | None:
-        b = self.read(pid, addr, 1)
-        return b[0] if b else None
 
     # ------------------------------------------------------------- composites
 
-    def read_pair(self, pid, addr: int) -> tuple | None:
+    def read_pair(self, addr: int, pid=None) -> tuple | None:
         """Two adjacent doubles, the shape of every position/velocity pair here."""
-        return self.read_struct(pid, addr, "<dd")
+        return self.read_struct(addr, "<dd", pid)
 
-    def write_pair(self, pid, addr: int, a: float, b: float) -> None:
-        self.write_struct(pid, addr, "<dd", a, b)
+    def write_pair(self, addr: int, a: float, b: float, pid=None) -> None:
+        self.write_struct(addr, "<dd", a, b, pid=pid)
 
-    def read_pointer_array(self, pid, array: int, limit: int = 64) -> list:
+    def read_pointer_array(self, array: int, limit: int = 64, pid=None) -> list:
         """Walk an array of 8-byte pointers until one leaves the heap or `limit` is hit.
 
         The array is 8 bytes per slot. Reading BALL_SIZE bytes and unpacking every qword
@@ -124,22 +129,22 @@ class Memory:
         """
         out = []
         for i in range(limit):
-            p = self.read_ptr(pid, array + i * 8)
+            p = self.read_ptr(array + i * 8, pid)
             if p is None:
                 break
             out.append(p)
         return out
 
-    def save(self, pid, addrs, size: int) -> dict:
+    def save(self, addrs, size: int, pid=None) -> dict:
         """Snapshot raw bytes at each address, for restore."""
         gold = {}
         for a in addrs:
-            b = self.read(pid, a, size)
+            b = self.read(a, size, pid)
             if b is not None:
                 gold[a] = b
         return gold
 
-    def restore(self, pid, gold: dict) -> int:
+    def restore(self, gold: dict, pid=None) -> int:
         """Write saved bytes back. Never raises -- cleanup that can fail is cleanup that
         will. Returns how many were restored."""
         n = 0
@@ -151,10 +156,10 @@ class Memory:
                 pass
         return n
 
-    def verify(self, pid, gold: dict) -> list:
+    def verify(self, gold: dict, pid=None) -> list:
         """Addresses whose current bytes differ from what was saved."""
         bad = []
         for a, blob in gold.items():
-            if self.read(pid, a, len(blob)) != blob:
+            if self.read(a, len(blob), pid) != blob:
                 bad.append(a)
         return bad

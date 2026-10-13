@@ -34,7 +34,7 @@ class Gate:
 
     def __enter__(self):
         pid = self.hook.pid
-        self._saved = self.hook.memory.read(pid, self.addr, 1)
+        self._saved = self.hook.memory.read(self.addr, 1)
         if self._saved is None:
             raise RuntimeError(f"gate byte at {self.addr:#x} is unmapped")
         self.hook.device.hold_byte(pid, self.addr, self.value, self.secs)
@@ -115,7 +115,7 @@ class PhysicsGate(Gate):
                 "the tid is wrong or the game is mid-shot, not that the code is dead.")
 
         self.addr = x22
-        self._dt = hook.memory.read(pid, x22 + 8, 8)
+        self._dt = hook.memory.read(x22 + 8, 8)
         Gate.__enter__(self)
 
         self.array = hook.capture_array(self.fetch, self.hook.tid)
@@ -144,7 +144,7 @@ class PhysicsGate(Gate):
     def __exit__(self, *exc):
         hook = self.hook
         if self._gold:
-            hook.memory.restore(hook.pid, self._gold)
+            hook.memory.restore(self._gold)
         if self._dt is not None:
             try:
                 hook.memory.device.write_mem(hook.pid, self.addr + 8, self._dt)
@@ -156,5 +156,5 @@ class PhysicsGate(Gate):
         """(ok, addresses still differing). Cheap enough to call after the block."""
         if not self._gold:
             return True, []
-        bad = self.hook.memory.verify(self.hook.pid, self._gold)
+        bad = self.hook.memory.verify(self._gold)
         return not bad, bad
