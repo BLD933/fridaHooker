@@ -10,28 +10,35 @@ Device.read_mem. Pointer walking depends on that: a null slot in the middle of a
 is normal, and an exception there loses the whole walk.
 
 THE PID IS A KEYWORD. `bind(pid)` makes every call target one process, so the common
-call is `m.write_pair(cue + 0x30, 250.0, 0.0)`. Keeping pid positional instead would
+call is `m.write_pair(addr + 0x18, 250.0, 0.0)`. Keeping pid positional instead would
 bind `pid` to the address on a 3-argument call -- which is not a type error, just a
 write to the wrong process, so it fails silently. It was the bug the first live run of
 the example hit, and it is why pid sits after the payload and defaults to None.
+
+HEAP RANGE IS A PARAMETER, not a constant of this module. Whether a value is "a pointer"
+depends on the device and the allocator, so `read_ptr` takes the range and defaults to
+the one measured on the target hardware. A target that uses a different allocator
+passes its own rather than silently walking nothing.
 """
 import struct
 
 from .device import Device
 
-# Plausible heap range on this device. Used to tell "a null terminator" from "a pointer
-# that happens to be small", which matters when walking pointer arrays.
-MIN_POS = 0x7000000000
-MAX_POS = 0x8000000000
+# Measured on the Samsung SM-A037G this was developed against. Override per target.
+DEFAULT_MIN_POS = 0x7000000000
+DEFAULT_MAX_POS = 0x8000000000
 
 
 class Memory:
-    def __init__(self, device: Device):
+    def __init__(self, device: Device, min_pos: int = DEFAULT_MIN_POS,
+                 max_pos: int = DEFAULT_MAX_POS):
         self.device = device
         # When set, every method below may be called without an explicit pid. A Memory
         # bound to a live target stops threading `pid` through every line of a script,
         # which is pure friction.
         self.pid = None
+        self.min_pos = min_pos
+        self.max_pos = max_pos
 
     def bind(self, pid) -> "Memory":
         """Bind to a target process, so calls need no pid argument."""
@@ -68,7 +75,7 @@ class Memory:
         return struct.unpack("<d", b)[0] if b else None
 
     def read_ptr(self, addr: int, pid=None) -> int | None:
-        """Read a pointer. None if unmapped OR not a plausible heap pointer.
+        """Read a pointer. None if unmapped OR outside the heap range.
 
         Both failures return None on purpose. The caller walking an array wants a single
         "stop here" value, and distinguishing them costs a round trip to learn nothing
@@ -78,7 +85,7 @@ class Memory:
         if not b:
             return None
         v = struct.unpack("<Q", b)[0]
-        return v if MIN_POS <= v <= MAX_POS else None
+        return v if self.min_pos <= v <= self.max_pos else None
 
     def read_struct(self, addr: int, fmt: str, pid=None) -> tuple | None:
         """Read a struct with a `struct` format string, e.g. '<dd' for two doubles."""
@@ -122,10 +129,10 @@ class Memory:
     def read_pointer_array(self, array: int, limit: int = 64, pid=None) -> list:
         """Walk an array of 8-byte pointers until one leaves the heap or `limit` is hit.
 
-        The array is 8 bytes per slot. Reading BALL_SIZE bytes and unpacking every qword
-        instead -- which is what an early version did -- walks 48 slots to find 16 balls
-        and discards the rest only because they fail the caller's validator, so the count
-        became a side effect of the filter rather than a known fact.
+        The array is 8 bytes per slot. Reading a whole struct's worth of bytes and
+        unpacking every qword instead -- which is what an early version did -- walks 48
+        slots to find 16 balls and discards the rest only because they fail the caller's
+        validator, so the count became a side effect of the filter rather than a fact.
         """
         out = []
         for i in range(limit):

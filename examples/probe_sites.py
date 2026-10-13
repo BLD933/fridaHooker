@@ -13,16 +13,14 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hooker import Hook
-from hooker.gate import PhysicsGate
-
-PKG = "com.miniclip.eightballpool"
+from hooker.targets.eightballpool import PKG, PhysicsGate, find_step_and_fetch
 
 
 def main():
     hook = Hook(PKG)
-    step, fetch = hook.find_step_and_fetch()
+    step, fetch = find_step_and_fetch(hook)
 
-    with hook.physics_gate(secs=120) as g:
+    with PhysicsGate(hook) as g:
         tid = hook.tid
         print(f"gate byte {g.addr:#x} held at {tid}")
         print(f"step {step:#x}  fetch {fetch:#x}  array {g.array:#x}")

@@ -11,8 +11,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hooker import Hook
-
-PKG = "com.miniclip.eightballpool"
+from hooker.targets.eightballpool import PKG, PhysicsGate
 
 
 def main():
@@ -22,14 +21,15 @@ def main():
     hook = Hook(PKG)
     print(f"pid={hook.pid}  base={hook.base:#x}")
 
-    with hook.physics_gate() as g:
+    with PhysicsGate(hook) as g:
         print(f"gate byte {g.addr:#x} held; {len(g.balls)} balls; "
               f"step={g.step:#x} fetch={g.fetch:#x}")
 
         cue = g.cue()
-        before = hook.ball(cue)
+        before = g.ball(cue)
         print(f"cue at ({before['x']:.3f}, {before['y']:.3f})")
 
+        # hook.pid binds hook.memory, so no pid argument is needed.
         hook.memory.write_pair(cue + 0x30, vx, vy)
         back = hook.memory.read_pair(cue + 0x30)
         print(f"injected v=({vx:.1f}, {vy:.1f}) -> readback "
@@ -37,7 +37,7 @@ def main():
 
         import time
         time.sleep(3.0)
-        after = hook.ball(cue)
+        after = g.ball(cue)
         print(f"after: ({after['x']:.3f}, {after['y']:.3f})  "
               f"moved {abs(after['x'] - before['x']):.1f} units")
 

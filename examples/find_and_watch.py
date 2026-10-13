@@ -22,12 +22,10 @@ def main():
     step = hook.find_function(PROLOGUE)
     print(f"step at {step:#x}")
 
-    res = hook.watcher.trap(hook.tid or hook.thread_reaching(step),
-                            step, ["x0", "x1"], secs=15, n_want=2)
-    print(f"traps={res.traps}  slot order={res.slot_order}")
-    for i, r in enumerate(res.regs):
-        print(f"  trap {i}: " + "  ".join(f"{k}={v:#x}" for k, v in r.items()))
-    if not res.fired:
+    for regs in hook.watch(step, regs=["x0", "x1"], secs=15):
+        print("  " + "  ".join(f"{k}={v:#x}" for k, v in regs.items()))
+        break
+    else:
         print("the step did not fire -- wrong tid, or the game is not at a table")
         return 1
     return 0

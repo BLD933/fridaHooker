@@ -122,9 +122,19 @@ class Watch:
         for sample in res.regs:
             yield sample
 
-    def count(self, tid, addr: int, secs: int = 6) -> int:
-        """Trap count for one address. The cheap liveness question."""
-        return self.trap(tid, addr, ["x0"], secs, n_want=1).traps
+    def count(self, tid, addr: int, secs: int = 6, control=None) -> int:
+        """Trap count for one address -- the cheap liveness question.
+
+        Pass `control` (an address that must fire) and this refuses to return a number
+        it cannot trust. Without that, a bare zero is ambiguous between "this code does
+        not run", "the gate is not held", "the tid is wrong" and "the process exited",
+        and those have very different consequences. Two conclusions in this project were
+        wrong for exactly that reason.
+        """
+        if control is None:
+            return self.trap(tid, addr, ["x0"], secs, n_want=1).traps
+        counts = self.liveness(tid, [addr], secs, control=control)
+        return counts.get(addr, -1)
 
     def liveness(self, tid, addrs, secs: int = 6, control=None) -> dict:
         """Trap counts for several addresses, with an optional control.

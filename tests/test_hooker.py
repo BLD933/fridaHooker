@@ -1,16 +1,17 @@
-"""Offline tests for hooker. No device, no network -- a fake Device underneath.
+"""Offline tests for hooker. No device, no network -- a FakeDevice underneath.
 
-These cover the parts that produced wrong answers when they were hand-rolled: register
-mask arithmetic, rdwatch output parsing, typed memory packing, pointer-array bounds, and
-the Gate cleanup path.
+These cover the parts that produced wrong answers when hand-rolled: register mask
+arithmetic, rdwatch output parsing, typed memory packing, pointer-array bounds, the
+positional-pid trap, and the function finder's instruction-boundary check.
+
+Run with pytest, or directly for a summary.
 """
 import os
 import struct
 import sys
 
-# Relative to this file, not an absolute path to some other checkout. The tests were
-# silently importing a DIFFERENT copy of hooker and passing against it while the code
-# under test went unexercised.
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from hooker.memory import Memory
@@ -20,9 +21,8 @@ from hooker.watch import Watch, mask_for
 class FakeDevice:
     """An in-memory process, byte-addressed, per pid.
 
-    Keyed by pid so that "an explicit pid writes elsewhere" is actually testable --
-    with one shared map, a write under any pid lands in the same place and the test
-    cannot tell the two apart.
+    Keyed by pid so "an explicit pid writes elsewhere" is actually testable -- with one
+    shared map a write under any pid lands in the same place and the test cannot tell.
     """
 
     def __init__(self):
@@ -33,9 +33,7 @@ class FakeDevice:
 
     def _m(self, pid):
         key = str(pid)
-        if key not in self.mem:
-            self.mem[key] = {}
-        return self.mem[key]
+        return self.mem.setdefault(key, {})
 
     def sh(self, cmd, timeout=60):
         self.commands.append(cmd)
@@ -54,162 +52,216 @@ class FakeDevice:
                 f"write_mem got a dict at {addr:#x}. If this came from a snapshot, it is "
                 "the parsed element, not the bytes: pass element 1, not element 2.")
         if not isinstance(data, (bytes, bytearray)):
-            raise TypeError(f"write_mem expects bytes at {addr:#x}, "
-                            f"got {type(data).__name__}")
+            raise TypeError(f"write_mem expects bytes at {addr:#x}")
         m = self._m(pid)
         for i, b in enumerate(bytes(data)):
             m[addr + i] = b
 
-    def stop_holdbyte(self):
-        self.running = False
-
-    def hold_byte(self, pid, addr, value, secs, background=True):
-        self.running = True
-        self.commands.append(f"holdbyte {addr:X} {value:02X} {secs}")
-
     def probe(self, tid, addrs, secs):
         return {a: 0 for a in addrs}
 
+    def hold_byte(self, pid, addr, value, secs, background=True):
+        self.commands.append(f"holdbyte {addr:X} {value:02X} {secs}")
 
-FAILS = []
-
-
-def check(name, cond, detail=""):
-    if cond:
-        print(f"  ok   {name}")
-    else:
-        print(f"  FAIL {name} {detail}")
-        FAILS.append(name)
+    def stop_holdbyte(self):
+        self.running = False
 
 
-print("register mask arithmetic")
-check("x8 alone", mask_for(["x8"]) == 1 << 8, hex(mask_for(["x8"])))
-check("the documented mask reproduces",
-      mask_for(["x8", "x22", "x26"]) == 0x4400100,
-      hex(mask_for(["x8", "x22", "x26"])))
-check("sp is bit 31", mask_for(["sp"]) == 1 << 31)
-check("the mask I hand-wrote once reproduces exactly",
-      0x4040004 == mask_for(["x2", "x18", "x26"]),
-      hex(mask_for(["x2", "x18", "x26"])))
-check("...and that is NOT the set I meant, which is why it read empty",
-      0x4040004 != mask_for(["x8", "x22", "x26"]))
+@pytest.fixture
+def dev():
+    return FakeDevice()
 
-print("\nrdwatch output parsing")
+
+@pytest.fixture
+def mem(dev):
+    # Bound, because that is how the API is meant to be used: one bind, then no pid
+    # argument anywhere. Tests that care about the binding itself use Memory directly.
+    return Memory(dev).bind("1234")
+
+
+# ------------------------------------------------------------ register masks
+
+def test_mask_single_register():
+    assert mask_for(["x8"]) == 1 << 8
+
+
+def test_mask_documented_set_reproduces():
+    assert mask_for(["x8", "x22", "x26"]) == 0x4400100
+
+
+def test_mask_sp_is_bit_31():
+    assert mask_for(["sp"]) == 1 << 31
+
+
+def test_mask_is_arithmetic_not_recalled():
+    # The hand-written mask that bit us WAS correct arithmetic -- for the WRONG registers.
+    assert 0x4040004 == mask_for(["x2", "x18", "x26"])
+    assert 0x4040004 != mask_for(["x8", "x22", "x26"])
+
+
+# -------------------------------------------------------- rdwatch parsing
+
 SAMPLE = """tid=21751 addr=0x74ccf2cf50 ring=[0x1000,0x9000) slots=3 (mask=0x4400100)
 slot order: x8 x22 x26
   ip=0x74ccf2cf50 x8=0x748ea32880 x22=0x74f25d7068 x26=0x753be1ab30
   ip=0x74ccf2cf50 x8=0x748ea32880 x22=0x74f25d7068 x26=0
 traps=160
 """
-fake = FakeDevice()
-fake.sh_out = SAMPLE
-res = Watch(fake).trap(21751, 0x74CCF2CF50, ["x8", "x22", "x26"], secs=10)
-check("trap count", res.traps == 160, res.traps)
-check("slot order parsed", res.slot_order == ["x8", "x22", "x26"], res.slot_order)
-check("two samples", len(res.regs) == 2, len(res.regs))
-check("x8 decoded", res.regs[0].get("x8") == 0x748EA32880,
-      hex(res.regs[0].get("x8", 0)))
-check("ip is not treated as a register", "ip" not in res.regs[0])
-check("fired is true", bool(res))
 
-print("\nrdwatch with nothing")
-fake.sh_out = "traps=0 shown=0 head=0 tail=0"
-res0 = Watch(fake).trap(21751, 0x1234, ["x0"], secs=5)
-check("zero traps", res0.traps == 0)
-check("not fired", not res0.fired)
-check("bool is False", not bool(res0))
-check("first() is None", res0.first() is None)
 
-print("\nliveness control")
-w = Watch(fake)
-try:
-    w.liveness(21751, [0x1111, 0x2222], control=0x3333)
-    check("silent control raises", False, "no exception")
-except RuntimeError as e:
-    check("silent control raises", "control" in str(e))
+def test_trap_count_and_samples(dev):
+    dev.sh_out = SAMPLE
+    res = Watch(dev).trap(21751, 0x74CCF2CF50, ["x8", "x22", "x26"], secs=10)
+    assert res.traps == 160
+    assert res.slot_order == ["x8", "x22", "x26"]
+    assert len(res.regs) == 2
+    assert res.regs[0]["x8"] == 0x748EA32880
 
-print("\ntyped memory")
-m = Memory(fake)
-pid = 1234
-m.write_float64(0x1000, 3.5, pid)
-check("float64 round-trips", m.read_float64(0x1000, pid) == 3.5)
-m.write_int32(0x2000, -7, pid)
-check("int32 round-trips", m.read_int32(0x2000, pid) == -7)
-m.write_pair(0x3000, 1.25, -2.5, pid)
-check("pair round-trips", m.read_pair(0x3000, pid) == (1.25, -2.5))
 
-print("\npointer reading rejects non-pointers")
-# A pointer must be planted as 8 raw bytes. write_pair would pack it as a DOUBLE,
-# which is how these two tests first failed -- 0x7480000000 as a float is 7.4e9 and
-# the resulting bytes are not a pointer at all.
-m.device.write_mem(pid, 0x4000, struct.pack("<Q", 0))
-check("zero is not a pointer", m.read_ptr(0x4000, pid) is None)
-m.device.write_mem(pid, 0x4000, struct.pack("<Q", 0x7480000000))
-check("heap pointer is a pointer", m.read_ptr(0x4000, pid) == 0x7480000000)
+def test_ip_is_not_a_register(dev):
+    dev.sh_out = SAMPLE
+    res = Watch(dev).trap(21751, 0x74CCF2CF50, ["x8", "x22", "x26"], secs=10)
+    assert "ip" not in res.regs[0]
 
-print("\npointer array stops at the first gap")
-base = 0x5000
-balls = [0x7480000000, 0x7480000400, 0, 0x7480000800]
-for i, v in enumerate(balls):
-    m.device.write_mem(pid, base + i * 8, struct.pack("<Q", v))
-got = m.read_pointer_array(base, pid=pid)
-check("stops at the null slot, ignoring what follows", got == [0x7480000000, 0x7480000400],
-      [hex(g) for g in got])
 
-print("\nsave / restore / verify")
-m.write_float64(0x6000, 99.0, pid)
-gold = m.save([0x6000], 8, pid)
-m.write_float64(0x6000, 1.0, pid)
-check("verify detects the change", m.verify(gold, pid) == [0x6000])
-m.restore(gold, pid)
-check("verify clean after restore", m.verify(gold, pid) == [])
-check("restore count", m.restore(gold, pid) == 1)
+def test_zero_traps_is_not_falsy_data(dev):
+    dev.sh_out = "traps=0 shown=0 head=0 tail=0"
+    res = Watch(dev).trap(21751, 0x1234, ["x0"], secs=5)
+    assert res.traps == 0
+    assert not res.fired
+    assert not bool(res)
+    assert res.first() is None
 
-print("\nwrite_mem rejects a dict")
-try:
-    fake.write_mem(pid, 0x7000, {"x": 1})
-    check("dict rejected", False, "no exception")
-except TypeError as e:
-    check("dict rejected", True)
-    check("message explains the snapshot tuple shape",
-          "parsed" in str(e) and "element 1" in str(e), str(e))
 
-print("\nunbound Memory demands a pid")
-m2 = Memory(fake)
-try:
-    m2.read_float64(0x1000)
-    check("unbound read raises", False, "no exception")
-except RuntimeError as e:
-    check("unbound read raises", True)
-    check("message says how to fix it", "bind(" in str(e), str(e))
+def test_liveness_raises_when_control_is_silent(dev):
+    """The guard that turned two broken probes into honest failures."""
+    with pytest.raises(RuntimeError, match="control"):
+        Watch(dev).liveness(21751, [0x1111, 0x2222], control=0x3333)
 
-print("\nbound Memory needs no pid argument")
-m2.bind(pid)
-m2.write_float64(0x8000, 2.5)
-check("read with no pid works when bound", m2.read_float64(0x8000) == 2.5)
-m2.write_int32(0x8100, 11)
-check("int32 too", m2.read_int32(0x8100) == 11)
 
-print("\nthe bug this signature shape prevents: addr must never land in pid")
-# With pid positional-first, write_pair(addr, a, b) binds pid=addr and leaves `b`
-# missing -- a TypeError, luckily. write_float64(addr, val) would NOT error: it would
-# silently write to process `addr`. So assert the address is used as an address.
-before = m2.read_float64(0x8200)
-m2.write_float64(0x8200, 7.5)
-check("addr went to the address, not to pid", m2.read_float64(0x8200) == 7.5)
-check("...and no process named 0x8200 was written", before is None or before != 7.5)
-m2.write_pair(0x8300, 1.5, -1.5)
-check("write_pair with 3 args lands on the address",
-      m2.read_pair(0x8300) == (1.5, -1.5))
+# ------------------------------------------------------------- typed memory
 
-print("\nexplicit pid still overrides the binding")
-m2.write_float64(0x8400, 4.5, pid=9999)
-check("explicit pid used", m2.read_float64(0x8400, pid=9999) == 4.5)
-check("the bound target is untouched by it", m2.read_float64(0x8400) != 4.5)
+def test_float64_round_trips(mem):
+    mem.write_float64(0x1000, 3.5)
+    assert mem.read_float64(0x1000) == 3.5
 
-print("\nrebinding follows a restart")
-m2.bind(4242)
-check("pid updated", m2.pid == "4242")
 
-print(f"\n{'ALL PASS' if not FAILS else str(len(FAILS)) + ' FAILURES: ' + ', '.join(FAILS)}")
-sys.exit(1 if FAILS else 0)
+def test_int32_round_trips(mem):
+    mem.write_int32(0x2000, -7)
+    assert mem.read_int32(0x2000) == -7
+
+
+def test_pair_round_trips(mem):
+    mem.write_pair(0x3000, 1.25, -2.5)
+    assert mem.read_pair(0x3000) == (1.25, -2.5)
+
+
+def test_zero_is_not_a_pointer(mem, dev):
+    dev.write_mem("1234", 0x4000, struct.pack("<Q", 0))
+    assert mem.read_ptr(0x4000) is None
+
+
+def test_heap_pointer_is_a_pointer(mem, dev):
+    # Planted as raw bytes on purpose. Packing an integer as a DOUBLE -- which is what
+    # this test first did -- produces bytes that are not a pointer at all.
+    dev.write_mem("1234", 0x4000, struct.pack("<Q", 0x7480000000))
+    assert mem.read_ptr(0x4000) == 0x7480000000
+
+
+def test_heap_range_is_configurable(dev):
+    """A target with a different allocator should not walk nothing silently."""
+    m = Memory(dev, min_pos=0x1000, max_pos=0x2000).bind("1234")
+    dev.write_mem("1234", 0x4000, struct.pack("<Q", 0x1500))
+    assert m.read_ptr(0x4000) == 0x1500
+
+
+# ------------------------------------------------------------ pointer arrays
+
+def test_pointer_array_stops_at_the_gap(mem, dev):
+    slots = [0x7480000000, 0x7480000400, 0, 0x7480000800]
+    for i, v in enumerate(slots):
+        dev.write_mem("1234", 0x5000 + i * 8, struct.pack("<Q", v))
+    assert mem.read_pointer_array(0x5000) == [0x7480000000, 0x7480000400]
+
+
+# ------------------------------------------------------------ save / restore
+
+def test_verify_detects_a_change(mem):
+    mem.write_float64(0x6000, 99.0)
+    gold = mem.save([0x6000], 8)
+    mem.write_float64(0x6000, 1.0)
+    assert mem.verify(gold) == [0x6000]
+
+
+def test_restore_then_verify_is_clean(mem):
+    mem.write_float64(0x6000, 99.0)
+    gold = mem.save([0x6000], 8)
+    mem.write_float64(0x6000, 1.0)
+    mem.restore(gold)
+    assert mem.verify(gold) == []
+
+
+def test_restore_counts(mem):
+    mem.write_float64(0x6000, 99.0)
+    gold = mem.save([0x6000], 8)
+    assert mem.restore(gold) == 1
+
+
+# --------------------------------------------------------------- write guard
+
+def test_write_rejects_a_dict(dev):
+    with pytest.raises(TypeError, match="element 1"):
+        dev.write_mem("1234", 0x7000, {"x": 1})
+
+
+# ------------------------------------------------------------- pid binding
+
+def test_unbound_memory_demands_a_pid(dev):
+    with pytest.raises(RuntimeError, match=r"bind\("):
+        Memory(dev).read_float64(0x1000)
+
+
+def test_bound_memory_needs_no_pid(dev):
+    m = Memory(dev).bind("1234")
+    m.write_float64(0x8000, 2.5)
+    assert m.read_float64(0x8000) == 2.5
+
+
+def test_address_never_lands_in_pid(dev):
+    """The silent one: write_float64(addr, val) is two arguments and raises nothing."""
+    m = Memory(dev).bind("1234")
+    m.write_float64(0x8200, 7.5)
+    assert m.read_float64(0x8200) == 7.5
+    m.write_pair(0x8300, 1.5, -1.5)
+    assert m.read_pair(0x8300) == (1.5, -1.5)
+
+
+def test_explicit_pid_overrides_the_binding(dev):
+    m = Memory(dev).bind("1234")
+    m.write_float64(0x8400, 4.5, pid="9999")
+    assert m.read_float64(0x8400, pid="9999") == 4.5
+    assert m.read_float64(0x8400) != 4.5
+
+
+def test_rebinding_follows_a_restart(dev):
+    m = Memory(dev).bind("1234").bind("4242")
+    assert m.pid == "4242"
+
+
+# ------------------------------------------------- function finder boundaries
+
+def test_find_function_rejects_a_partial_instruction_pattern(dev):
+    """A pattern that is not a whole number of instructions cannot be a prologue."""
+    class H:
+        package = "x"
+        device = dev
+        def pid(self): return "1"
+    from hooker.hook import Hook
+    h = Hook.__new__(Hook)          # bypass __init__, which needs a device
+    h.device, h.package = dev, "x"
+    with pytest.raises(ValueError, match="whole number of instructions"):
+        h.find_function("fd7b")
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))

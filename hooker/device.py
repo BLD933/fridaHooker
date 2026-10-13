@@ -67,9 +67,9 @@ class Device:
     def write_mem(self, pid, addr: int, data: bytes) -> None:
         """Write bytes into the target.
 
-        A dict is rejected at the call. A restore path that raises on a type AFTER the
-        game has already been mutated is not a restore path -- that exact bug stranded the
-        cue ball at x=100.883 for a session.
+        A dict is rejected at the call. A restore path that raises on a type AFTER
+        the target has already been mutated is not a restore path -- that exact bug
+        stranded a live object mid-session.
         """
         if isinstance(data, dict):
             raise TypeError(
