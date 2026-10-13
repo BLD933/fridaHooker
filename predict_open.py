@@ -102,11 +102,21 @@ finally:
     P.write_mem(pid, X22, saved_flag)
     P.write_mem(pid, X22 + 8, saved_dt)
     print(f"\nrestored {len(gold or {})} balls, the flag and the dt")
-# WHY THE READBACK DOES NOT MATCH. The injected velocity is overwritten before it can
-# be read back -- run 1 wrote (250, 0) and read (3.6, -0.76); run 2 wrote (-180, 140)
-# and read (42.5, -26.5). With the gate held open the engine is simulating every frame
-# and it owns the ball velocity fields, so the trajectory reported is the engine's own,
-# not an echo of the number written. The impulse still selects the shot -- the two runs
-# sent the cue opposite ways and the table resolved differently -- but it does not
-# parameterise the result the way this script's arguments suggest. Treat vx/vy as a
-# seed, not as a target.
+# THE INJECTED VELOCITY IS A REAL INPUT -- this comment previously said otherwise, on
+# the strength of a readback that looked like the write had failed. It had not. What
+# happens is drag: the engine decelerates the ball every frame, so a write of 220 reads
+# back lower moments later. Sampled densely:
+#
+#     wrote  50.0 ->  35.1  33.2  31.2  29.3  27.2  25.5   (smooth decay, pure drag)
+#     wrote 220.0 -> 195.5 162.2 155.4 153.6   1.9  25.5   (cue reached the rack)
+#     wrote 2000.0 -> -249.9 -188.5 68.8  43.0 -30.5 35.0   (chaotic, as expected)
+#
+# So the field is authoritative and the earlier conclusion -- that the engine overwrites
+# it and the argument only seeds the shot -- was wrong. What the argument controls is
+# DISTANCE, through a monotonic curve measured over open table:
+#
+#      20.0 ->   9.9      30.0 ->  22.3      55.0 ->  74.9      70.0 -> 113.9
+#
+# and past ~40 the cue reaches the rack and collisions dominate, so the numbers stop
+# being a clean function of the write. Sweep below the rack if you want a repeatable
+# aiming relation; above it, every run is a real break and the physics is the point.

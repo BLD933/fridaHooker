@@ -384,11 +384,45 @@ With the byte held, the fetch traps **48 times**, `x8 = 0x74956b0480`, 16 balls 
 the cue is injected, and all 16 move. `predict_open.py` does the whole thing — capture,
 inject, read, restore — with no gesture at all.
 
-**One honest limit.** The injected velocity is overwritten before it can be read back:
-run 1 wrote `(250, 0)` and read `(3.6, -0.76)`; run 2 wrote `(-180, 140)` and read
-`(42.5, -26.5)`. With the gate open the engine owns those fields every frame. The impulse
-still selects the shot — the two runs sent the cue opposite ways and the table resolved
-differently — but `vx/vy` **seed** the shot, they do not parameterise the result.
+**One honest limit — and a correction to it.** The first version of this section said
+the injected velocity is overwritten before it can be read back, and that `vx/vy` only
+*seed* the shot rather than parameterise it. **That was wrong**, and the reason it looked
+wrong is that I mistook drag for rejection.
+
+`BALL_POS` (`+0x20`/`+0x28`) and `BALL_VEL` (`+0x30`/`+0x38`) are both correct — confirmed
+by diffing the struct while the ball travels, where exactly those four doubles change and
+`+0x48` shows the drag term (`-1.755`). The engine decelerates every frame, so a write
+reads back lower a moment later:
+
+```
+wrote   50.0 ->  35.1  33.2  31.2  29.3  27.2  25.5    smooth decay, pure drag
+wrote  220.0 -> 195.5 162.2 155.4 153.6   1.9  25.5    cue reached the rack
+wrote 2000.0 -> -249.9 -188.5 68.8  43.0 -30.5 35.0    chaotic, as expected
+```
+
+The velocity is a real input, and it controls **distance** through a monotonic curve
+measured over open table:
+
+```
+ 20.0 ->   9.9      30.0 ->  22.3      55.0 ->  74.9      70.0 -> 113.9
+```
+
+Past ~40 the cue reaches the rack, collisions take over, and the result stops being a
+clean function of the write. That is not a limitation of the hook — that is a real
+break, which is the more interesting thing to be able to ask for.
+
+### On calling the engine directly
+
+Calling `step` yourself is the obvious design and it does not work here: `objcall` has
+to plant a BRK in `.text` (a real code patch, not the debug registers) and AppDome
+SIGKILLs the process — reproduced twice. But the question behind it has a better answer
+than the direct call, and it is already running: hold the gate byte and the engine calls
+its own integrator, on the engine's own thread, as fast as it wants to. The only thing
+given up is *when* it runs, not *what* it computes.
+
+So the engine is the oracle either way. The difference is that holding the byte asks the
+real question — "where does this rack end up from this impulse" — instead of
+manufacturing one.
 
 ### No synthetic shot: measured, not assumed
 
