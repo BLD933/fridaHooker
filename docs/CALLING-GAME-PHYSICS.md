@@ -918,3 +918,72 @@ Consequence for the larger goal: **"win 100%" has no definition yet.** Not becau
 detection is hard to find, but because it has never been seen happen. Everything
 downstream — what state a pocketed ball takes, what the win check reads, whether a
 committed rack is recognised — is unknown until one real pocket is captured.
+
+## BALL_VEL is an output, not an input
+
+This invalidates `aim_solver.py` and corrects the "velocity is a real input" claim made
+two commits ago. That claim rested on a readback taken 150 ms later, and the mistake has
+now been traced to its cause.
+
+**The measurement.** Write a velocity at `+0x30`, read it back within 3 ms, and compare
+what was written with where the ball actually goes:
+
+```
+   write       readback 0ms        settled delta
+ (  0, -70)    (  0.0,  0.0)       (  0.00, -19.44)   correct sign
+ (  0,-110)    (  0.0,  8.0)       (  0.00, +19.78)   REVERSED
+ (  0,-160)    (  0.0, 19.2)       (  0.00, +78.85)   REVERSED
+ (  0, +70)    (  0.0,  0.0)       (  0.00, +72.78)   correct
+ (-70,  0)     (  0.0,  0.0)       (+16.03,  0.00)   REVERSED
+```
+
+The readback does not match the write, and it is wrong in sign within three milliseconds.
+A write of `-110` comes back `+8.0`. Drag reduces magnitude; it does not invert sign, and
+it does not run that fast. **The engine overwrites `BALL_VEL`, and what is written there
+is discarded.**
+
+**Not a bounce, and not geometry.** The reversal looked like a cushion strike, so the path
+was sampled at 5 ms to look for the turn:
+
+```
+  |v|=110   t+ 0.11s  y=-4.24  vy= 6.90  vy_obs= +160.7   direction changes: 0
+```
+
+Zero direction changes, and the ball never left `x = -114.34` while the rails are at
+`±132.2`. It was never near a rail. The ball simply travelled the other way.
+
+**Not the ball struct.** Diffing the whole struct at launch across two opposite shots
+found one field with opposite signs, `+0x28` at `-2.04` and `+17.53` — and `+0x28` is
+`BALL_POS.y`. That is where the ball came to rest, not what launched it. The inference
+that a sign-flipping field is a launch vector was wrong; a field that depends on shot
+direction because the ball *ends* there depends on it too.
+
+And the struct is **byte-stable at rest** while the gate is held, so the engine is not
+animating it and it carries no stored aim. The direction is not held in the ball at all.
+
+### What this costs
+
+The earlier claim — "the velocity IS an input, drag is what you saw" — is wrong, and the
+symptom that produced it, a readback lower than the write, is exactly what an overridden
+field looks like too. Both explanations fit that observation; only an immediate readback
+distinguishes them, and that is what should have been done the first time.
+
+`aim_solver.py` bisects on a quantity the engine does not accept. Its verdict
+("residual 40.7, target unreachable") was never a statement about the table, only about
+a discarded write.
+
+### What is actually true
+
+| field | writable? | evidence |
+|---|---|---|
+| `BALL_POS` | yes | held exactly 10 s at three interior points |
+| `BALL_STATE` | yes | held 30 s gate-up, 20 s after release |
+| `BALL_VEL` | **no — an output** | overwritten in <3 ms, sign inverted |
+
+So the aim direction lives outside the ball, in the shot/aim object — and that object has
+already been located. The driver reads its flag as `shot_obj + 0x18`, and **that byte is
+the gate byte that `holdbyte` writes**. The same object holds the direction the engine
+launches from.
+
+This is the shortest path to aiming, and it is a continuation rather than a restart: the
+object is `x22`, already known, already written to successfully 48 times per second.
