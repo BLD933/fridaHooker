@@ -15,6 +15,7 @@ from .device import Device
 
 RDWATCH = "/data/local/tmp/rdwatch"
 RDWATCHD = "/data/local/tmp/rdwatchd"
+RDBT = "/data/local/tmp/rdbt"
 
 # rdwatch's default mask: x0, x1, x19, sp.
 DEFAULT_REGS = ["x0", "x1", "x19", "sp"]
@@ -84,6 +85,7 @@ class WatchResult:
     raw: str = ""
     mem: int = 0
     ip: int = 0
+    frames: list = field(default_factory=list)
 
     @property
     def fired(self) -> bool:
@@ -144,6 +146,16 @@ class Watch:
                 f"timeout {secs + 5} {RDWATCHD} {tid} {addr:x} {length} {mode} "
                 f"{mask_for(regs):#x} {secs} {n_want} 2>&1", timeout=secs + 25)
 
+        return self._parse(out, tid, addr)
+
+    def _parse(self, out: str, tid, addr: int) -> WatchResult:
+        """Turn raw tool output into a WatchResult.
+
+        One parser for rdwatch, rdwatchd and rdbt rather than three. The register
+        parsing here has been wrong twice -- once when the banner's `addr=` was mistaken
+        for a sample field, once when `ip` was discarded outright -- and a second copy
+        of it is a third chance at the same bug.
+        """
         res = WatchResult(addr=addr, tid=str(tid), raw=out)
 
         for line in out.splitlines():
@@ -157,7 +169,6 @@ class Watch:
             except (IndexError, ValueError):
                 res.traps = -1
 
-        names = res.slot_order or regs
         for line in out.splitlines():
             if "ip=" not in line:
                 continue
@@ -196,6 +207,68 @@ class Watch:
         """
         return self.trap(tid, addr, regs=regs, secs=secs, n_want=n_want,
                          mode=mode, length=length)
+
+    def bt_trap(self, tid, addr: int, regs=None, secs: int = 20,
+                n_want: int = 1, depth: int = 16) -> WatchResult:
+        """Arm a breakpoint and walk the x29 frame chain at each trap.
+
+        rdbt, not rdwatch: it reads [fp] and [fp+8] for each frame INSIDE the trap
+        window. That placement is the whole feature -- a hardware breakpoint does not
+        stop the thread (the kernel consumes the exception and execution continues), so
+        by the time a host-side reader walked the chain, the frames underneath would
+        already be gone. That is also why stack scanning after a breakpoint has never
+        worked in this project.
+
+        `depth` is capped at 64 device-side. `frames` is a list of (fp, return_address)
+        innermost first, and it is EMPTY unless the tool printed frame lines -- a chain
+        that silently did not happen must not read as a short chain.
+
+        x29 is added to the mask if absent. rdbt refuses a mask without it, and that
+        refusal is correct: there is no frame pointer to walk, and inventing a chain from
+        some other register would produce plausible-looking nonsense.
+        """
+        regs = list(regs) if regs else list(DEFAULT_REGS)
+        if "x29" not in regs:
+            regs = regs + ["x29"]
+
+        out = self.device.sh(
+            f"timeout {secs + 5} {RDBT} {tid} {addr:x} {mask_for(regs):#x} "
+            f"{secs} {n_want} {depth} 2>&1", timeout=secs + 25)
+
+        res = self._parse(out, tid, addr)
+        if not res.fired:
+            return res
+
+        frames = []
+        for line in out.splitlines():
+            line = line.strip()
+            if not line.startswith("frame "):
+                continue
+            try:
+                fp = int(line.split("fp=")[1].split()[0], 16)
+                ret = int(line.split("ret=")[1].split()[0], 16)
+            except (IndexError, ValueError):
+                continue
+            frames.append((fp, ret))
+        res.frames = frames[:depth]
+        return res
+
+    def backtrace(self, tid, addr: int, depth: int = 16, **kw) -> list:
+        """Just the return addresses, innermost first. Empty if it did not fire."""
+        return [ret for _, ret in self.bt_trap(tid, addr, depth=depth, **kw).frames]
+
+    def callers(self, tid, addr: int, within=None, depth: int = 16) -> list:
+        """Return addresses that fall inside a mapping's range.
+
+        `within` is (lo, hi). Filtered, this is the answer to "who calls this, inside
+        this library" -- the frame chain runs on into libc and _start, and the ones that
+        matter for a question about the engine are the ones inside the engine.
+        """
+        frames = [ret for _, ret in self.bt_trap(tid, addr, depth=depth).frames]
+        if within is None:
+            return frames
+        lo, hi = within
+        return [f for f in frames if lo <= f < hi]
 
     def watch(self, tid, addr: int, regs=None, secs: int = 20):
         """Yield register dicts, one per trap.

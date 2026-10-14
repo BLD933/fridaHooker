@@ -232,6 +232,104 @@ def test_zero_trap_watchpoint_is_not_data(dev):
     assert res.writer() == 0
 
 
+# ---------------------------------------------------------- backtrace at trap
+
+# Real rdbt output from btstack, a planted chain: main -> top -> middle -> leaf. The
+# return addresses are checked against the addresses that program printed by name.
+BT_SAMPLE = """tid=7443 addr=0x5b2af7f928 ring=[0x1000,0x9000) slots=4 (mask=0xe0000001)
+slot order: x0 x29 x30 x31
+  ip=0x5b2af7f928 x0=0 x29=0x7fe6b77e60 x30=0x5b2af7f944 x31=0x7fe6b77e60
+    frame 0: fp=0x7fe6b77e60 ret=0x5b2af7f978
+    frame 1: fp=0x7fe6b77e70 ret=0x5b2af7f9b0
+    frame 2: fp=0x7fe6b77e80 ret=0x5b2af7f9f8
+    frame 3: fp=0x7fe6b77ea0 ret=0x7db70dbe14
+    frame 4: fp=0x7fe6b77eb0 ret=0x5b2af7f864
+    frame 5: fp=0x7fe6b77f10 ret=0
+traps=1 shown=1 head=64 tail=0
+"""
+
+
+def test_bt_trap_parses_the_frame_chain(dev):
+    dev.sh_out = BT_SAMPLE
+    res = Watch(dev).bt_trap(7443, 0x5B2AF7F928, secs=6)
+    assert res.fired and res.traps == 1
+    assert len(res.frames) == 6
+    # innermost first: leaf's return lands in MIDDLE, then TOP, then MAIN, then libc
+    assert res.frames[0] == (0x7FE6B77E60, 0x5B2AF7F978)
+    assert res.frames[1][1] == 0x5B2AF7F9B0
+    assert res.frames[2][1] == 0x5B2AF7F9F8
+
+
+def test_bt_trap_adds_x29_to_the_mask(dev):
+    """Without a frame pointer there is nothing to walk, and rdbt refuses.
+
+    So the mask must include x29 even when the caller does not ask for it -- otherwise
+    every backtrace request fails on the device for a reason that reads like a broken
+    tool.
+    """
+    dev.sh_out = BT_SAMPLE
+    Watch(dev).bt_trap(7443, 0x5B2AF7F928, regs=["x0"], secs=6)
+    # rdbt: <tid> <addr> <mask> <secs> <n_want> <depth>, after "timeout N" and the path.
+    argv = dev.commands[-1].split()
+    # the mask is the argument immediately after the address, and the only
+    # hexadecimal token in the command
+    hexes = [t for t in argv if t.startswith("0x")]
+    mask = int(hexes[0], 16)
+    assert mask & (1 << 29), f"x29 missing from mask {mask:#x}"
+
+
+def test_backtrace_returns_return_addresses_innermost_first(dev):
+    dev.sh_out = BT_SAMPLE
+    rets = Watch(dev).backtrace(7443, 0x5B2AF7F928)
+    assert rets[0] == 0x5B2AF7F978
+    assert rets[:3] == [0x5B2AF7F978, 0x5B2AF7F9B0, 0x5B2AF7F9F8]
+
+
+def test_backtrace_depth_limits_the_chain(dev):
+    dev.sh_out = BT_SAMPLE
+    rets = Watch(dev).backtrace(7443, 0x5B2AF7F928, depth=2)
+    assert len(rets) == 2
+    assert rets[1] == 0x5B2AF7F9B0
+
+
+def test_callers_filters_to_a_mapping_range(dev):
+    """The chain runs on into libc and _start; only engine frames matter here."""
+    dev.sh_out = BT_SAMPLE
+    got = Watch(dev).callers(7443, 0x5B2AF7F928,
+                             within=(0x5B2AF7F000, 0x5B2AF80000))
+    assert got == [0x5B2AF7F978, 0x5B2AF7F9B0, 0x5B2AF7F9F8, 0x5B2AF7F864]
+    assert 0x7DB70DBE14 not in got          # libc, correctly excluded
+
+
+def test_bt_trap_that_never_fired_has_no_frames(dev):
+    """A silent probe must leave frames EMPTY, not empty-looking.
+
+    Same rule as every other zero here: a chain that did not happen must not be
+    indistinguishable from a chain that happened and was short.
+    """
+    dev.sh_out = ("tid=7443 addr=0x5b2af7f928 ring=[0x1000,0x9000) slots=4 "
+                  "(mask=0xe0000001)\ntraps=0 shown=0 head=0 tail=0\n")
+    res = Watch(dev).bt_trap(7443, 0x5B2AF7F928, secs=6)
+    assert not res.fired
+    assert res.frames == []
+    assert Watch(dev).backtrace(7443, 0x5B2AF7F928, secs=6) == []
+
+
+def test_trap_and_bt_trap_share_one_parser(dev):
+    """The register parsing lives in _parse, not copied per tool.
+
+    It has been wrong twice -- the banner's addr= mistaken for a sample field, and ip
+    discarded outright. A second copy is a third chance at the same bug.
+    """
+    dev.sh_out = BT_SAMPLE
+    bt = Watch(dev).bt_trap(7443, 0x5B2AF7F928, secs=6)
+    dev.sh_out = BT_SAMPLE
+    plain = Watch(dev).trap(7443, 0x5B2AF7F928, secs=6)
+    assert bt.regs == plain.regs
+    assert bt.ip == plain.ip
+    assert bt.traps == plain.traps
+
+
 def test_zero_traps_is_not_falsy_data(dev):
     dev.sh_out = "traps=0 shown=0 head=0 tail=0"
     res = Watch(dev).trap(21751, 0x1234, ["x0"], secs=5)
