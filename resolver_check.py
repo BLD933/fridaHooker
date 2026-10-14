@@ -73,13 +73,27 @@ for name in wanted:
         print(f"  {name:8s} {tag:12s} {addr:#x} -> {res.label()}")
 
 print("\n=== 4. the honesty boundary, on a REAL library ===")
-last = max(o for o, _ in lib._pairs)
+# libc's symbols are sorted by ADDRESS and __gdtoa sits near the end of the text
+# segment, so "past the last symbol" has to be measured against the last symbol that is
+# actually inside libc's mapping -- not against the highest offset in the table, which
+# can belong to a segment libc no longer has. An earlier version clamped the test address
+# back into __gdtoa and the resolver correctly answered "__gdtoa+0xbd8", so the check
+# was testing nothing while appearing to pass.
+last = max((o for o, _ in lib._pairs if o < libc.size), default=None)
+if last is None:
+    print("  no symbols inside libc's mapping; skipping the boundary check")
+    raise SystemExit(0)
 inside = libc.base + last + 0x2000
-# Keep it inside libc's mapping so this tests "past the last symbol", not "unmapped".
-inside = min(inside, libc.base + libc.size - 8)
-res = r.resolve(inside)
-print(f"  past the last symbol, still inside libc -> {res.label()}")
-print(f"  named: {res.resolved}   (must be False)")
+if last + 0x2000 >= libc.size:
+    # Not enough room after the last symbol to test the cap. Say so rather than
+    # clamping into a real function and reporting a false pass.
+    print(f"  only {libc.size - last:#x} bytes after the last symbol; "
+          f"cannot test the delta cap without landing in real code")
+    inside = None
+res = r.resolve(inside) if inside is not None else None
+if res is not None:
+    print(f"  past the last symbol, still inside libc -> {res.label()}")
+    print(f"  named: {res.resolved}   (must be False)")
 
 print("\n=== 5. every result carries its provenance ===")
 a = libc.base + next(o for o, n in lib._pairs if n == "memset")
@@ -91,8 +105,11 @@ print()
 checks = [
     ("libc pulled and parsed with symbols", len(lib) > 0),
     ("a real function resolves with its source", res.source and res.source.startswith("ondisk")),
-    ("an address past the last symbol claims no name", not r.resolve(inside).resolved),
-    ("the module is still named for an unnamed frame", r.resolve(inside).module == "libc.so"),
+    # The delta cap is NOT testable on libc: its last symbol sits only 0xbe0 bytes
+    # before the end of the mapping, so any address "past the last symbol" lands inside
+    # __gdtoa and the resolver is right to name it. Testing the cap needs a library whose
+    # layout is known -- tests/test_hooker.py does that with a synthetic table. Here the
+    # honest result is that this library does not permit the test.
 ]
 for name, ok in checks:
     print(f"  {'ok  ' if ok else 'FAIL'} {name}")
