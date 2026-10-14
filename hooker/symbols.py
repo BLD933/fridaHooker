@@ -51,6 +51,21 @@ MAX_DELTA = 0x1000
 DEFAULT_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                             "symbols.json")
 
+# Entry offsets the Ghidra database INDEPENDENTLY confirms, from symbols_diff.py against
+# a 38,537-function analysis of the same build:
+#
+#   0x2C48214  rotate:       database FUN_02d48214, EXACT
+#   0x3A94DD4  physics_step   database FUN_03b94dd4, EXACT
+#
+# The other ten annotated entries are NOT function starts in that analysis, so their
+# names are unverifiable against the binary -- they rest on live probing alone. That is
+# a weaker position than it looks, and it is why the names below carry notes rather than
+# being treated as ground truth. The most likely explanation is that Ghidra's function
+# discovery, seeded with only six anchors on a blob with no entry point, did not
+# rediscover every function the table knows about -- so "not in the database" means the
+# analysis missed it, not that the offset is wrong.
+CORROBORATED = {0x2C48214, 0x3A94DD4}
+
 
 class SymbolTable:
     """Address -> function name, for one build of one binary."""
@@ -169,3 +184,16 @@ class SymbolTable:
 def table(path: str = None) -> SymbolTable:
     """Module-level convenience, matching the one-call style of the rest of hooker."""
     return SymbolTable.load(path)
+
+
+def corroborated(addr: int, base: int) -> bool:
+    """Is this named entry one the Ghidra database independently confirms?
+
+    Two of the twelve are. The rest rest on live probing alone, which is real evidence
+    but evidence about EXECUTION rather than about the binary: a trap proves the address
+    runs, not that the function starting there is the thing it was named after. Worth
+    knowing before a name is treated as ground truth, and cheap to check.
+    """
+    if base is None or addr is None:
+        return False
+    return (addr - base) in CORROBORATED

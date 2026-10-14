@@ -1199,3 +1199,20 @@ def test_format_chain_shows_function_and_module_together():
 def test_format_chain_survives_no_frames():
     assert _mm().format_chain([], 0x7F2000000000) == ""
     assert _mm().format_chain(None, 0x7F2000000000) == ""
+
+def test_only_two_entries_are_independently_corroborated():
+    """The honest state of the table, which was not obvious before the database existed.
+
+    Ten of the twelve names rest on live probing alone: a trap proves the address runs,
+    not that the function starting there is the thing it was named after. Two are
+    confirmed as function starts by a 38,537-function analysis of the same build.
+    """
+    from hooker.symbols import CORROBORATED, corroborated
+    t = SymbolTable.load()
+    base = 0x7885273000
+    assert corroborated(base + 0x3A94DD4, base) is True     # physics_step
+    assert corroborated(base + 0x2C48214, base) is True     # rotate:
+    # IntegrateBall is a real, live-probed function -- but not one the database
+    # independently found as a function start, so it is not corroborated.
+    assert corroborated(base + 0x3A90FD8, base) is False
+    assert len(CORROBORATED) == 2 < len(t)
