@@ -311,6 +311,36 @@ class Hook:
         res = self._watcher.trap(self.tid, addr, regs, secs, n_want)
         return res.first() or {}
 
+    def exit_at(self, addr: int, regs=None, secs: int = 12, depth: int = 8,
+                struct=None, delay: float = 0.35, regions=None,
+                skip: int = 0) -> dict:
+        """Capture a function's entry AND its return value, in one call.
+
+        Frida's `onEnter`/`onLeave`, as far as perf breakpoints allow it. Two armings:
+        the entry, then the caller's resume address found by walking the frame chain.
+        `x0` at that second breakpoint is what the function returned.
+
+        The race is real and is reported, not hidden: at ~700 Hz the caller resumes about
+        1.5 ms after the entry trap, and an arming takes longer, so `missed` is the common
+        result on a hot function. It says nothing about the return value -- which is why
+        it is never reported as a zero.
+
+        Read-only. There is no kernel path that writes a target's registers without
+        ptrace, and this app's anti-tamper kills both ptrace and injection. `ret` is
+        readable; it is not replaceable.
+
+        `regions` is the memory map of the process being hooked. It defaults to this
+        Hook's own -- right when hooking the game -- but a test that targets a different
+        process must pass that process's map, or every address is judged against the wrong
+        layout.
+        """
+        if not self.tid:
+            raise RuntimeError("hook.tid is unset; set it or use watch() to find it")
+        from .exit import ExitHook
+        return ExitHook(self._watcher, regions or self.regions).capture(
+            self.tid, addr, regs=regs, secs=secs, depth=depth,
+            struct=struct, delay=delay, skip=skip)
+
     def capture_multi(self, addrs, regs=None, secs: int = 15,
                       n_want: int = 2) -> dict:
         """Arm several addresses on the known tid and return {addr: sample dict}.

@@ -21,6 +21,7 @@ decoder assuming the ball's field order, or handling only doubles, fails here.
 
 Read-only apart from its own memory.
  */
+#include <fcntl.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -79,6 +80,52 @@ int main(void)
 	       (unsigned long long)g_shape.counter);
 	fflush(stdout);
 
-	spin();
+	/* WAIT FOR THE PROBE, THEN CALL spin().
+	 *
+	 * spin() was called unconditionally in an earlier version, and every exit capture
+	 * missed it: by the time a probe can arm, the call has returned, and a breakpoint
+	 * that fires zero times is indistinguishable from a broken one. Holding the gate
+	 * here is what makes the entry armable at all -- the same reason btgated exists for
+	 * the frame walk, and the same lesson: a one-shot path must be gated, because a
+	 * breakpoint only sees code that runs AFTER it is armed.
+	 */
+	{
+		int fd;
+		char c;
+
+		fd = open("/data/local/tmp/btg", O_RDWR);
+		if (fd < 0) {
+			printf("GATE   open failed\n");
+			fflush(stdout);
+			return 1;
+		}
+		/* A FIFO opened O_RDWR hands back one fd holding both ends, so this process
+		 * is its own writer and read() would never block. The gate has to be released
+		 * by another shell. */
+		close(fd);
+		fd = open("/data/local/tmp/btg", O_RDONLY);
+		if (fd < 0 || read(fd, &c, 1) != 1) {
+			printf("GATE   read failed\n");
+			fflush(stdout);
+			return 1;
+		}
+		close(fd);
+		printf("GATE   released\n");
+		fflush(stdout);
+	}
+
+	/* Called through a POINTER, so the call is an ordinary `blr` from main and main's
+	 * own frame is the one on the stack when spin is entered.
+	 *
+	 * Calling spin() directly also worked -- but the compiler routes main's tail call
+	 * through __libc_start_main, so frame 0's return address belonged to LIBC and phase 2
+	 * armed there. That is correct x29 behaviour and the wrong thing for this test: the
+	 * return address of interest is the one main itself returns to, and going through a
+	 * function pointer makes that literally true.
+	 */
+	{
+		void (*fn)(void) = spin;
+		fn();
+	}
 	return 0;
 }
