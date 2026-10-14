@@ -42,6 +42,7 @@ class Hook:
         self._pid = None
         self._base = None
         self._modules = None
+        self._regions = None
         self.tid = None              # set by a target module, or supplied
 
     def _bind_memory(self, pid) -> None:
@@ -80,6 +81,7 @@ class Hook:
         self._pid = None
         self._base = None
         self._modules = None
+        self._regions = None
         self.memory.pid = None
 
     @property
@@ -102,6 +104,20 @@ class Hook:
             from .modules import ModuleMap
             self._modules = ModuleMap.of(self.pid, self.device)
         return self._modules
+
+    @property
+    def regions(self):
+        """Every mapping in the target, with a category each.
+
+        What a captured address IS, so a suspicious one is obvious rather than
+        something to be noticed. Invalidated by refresh() for the same reason
+        _pid/_base/_modules are: after a relaunch every address in it belongs to the
+        previous process.
+        """
+        if self._regions is None:
+            from .regions import RegionMap
+            self._regions = RegionMap.of(self.pid, self.device)
+        return self._regions
 
     @property
     def watcher(self) -> Watch:

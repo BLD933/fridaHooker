@@ -1216,3 +1216,144 @@ def test_only_two_entries_are_independently_corroborated():
     # independently found as a function start, so it is not corroborated.
     assert corroborated(base + 0x3A90FD8, base) is False
     assert len(CORROBORATED) == 2 < len(t)
+# ---------------------------------------------------------------------------
+# Validity: the check that would have caught the "01234567" return address
+#
+# That failure is the reason this file exists. A trap produced ret=0x3736353433323130,
+# which decodes to the ASCII string "01234567" -- a thread-name buffer read as a return
+# address. It was well-formed, monotonically plausible and plainly wrong, and seven of
+# eight runs came back with one frame and nothing objected.
+# ---------------------------------------------------------------------------
+from hooker.regions import RegionMap, looks_like_text, EXE, STACK, HEAP, UNK
+
+# The exact value from the failure. This is the regression test.
+LEAKED = 0x3736353433323130
+
+REGMAPS = """\
+7f0000000000-7f0000001000 r-xp 00000000 08:01 1  /system/lib/libc.so
+7f0000001000-7f0000002000 rw-p 00001000 08:01 1  /system/lib/libc.so
+7f1000000000-7f2000000000 rw-p 00000000 00:00 0  [stack]
+7f3000000000-7f4000000000 rw-p 00000000 00:00 0  [heap]
+"""
+
+
+def _rm():
+    return RegionMap.parse(REGMAPS)
+
+
+def _result(raw):
+    # The FakeDevice the rest of this file uses: records the command and returns the
+    # scripted output, which is what lets these checks be tested with no phone.
+    from hooker import Watch
+    dev = FakeDevice()
+    dev.sh_out = raw
+    return Watch(dev).bt_trap(1, 0x7F0000000500, secs=6)
+
+
+# ---------------------------------------------------------------- the heuristic
+
+def test_the_leaked_address_is_recognised_as_text():
+    assert LEAKED.to_bytes(8, "little") == b"01234567"
+    assert looks_like_text(LEAKED) is True
+
+def test_real_code_addresses_are_not_text():
+    # aarch64 code addresses have a zero top byte, so they cannot be all-printable
+    assert looks_like_text(0x7F0000000500) is False
+    assert looks_like_text(0) is False
+
+# ---------------------------------------------------------------- classification
+
+def test_classification_separates_code_from_stack_from_nowhere():
+    rm = _rm()
+    assert rm.classify(0x7F0000000500) == EXE        # inside libc text
+    assert rm.classify(0x7F1000000000) == STACK      # a frame pointer's home
+    assert rm.classify(0x7F3000000000) == HEAP
+    assert rm.classify(LEAKED) == UNK                 # nowhere at all
+
+def test_only_code_counts_as_a_return_address():
+    rm = _rm()
+    assert rm.is_code(0x7F0000000500) is True
+    # mapped, but not code: a return address here would be wrong even though it exists
+    assert rm.is_code(0x7F1000000000) is False
+    assert rm.is_code(LEAKED) is False
+
+def test_an_address_in_a_gap_is_unmapped_not_the_region_below():
+    rm = _rm()
+    assert rm.classify(0x7F0000200000) == UNK
+
+def test_annotating_keeps_the_value_and_adds_the_kind():
+    out = _rm().annotate({"x29": 0x7F1000000000, "ip": 0x7F0000000500})
+    assert out["x29"] == 0x7F1000000000, "the address must survive -- it is the evidence"
+    assert out["x29_kind"] == STACK
+    assert out["ip_kind"] == EXE
+
+# ---------------------------------------------------------------- the result check
+
+BT_OK = """tid=7443 addr=0x7f0000000500 ring=[0x1000,0x9000) slots=4 (mask=0xe0000001)
+slot order: x0 x29 x30 x31
+  ip=0x7f0000000500 x0=0 x29=0x7f1000000100 x30=0x7f0000000800 x31=0x7f1000000100
+    frame 0: fp=0x7f1000000100 ret=0x7f0000000700
+    frame 1: fp=0x7f1000000200 ret=0x7f0000000900
+traps=1 shown=1 head=64 tail=0
+"""
+
+BT_LEAKED = """tid=7443 addr=0x7f0000000500 ring=[0x1000,0x9000) slots=4 (mask=0xe0000001)
+slot order: x0 x29 x30 x31
+  ip=0x7f0000000500 x0=0 x29=0x7f1000000100 x30=0x7f0000000800 x31=0x7f1000000100
+    frame 0: fp=0x7f1000000100 ret=0x7f0000000700
+    frame 1: REJECTED fp=0x7f1000000200 ret=0x3736353433323130 (printable ASCII, not code)
+traps=1 shown=1 head=64 tail=0
+"""
+
+
+def test_a_clean_chain_reports_no_problems():
+    res = _result(BT_OK)
+    assert len(res.frames) == 2
+    assert res.valid(_rm(), n_want=1) == []
+
+def test_the_leaked_frame_is_rejected_and_never_entered_frames():
+    """The regression. The rejected frame carries the same fp=/ret= fields as a good
+    one, so a parser that only looked for those would file it alongside real frames --
+    which is how "01234567" read as a return address eight times."""
+    res = _result(BT_LEAKED)
+    assert len(res.frames) == 1, "the rejected frame must not be a frame"
+    assert res.rejected and res.rejected[0][1] == LEAKED
+    bad = res.valid(_rm(), n_want=1)
+    assert any("REJECTED" in b for b in bad)
+    assert any("01234567" in b for b in bad)
+
+def test_an_unmapped_return_address_in_frames_is_caught_too():
+    """Defence in depth: even without the device rejecting it, the Python check refuses
+    an address that is not code."""
+    raw = BT_OK.replace("0x7f0000000900", hex(LEAKED))
+    res = _result(raw)
+    assert len(res.frames) == 2, "no REJECTED line, so both parse"
+    bad = res.valid(_rm(), n_want=1)
+    assert any("not code" in b for b in bad)
+
+def test_a_frame_pointer_going_backwards_is_a_broken_chain():
+    raw = BT_OK.replace("fp=0x7f1000000200 ret=0x7f0000000900",
+                        "fp=0x7f1000000010 ret=0x7f0000000900")
+    res = _result(raw)
+    bad = res.valid(_rm(), n_want=1)
+    assert any("cycle" in b or "left the stack" in b for b in bad)
+
+def test_a_site_that_never_armed_is_not_valid_however_clean_it_looks():
+    res = _result(BT_OK)
+    res.armed = False
+    bad = res.valid(_rm(), n_want=1)
+    assert any("never armed" in b for b in bad)
+
+def test_an_early_stop_is_reported_as_a_partial_sample():
+    res = _result(BT_OK)
+    res.traps = 1
+    bad = res.valid(_rm(), n_want=8)
+    assert any("partial sample" in b for b in bad)
+
+def test_valid_without_a_region_map_still_runs_the_structural_checks():
+    """No map means the address checks cannot run -- and saying so beats reporting a
+    result as clean because it was never checked."""
+    res = _result(BT_LEAKED)
+    # the REJECTED frames are recorded on the result, so they are visible regardless
+    bad = res.valid(None)
+    assert any("REJECTED" in b for b in bad)

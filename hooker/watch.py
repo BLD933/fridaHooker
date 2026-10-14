@@ -13,6 +13,7 @@ import re
 from dataclasses import dataclass, field
 
 from .device import Device
+from .regions import looks_like_text
 
 RDWATCH = "/data/local/tmp/rdwatch"
 RDWATCHD = "/data/local/tmp/rdwatchd"
@@ -104,6 +105,12 @@ class WatchResult:
     # limit, the other is a finding about the code. Default True keeps every existing
     # single-site result meaning what it meant before this field existed.
     armed: bool = True
+    # Frames the device REFUSED to present as data, as (fp, ret, reason). Kept separate
+    # from `frames` so a rejected frame can never be counted as a real one, and kept at
+    # all so the rejection can be inspected: on this device a walk once produced
+    # ret=0x3736353433323130 -- the ASCII string "01234567" -- and the absence of this
+    # field is why it read as a frame through eight runs.
+    rejected: list = field(default_factory=list)
 
     @property
     def fired(self) -> bool:
@@ -114,6 +121,76 @@ class WatchResult:
 
     def first(self) -> dict | None:
         return self.regs[0] if self.regs else None
+
+    def valid(self, regions=None, n_want=None) -> list:
+        """Every reason this result should not be believed. Empty means valid.
+
+        Returns a list of failure descriptions rather than a bool, because a bool gives
+        the reader nothing to act on and this project has been failed by exactly that: a
+        trap produced ret=0x3736353433323130, which decodes to the ASCII string
+        "01234567" -- a thread-name buffer read as a return address. It was
+        well-formed, monotonically plausible and plainly wrong, and seven of eight runs
+        came back with one frame and nothing objected. Nothing COULD object.
+
+        The checks, cheapest first:
+
+          * every return address must be CODE (regions.is_code). This alone rejects the
+            leaked buffer: it is in none of the ~4000 mappings. Deliberately "is it code"
+            and not "is it mapped" -- a return address in the heap is mapped and still
+            wrong.
+          * every return address must not look like ASCII text. Independent of maps, so
+            it still fires when a bogus address happens to land inside a mapping.
+          * frame pointers must strictly increase. The chain walks TOWARD older frames,
+            so a decrease means a cycle or that the walk stepped off the stack. The C
+            code already stops on this; checking it again here is what lets a caller who
+            only has the PARSED output know the walk ended cleanly.
+          * trap count must be what was asked for, when n_want is given.
+
+        `regions` is a hooker.regions.RegionMap. Without it the address checks are
+        skipped and only the structural ones run -- an unchecked result is reported as
+        such rather than as valid.
+        """
+        bad = []
+
+        for fp, ret, reason in self.rejected:
+            bad.append(f"frame at fp={fp:#x} was REJECTED by the device "
+                       f"(ret={ret:#x}): {reason}")
+            if looks_like_text(ret):
+                bad.append(
+                    f"  and that return address is printable ASCII "
+                    f"{ret.to_bytes(8, 'little')!r} -- data, not code")
+
+        for i, (fp, ret) in enumerate(self.frames):
+            if regions is not None and not regions.is_code(ret):
+                bad.append(
+                    f"frame {i}: return address {ret:#x} is not code "
+                    f"(it is {regions.classify(ret)}) -- not a return address")
+            if looks_like_text(ret):
+                bad.append(
+                    f"frame {i}: return address {ret:#x} is printable ASCII "
+                    f"{ret.to_bytes(8, 'little')!r} -- that is data, not code")
+
+        fps = [f[0] for f in self.frames]
+        for a, b in zip(fps, fps[1:]):
+            if b <= a:
+                bad.append(
+                    f"frame pointer went from {a:#x} to {b:#x}: the chain should "
+                    f"increase toward older frames, so this is a cycle or the walk "
+                    f"left the stack")
+                break
+
+        if not self.armed:
+            bad.append("the site was never armed (no comparator was free), so nothing "
+                       "was measured about this address")
+
+        if n_want is not None and self.fired and self.traps < n_want:
+            bad.append(f"{self.traps} traps, {n_want} asked for -- the run ended early, "
+                       f"so this is a partial sample rather than the steady state")
+
+        if not self.frames and self.fired:
+            bad.append("traps were counted but no frames came back")
+
+        return bad
 
     def named_frames(self, base: int, symbols=None, max_delta: int = 0x1000,
                      modules=None) -> list:
@@ -392,6 +469,22 @@ class Watch:
         for line in out.splitlines():
             line = line.strip()
             if not line.startswith("frame "):
+                continue
+            # A REJECTED frame carries the same fp=/ret= fields as a good one, so a
+            # parser that only looked for those would file it alongside real frames --
+            # which is precisely the failure this whole change exists to stop. It is
+            # recorded as a rejection instead, and excluded from `frames`.
+            #
+            # The rejected values are kept on the result so the failure can be inspected
+            # rather than merely counted.
+            if "REJECTED" in line:
+                try:
+                    rfp = int(line.split("fp=")[1].split()[0], 16)
+                    rret = int(line.split("ret=")[1].split()[0], 16)
+                except (IndexError, ValueError):
+                    rfp = rret = 0
+                reason = line.split(")", 1)[-1].strip() if ")" in line else ""
+                res.rejected.append((rfp, rret, reason))
                 continue
             try:
                 fp = int(line.split("fp=")[1].split()[0], 16)
