@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 
 from .device import Device
 from .regions import looks_like_text
+from .types import ArgSpec
 
 RDWATCH = "/data/local/tmp/rdwatch"
 RDWATCHD = "/data/local/tmp/rdwatchd"
@@ -121,6 +122,11 @@ class WatchResult:
     # Several entries means several samples, which is how a caller tells a stable value
     # from a single reading of something that moves every frame.
     chase: list = field(default_factory=list)
+    # Typed decodes of the chased pointers, parallel to the chase specs: [{reg, ptr,
+    # struct, ok, fields, why?}]. Present only when the caller passed as_=; `ok=False`
+    # carries the validator's reason rather than the fields, because a struct that failed
+    # validation is not a struct with some fields missing -- it is a wrong pointer.
+    decoded: list = field(default_factory=list)
 
     @property
     def fired(self) -> bool:
@@ -320,6 +326,10 @@ def chase_spec(chases) -> str:
     """
     if isinstance(chases, Chase):
         chases = [chases]
+    elif isinstance(chases, ArgSpec):
+        chases = [chases.to_chase()]
+    elif not isinstance(chases, (list, tuple)):
+        chases = [chases]
     return " ".join(c.spec() for c in chases)
 
 
@@ -373,6 +383,18 @@ class Sample:
                if d != 1 or self.bounded.get(k)]
         out.sort(key=lambda kv: -kv[1])
         return [f"x{k} ({d}{'+' if self.bounded.get(k) else ''})" for k, d in out]
+
+
+def _field_name(struct, off, typ):
+    """The struct's own name for a field, falling back to its offset.
+
+    Matching by offset rather than by type, because two fields can share a type and only
+    one of them can be the one the struct meant.
+    """
+    for f in struct.fields:
+        if f.off == off:
+            return f.name
+    return f"{typ}@{off:#x}"
 
 
 class Watch:
@@ -628,7 +650,7 @@ class Watch:
 
     def bt_trap(self, tid, addr: int, regs=None, secs: int = 20,
                 n_want: int = 1, depth: int = 16,
-                chase=None, n_chase: int = 1, save=None) -> WatchResult:
+                chase=None, n_chase: int = 1, save=None, as_=None) -> WatchResult:
         """Arm a breakpoint and walk the x29 frame chain at each trap.
 
         rdbt, not rdwatch: it reads [fp] and [fp+8] for each frame INSIDE the trap
@@ -657,17 +679,49 @@ class Watch:
         regs = list(regs) if regs else list(DEFAULT_REGS)
         if "x29" not in regs:
             regs = regs + ["x29"]
-        # A chase reads a register, so that register has to be captured. Without this the
-        # command would be accepted and then report the register as zero -- a chase that
-        # silently reads nothing is the exact failure this whole feature exists to avoid.
-        if chase:
-            cl = [chase] if isinstance(chase, Chase) else list(chase)
-            for c in cl:
-                if c.reg not in regs:
-                    regs.append(c.reg)
+        # `as_` is how a chased pointer becomes NAMED fields rather than a bare address.
+        # An ArgSpec carries both halves -- the register holding the pointer and the
+        # struct it points at -- so `chase=ball_at("x1")` is the whole ordinary case.
+        # Splitting them would let the two halves disagree about which register was
+        # decoded, and passing the same object twice would be the only way to name both.
+        if as_ is None:
+            items = chase if isinstance(chase, (list, tuple)) else [chase]
+            items = [i for i in items if i is not None]
+            as_specs = [i for i in items if isinstance(i, ArgSpec)]
+            chase = [i.to_chase() if isinstance(i, ArgSpec) else i for i in items]
+        else:
+            as_specs = [as_] if not isinstance(as_, (list, tuple)) else list(as_)
+            if not chase:
+                raise ValueError(
+                    "as_ describes what a chased pointer holds, but no chase was given. "
+                    "as_ without chase would decode nothing and say so by accident.")
+            items = chase if isinstance(chase, (list, tuple)) else [chase]
+            items = [i for i in items if i is not None]
+            if len(as_specs) != len(items):
+                if len(as_specs) != 1:
+                    raise ValueError(
+                        f"as_ has {len(as_specs)} entries for {len(items)} chase specs; "
+                        f"give one per spec, or a single one to apply to all")
+                as_specs = as_specs * len(items)
+            chase = [c.to_chase() if isinstance(c, ArgSpec) else c for c in items]
+
+        cl = chase if isinstance(chase, list) else [chase]
+        for c in cl:
+            if c.reg not in regs:
+                regs.append(c.reg)
+        # The ArgSpec's register must be captured too, since that is where its struct is
+        # -- and after a plain Chase replaced it, the two are not the same register.
+        for a in as_specs:
+            if isinstance(a, ArgSpec) and a.arg_reg not in regs:
+                regs.append(a.arg_reg)
 
         cmd = (f"timeout {secs + 5} {RDBT} {tid} {addr:x} {mask_for(regs):#x} "
                f"{secs} {n_want} {depth}")
+        if as_specs:
+            # The STRUCT's offsets go to the device, not the caller's -- they are what
+            # gets validated on the way back, and a spec naming fields the struct does
+            # not have would decode into a dict the validator cannot check.
+            cl = [a.to_chase() if isinstance(a, ArgSpec) else a for a in as_specs]
         if chase:
             # QUOTED, because the spec is space-separated and this is a shell command
             # line. Unquoted, "x0:0x0=u64 x1:0x0=u64 1" became three arguments: rdbt read
@@ -710,6 +764,10 @@ class Watch:
             frames.append((fp, ret))
         res.frames = frames[:depth]
         res.chase = self._parse_chase(out)
+        # Typed decoding of whatever was chased. The device already read the bytes inside
+        # the trap window, so this names them here rather than re-reading them -- a
+        # host-side read would race the thread and get the NEXT frame's values.
+        res.decoded = [self._decode_struct(c, as_) for c, as_ in zip(res.chase, as_specs)]
         res.saved_to = self._maybe_save(res, save)
         return res
 
@@ -726,6 +784,48 @@ class Watch:
             return None
         from .capture import save_capture
         return save_capture(res, path=None if save is True else str(save))
+
+    @staticmethod
+    def _decode_struct(chase_entry, as_spec):
+        """Name the fields of one chased struct, and say whether the name is warranted.
+
+        The chase entry is (reg, pointer, [(off, type, value, via)]); the ArgSpec says
+        which struct those offsets belong to. The values were read inside the trap window
+        and are decoded here rather than re-read -- a host-side read would race the thread
+        and get the next frame's struct.
+
+        A failed validation is returned whole, with its reason. Returning the fields
+        anyway would be the worst option available: every one of them is individually
+        plausible and the whole is wrong.
+        """
+        if not isinstance(as_spec, ArgSpec):
+            return None
+        reg, ptr, fields = chase_entry
+        got = {}
+        for off, typ, val, via in fields:
+            if off is None or via:
+                continue                     # a refusal, not a field
+            # The device prints f64/f32 with a decimal point and ints in hex, and the
+            # chase parser already coerced both to int/float. A float type arriving as an
+            # int means the value was printed as a whole number, which for a f64 is a
+            # formatting artifact rather than a different number.
+            got[_field_name(as_spec.struct, off, typ)] = val
+        out = {"reg": reg, "ptr": ptr, "struct": as_spec.struct.name,
+               "site": as_spec.site}
+        if as_spec.struct.validator is not None:
+            problem = as_spec.struct.validator(got)
+            if problem:
+                # The fields are DROPPED, not flagged. A struct that failed validation is
+                # not a struct with some fields missing -- it is a different struct, and
+                # every field in it is individually plausible while the whole is wrong.
+                # Shipping them alongside ok=False is how a caller that reads `fields`
+                # first gets a confident wrong answer.
+                out["ok"] = False
+                out["why"] = problem
+                return out
+        out["ok"] = True
+        out["fields"] = got
+        return out
 
     @staticmethod
     def _parse_chase(out: str) -> list:

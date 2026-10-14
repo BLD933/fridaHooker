@@ -1789,3 +1789,138 @@ class _NoDevice:
         if self.fail:
             return "adb: error: failed to stat"
         return ""
+BT_BALL = """tid=7443 addr=0x7f0000000500 ring=[0x1000,0x9000) slots=5 (mask=0xe0000003)
+slot order: x0 x1 x29 x30 x31
+  ip=0x7f0000000500 x0=0 x1=0x7f1a2b3c40 x29=0x7f1000000100 x30=0x7f0000000800 x31=0x7f1000000100
+  chase x1 = 0x7f1a2b3c40
+    +0x10 f64 136.000000
+    +0x20 f64 412.500000
+    +0x28 f64 300.250000
+    +0x30 f64 -12.250000
+    +0x38 f64 4.500000
+    +0x40 f64 3.800500
+    +0x48 f64 0.125000
+    +0x70 f64 0.000000
+    +0xa4 u32 1
+    +0xa8 u32 7
+traps=1 shown=1 head=64 tail=0
+"""
+
+# The same chase over a WRONG pointer: every field is individually plausible and the
+# whole is a different struct. This is the case the validator exists for.
+BT_NOTBALL = BT_BALL.replace("+0x10 f64 136.000000", "+0x10 f64 999.000000")
+
+
+def _dev(raw):
+    d = FakeDevice()
+    d.sh_out = raw
+    return d
+
+
+def _ball_trap(raw=BT_BALL):
+    from hooker.types import ball_at
+    return Watch(_dev(raw)).bt_trap(7443, 0x7F0000000500, secs=6,
+                                   chase=ball_at("x1"))
+
+
+def test_a_chased_pointer_decodes_to_named_fields():
+    """The whole point: x1 was a number, and now it is a ball."""
+    r = _ball_trap()
+    assert len(r.decoded) == 1
+    d = r.decoded[0]
+    assert d["ok"] is True, d.get("why")
+    assert d["struct"] == "ball"
+    assert d["reg"] == "x1"
+    f = d["fields"]
+    assert f["halfwidth"] == 136.0
+    assert f["pos_x"] == 412.5 and f["pos_y"] == 300.25
+    assert f["vel_x"] == -12.25
+    assert f["radius"] == 3.8005
+    assert f["state"] == 1 and f["ball_id"] == 7
+
+
+def test_a_wrong_pointer_is_refused_with_a_reason_not_decoded():
+    """The validator is the difference between a wrong answer and a wrong ANSWER that
+    looks right. 999.0 at +0x10 is not a ball, and returning the other fields anyway
+    would be the worst option available: each one is individually plausible."""
+    r = _ball_trap(BT_NOTBALL)
+    d = r.decoded[0]
+    assert d["ok"] is False
+    assert "not a ball" in d["why"] or "136.0" in d["why"]
+    assert "fields" not in d or not d.get("fields")
+
+
+def test_the_decode_carries_the_site_kind_so_the_claim_is_visible():
+    """Mid-function and at-entry are different claims about the same registers, and
+    nothing in the output distinguishes them."""
+    from hooker.types import ArgSpec, BALL
+    r = _ball_trap()
+    assert r.decoded[0]["site"] == "site"
+    assert ArgSpec(BALL, "x1", "entry").describe().startswith("ball from x1, at a function")
+
+
+def test_as_specs_the_registers_the_struct_lives_in():
+    """Otherwise the struct's register is not captured and reads as zero -- a decode
+    that quietly produces nothing."""
+    from hooker.types import ball_at
+    dev = _dev(BT_BALL)
+    Watch(dev).bt_trap(7443, 0x7F0000000500, secs=6, chase=ball_at("x1"))
+    mask = int(dev.commands[-1].split()[5], 16)
+    assert mask & (1 << 1), "x1 (bit 1) must be captured to decode a struct through it"
+
+
+def test_as_alone_is_refused():
+    """as_ with NO chase at all decodes nothing, and must say so rather than quietly
+    produce an empty result that reads as "the struct had no fields"."""
+    from hooker.types import ball_at
+    try:
+        Watch(_dev(BT_BALL)).bt_trap(7443, 0x7F0000000500, secs=6, as_=ball_at("x1"))
+    except ValueError as e:
+        assert "no chase" in str(e)
+    else:
+        raise AssertionError("expected a refusal: as_ with no chase decodes nothing")
+
+
+def test_one_as_spec_applies_to_every_chase():
+    """One struct description, several pointers to it -- which is what a ball loop
+    produces: x1 changes every call, but x1 is a ball every time."""
+    from hooker.types import ball_at
+    from hooker.watch import Chase
+    dev = _dev(BT_BALL)
+    two = BT_BALL.replace("  chase x1 = 0x7f1a2b3c40",
+                          "  chase x0 = 0x7f1a2b0000\n"
+                          "  chase x1 = 0x7f1a2b3c40")
+    dev = _dev(two)
+    r = Watch(dev).bt_trap(7443, 0x7F0000000500, secs=6,
+                          chase=[Chase("x0", [(0, "u64")]), Chase("x1", [(0, "u64")])],
+                          as_=ball_at("x1"))
+    # One decode per CHASE SPEC, not per raw line: the script only reported one chase.
+    assert len(r.decoded) == len(r.chase)
+
+
+def test_mismatched_as_and_chase_counts_are_refused():
+    from hooker.types import ball_at
+    from hooker.watch import Chase
+    try:
+        Watch(_dev(BT_BALL)).bt_trap(
+            7443, 0x7F0000000500, secs=6,
+            chase=[Chase("x0", [(0, "u64")]), Chase("x1", [(0, "u64")])],
+            as_=[ball_at("x1"), ball_at("x0"), ball_at("x2")])
+    except ValueError as e:
+        assert "per spec" in str(e)
+    else:
+        raise AssertionError("expected a refusal for mismatched counts")
+
+
+def test_a_refused_chase_does_not_decode_into_fields():
+    """A zero register produced a 'register is zero' line with no offset. Decoding that
+    as a struct would invent a ball from nothing."""
+    raw = BT_BALL.replace("chase x1 = 0x7f1a2b3c40", "chase x1 -- register is zero")
+    r = _ball_trap(raw)
+    d = r.decoded[0]
+    # A refused chase produced no fields, so there is nothing to decode -- and the
+    # absence of `fields` is itself the signal. An empty dict would read as "a struct
+    # with no readable fields", which is a different and much more plausible mistake.
+    assert "fields" not in d
+    assert d["ok"] is False
+    assert d["ptr"] == 0

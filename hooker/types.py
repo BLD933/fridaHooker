@@ -1,0 +1,224 @@
+"""Typed struct decoding, and the ABI rules for reading one at a trap.
+
+A trap prints raw registers. `x1=0x7f1a2b3c40` is a pointer, and a pointer is not an
+answer. Frida prints `args[0]` and `args[1]` as typed values, and closing that gap is
+what turns "here is a number" into "here is the shot, its timestep, and whether the ball
+is moving".
+
+WHY FIELDS ARE NAMED AND NOT INFERRED. The ball struct is 0x180 bytes with real gaps, so
+"read 0x180 and call it a struct" would report the neighbours of the ball as its fields --
+and every one of those numbers would look plausible. Every offset here was measured
+(docs/CONSOLIDATED.md section 3, by diffing a struct while a ball was in flight) and each
+one is written down explicitly.
+
+THE VALIDATOR IS THE POINT, NOT A NICETY. `+0x10` holds the table halfwidth, 136.0 for
+every ball on this table. That is what distinguishes a real ball pointer from a wrong
+pointer that happens to be mapped -- and a wrong-but-mapped pointer is exactly the shape
+of failure this project keeps paying for. So `decode()` refuses to return fields for a
+struct that fails validation; it returns the reason instead. A decoded struct is a claim,
+and the claim carries its own evidence.
+
+THE ABI, AND WHY THE CALLER MUST SAY WHAT KIND OF SITE IT IS ARMING. AAPCS64 passes
+integers and pointers in x0-x7 and floats in s0-d7. At a function ENTRY those hold the
+incoming arguments. Mid-function, some have already been overwritten by the prologue or
+the body -- so decoding x0 at an arbitrary instruction is reading whatever that
+instruction happened to put there. `ArgSpec.at_entry` versus `at_site` records which claim
+is being made, because the difference is invisible in the output and decides whether the
+numbers mean anything.
+"""
+import struct as _s
+
+# Value types a field may hold. Deliberately short: these are the ones the ball struct and
+# the shot object actually use, and a wider set means more ways to misread a pointer as a
+# number.
+TYPES = ("f64", "f32", "u64", "u32", "u8", "i32", "i64", "ptr")
+
+_WIDTH = {"f64": 8, "u64": 8, "i64": 8, "ptr": 8,
+          "f32": 4, "u32": 4, "i32": 4, "u8": 1}
+
+_FMT = {"f64": "<d", "f32": "<f", "u64": "<Q", "i64": "<q", "ptr": "<Q",
+        "u32": "<I", "i32": "<i", "u8": "<B"}
+
+
+def _device_type(t: str) -> str:
+    """The chase type the DEVICE understands, for a struct field's type.
+
+    The device's chase reads u8/u32/u64/f32/f64 and has no signed variant, so a signed
+    field is read unsigned and signed HERE, on the way back. Not a compromise: state is 1
+    or 4 and ball_id is 0..15, so neither is ever large enough for the sign bit to matter,
+    and adding a signed format to the device would be a second thing to keep in step.
+    """
+    return {"i32": "u32", "i64": "u64"}.get(t, t)
+
+
+class Field:
+    """One named field at one offset. Validated at construction."""
+
+    __slots__ = ("off", "type", "name")
+
+    def __init__(self, off: int, type: str, name: str = None):
+        if type not in TYPES:
+            raise ValueError(f"field type must be one of {TYPES}; got {type!r}")
+        if not isinstance(off, int) or off < 0:
+            raise ValueError(f"field offset must be a non-negative int; got {off!r}")
+        self.off = off
+        self.type = type
+        self.name = name or f"f{off:#x}"
+
+    @property
+    def width(self) -> int:
+        return _WIDTH[self.type]
+
+    def decode(self, buf: bytes):
+        """Read this field out of a buffer, or None if the buffer is too short."""
+        if len(buf) < self.off + self.width:
+            return None
+        return _s.unpack_from(_FMT[self.type], buf, self.off)[0]
+
+    def __repr__(self):
+        return f"Field({self.off:#x}, {self.type!r}, {self.name!r})"
+
+
+class Struct:
+    """A named struct: its size, its fields, and what makes one of them valid."""
+
+    def __init__(self, name: str, size: int, fields, validator=None,
+                 doc: str = ""):
+        self.name = name
+        self.size = size
+        self.fields = [f if isinstance(f, Field) else Field(*f) for f in fields]
+        if not self.fields:
+            raise ValueError(f"{name} needs at least one field")
+        self.validator = validator
+        self.doc = doc
+
+    def spec(self) -> str:
+        """Render for the device chase command: `off=type` pairs, in offset order.
+
+        Sorted by offset so the device reads them in address order -- which also means the
+        output order matches the struct, and a field that moved shows up as a reordering
+        rather than as a silently shifted decode.
+        """
+        return ",".join(f"{f.off:#x}={f.type}"
+                        for f in sorted(self.fields, key=lambda x: x.off))
+
+    def decode(self, buf: bytes, run_validator: bool = True) -> dict:
+        """Decode a buffer into {name: value}.
+
+        Returns {"ok": False, "why": ...} rather than a half-decoded dict when the
+        validator fails. A partial decode is the dangerous case: every field in it is
+        individually plausible and the whole is wrong.
+        """
+        if len(buf) < self.size:
+            return {"ok": False,
+                    "why": f"only {len(buf):#x} of {self.size:#x} bytes available"}
+        got = {}
+        for f in self.fields:
+            v = f.decode(buf)
+            if v is not None:
+                got[f.name] = v
+        if run_validator and self.validator is not None:
+            problem = self.validator(got)
+            if problem:
+                return {"ok": False, "why": problem}
+        return {"ok": True, "fields": got}
+
+    def __repr__(self):
+        return f"<Struct {self.name} {self.size:#x} {len(self.fields)} fields>"
+
+
+# ---------------------------------------------------------------- the ball
+
+def _ball_validator(got: dict) -> str or None:
+    """Is this really a ball?
+
+    The halfwidth is the discriminator: 136.0 on this table, for every ball. Everything
+    else in the struct is a plausible float whether or not the pointer is right, which is
+    precisely why one field has to be the test.
+    """
+    hw = got.get("halfwidth")
+    if hw is None:
+        return "halfwidth (+0x10) was not readable, so this is not a confirmed ball"
+    if abs(hw - 136.0) > 0.5:
+        return (f"halfwidth reads {hw!r}, not ~136.0 -- this is not a ball struct. "
+                f"The pointer is wrong, or the layout does not match this build.")
+    st = got.get("state")
+    if st is not None and st not in (1, 4):
+        return f"state reads {st}, not 1 (on table) or 4 (parked) -- wrong struct or build"
+    return None
+
+
+BALL = Struct(
+    "ball", 0x180,
+    [
+        Field(0x10, "f64", "halfwidth"),     # 136.0 -- the validator
+        Field(0x20, "f64", "pos_x"),
+        Field(0x28, "f64", "pos_y"),
+        Field(0x30, "f64", "vel_x"),
+        Field(0x38, "f64", "vel_y"),
+        Field(0x40, "f64", "radius"),       # 3.800
+        Field(0x48, "f64", "spin"),
+        Field(0x70, "f64", "path_len"),
+        Field(0xA4, "i32", "state"),         # 1 on-table, 4 parked
+        Field(0xA8, "i32", "ball_id"),
+    ],
+    validator=_ball_validator,
+    doc="measured by diffing a struct while a ball was in flight; see "
+        "docs/CONSOLIDATED.md section 3. The halfwidth validator is what makes a wrong "
+        "pointer visible rather than merely wrong.",
+)
+
+
+# ---------------------------------------------------------------- arguments
+
+class ArgSpec:
+    """How the incoming arguments sit in the registers at a given site.
+
+    `at_entry` is the strong claim -- a trap at a function's first instruction, where
+    x0-x7 and s0-s7 are whatever the caller passed. `at_site` is the weak one, and it is
+    the default because arming mid-function is the common case here: `find_step_and_fetch`
+    returns an instruction in the body, not the entry.
+
+    The distinction is not visible in any output, which is exactly why it is recorded.
+    """
+
+    __slots__ = ("struct", "arg_reg", "site", "args")
+
+    def __init__(self, struct: Struct, arg_reg: str = "x1", site: str = "site",
+                 args: int = 2):
+        self.struct = struct
+        self.arg_reg = arg_reg
+        self.site = site
+        self.args = args
+
+    def chase(self) -> str:
+        """The device-side spec: chase `arg_reg` for the struct's fields."""
+        return f"{self.arg_reg}:{self.struct.spec()}"
+
+    def to_chase(self):
+        """The equivalent Chase, so `chase=` accepts an ArgSpec directly.
+
+        An ArgSpec knows both halves -- which register holds the pointer and what it
+        points at -- so making a caller assemble a Chase by hand and pass the struct
+        separately invites the two to disagree about which register was decoded.
+        """
+        from .watch import Chase
+        return Chase(self.arg_reg,
+                     [(f.off, _device_type(f.type)) for f in self.struct.fields])
+
+    def describe(self) -> str:
+        how = ("at a function ENTRY, so these are the caller's arguments"
+               if self.site == "entry"
+               else "mid-function, so only registers the prologue has not yet "
+                    "overwritten are the caller's arguments")
+        return f"{self.struct.name} from {self.arg_reg}, {how}"
+
+
+def ball_at(x_reg: str = "x1", site: str = "site") -> ArgSpec:
+    """The common case: x1 is the ball, decoded in the trap window.
+
+    `x1` is the ball because `IntegrateBall` takes the ball struct in x1 -- verified by
+    the halfwidth validator reading 136.0 there, not by reading the signature, which is
+    exactly the standard `docs/CONSOLIDATED.md` section 4 records for it.
+    """
+    return ArgSpec(BALL, arg_reg=x_reg, site=site)
