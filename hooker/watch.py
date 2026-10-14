@@ -9,6 +9,7 @@ The register mask is built arithmetically from names. Writing `0x4400100` by han
 one run ended up with `slot order: x2 x18 x26` and an empty x8 -- the bits were simply
 wrong, and rdwatch did exactly what it was told.
 """
+import re
 from dataclasses import dataclass, field
 
 from .device import Device
@@ -16,6 +17,17 @@ from .device import Device
 RDWATCH = "/data/local/tmp/rdwatch"
 RDWATCHD = "/data/local/tmp/rdwatchd"
 RDBT = "/data/local/tmp/rdbt"
+RDMULTI = "/data/local/tmp/rdmulti"
+
+# Measured on this device (SM-A037G, kernel 4.19.191) by asking for eight execute
+# breakpoints on one thread: six armed, two were refused with ENOSPC. So the pool is 6,
+# shared between execute and data watchpoints -- arm a watchpoint alongside breakpoints
+# and it takes a slot from the same six.
+#
+# This is a ceiling, not a target. Every armed site traps the thread, and on the physics
+# thread that is also the render thread, so four sites on a hot loop costs four times the
+# trap rate of one. Two or three is the useful number; six is what the hardware allows.
+POOL_SIZE = 6
 
 # rdwatch's default mask: x0, x1, x19, sp.
 DEFAULT_REGS = ["x0", "x1", "x19", "sp"]
@@ -86,6 +98,12 @@ class WatchResult:
     mem: int = 0
     ip: int = 0
     frames: list = field(default_factory=list)
+    # Whether the site was actually programmed into a debug register. A multi-site run
+    # can come back with some sites refused for want of a comparator, and those must be
+    # distinguishable from sites that armed and then never fired -- one is a resource
+    # limit, the other is a finding about the code. Default True keeps every existing
+    # single-site result meaning what it meant before this field existed.
+    armed: bool = True
 
     @property
     def fired(self) -> bool:
@@ -191,6 +209,96 @@ class Watch:
                 res.regs.append(sample)
 
         return res
+
+    def trap_multi(self, tid, addrs, regs=None, secs: int = 20,
+                   n_want: int = 8) -> dict:
+        """Arm execute breakpoints at several addresses at once.
+
+        Returns {addr: WatchResult} -- one entry per address asked for, whether or not it
+        armed and whether or not it fired. Every address present is the point: a caller
+        that gets back a subset cannot tell "this address never executed" from "this
+        address was dropped", and those are opposite findings.
+
+        Raises if asked for more sites than the measured pool. The device would refuse
+        the excess politely and the caller would get a partial answer; failing here costs
+        one adb round trip instead of one per probe, and says which number was wrong.
+
+        n_want is PER SITE, because that is what tracing a chain means: N samples from
+        each link, not N samples in total landing wherever the loop happens to be. A site
+        that never fires does not shorten the others.
+        """
+        addrs = list(addrs)
+        if not addrs:
+            raise ValueError("trap_multi needs at least one address")
+        if len(set(addrs)) != len(addrs):
+            raise ValueError("trap_multi got a repeated address; "
+                             "each site costs a comparator from the pool")
+        if len(addrs) > POOL_SIZE:
+            raise ValueError(
+                f"{len(addrs)} sites requested but the measured pool on this device is "
+                f"{POOL_SIZE} ({RDMULTI} refused the excess with ENOSPC). Split the "
+                f"request, or trace the innermost {POOL_SIZE} links.")
+        for a in addrs:
+            check_watchpoint(a, "x", 8)
+
+        regs = list(regs) if regs else list(DEFAULT_REGS)
+        addrs_x = " ".join(f"{a:x}" for a in addrs)
+        out = self.device.sh(
+            f"timeout {secs + 5} {RDMULTI} {tid} {len(addrs)} {addrs_x} "
+            f"{mask_for(regs):#x} {secs} {n_want} 2>&1", timeout=secs + 25)
+
+        return self._parse_multi(out, tid, addrs)
+
+    def _parse_multi(self, out: str, tid, addrs) -> dict:
+        """Split rdmulti's tagged blocks and run each through the single-site parser.
+
+        Two shapes have to be told apart, and both were wrong in the first version:
+
+          * "site 0x..." on its own line is a header, opening a block.
+          * "site 0x... NOT ARMED: perf_event_open: No space left on device" is the
+            refusal notice, and it goes to STDERR -- which adb interleaves into the same
+            stream, in an order not guaranteed to match stdout. Treating it as a header
+            creates a phantom block, so the refusal of one address is counted twice and
+            the result has more sites in it than were requested.
+          * "...not armed" (no "site" prefix) is the body of an already-open block.
+
+        Blocks are then handed to _parse(), so a multi-site sample and a single-site
+        sample are parsed by the same code and cannot drift apart.
+        """
+        blocks, key = {}, None
+        for line in out.splitlines():
+            head = re.match(r"\s*site\s+(0x[0-9a-f]+)\s*$", line)
+            if head:
+                key = int(head.group(1), 16)
+                blocks.setdefault(key, [])
+                continue
+            refused = re.match(r"\s*site\s+(0x[0-9a-f]+)\s+NOT ARMED", line)
+            if refused:
+                key = int(refused.group(1), 16)
+                blocks.setdefault(key, []).append(line)
+                continue
+            if key is not None:
+                blocks[key].append(line)
+
+        # Key by the address that was REQUESTED, not by whatever the device echoed.
+        # Echoing is normally identical, but a caller that asked about 0x4001 should not
+        # silently get a dict keyed 0x4000 because that is how the banner rounded it.
+        results = {}
+        for want in addrs:
+            body = blocks.get(want)
+            if body is None:
+                # No block at all: the site never appeared. Reported as an unarmed result
+                # with the raw output so the cause is visible, not as an absent key.
+                res = WatchResult(addr=want, tid=str(tid), raw=out)
+                res.traps = -1
+                res.armed = False
+                results[want] = res
+                continue
+            res = self._parse("\n".join(body), tid, want)
+            res.armed = "not armed" not in "\n".join(body).lower()
+            results[want] = res
+
+        return results
 
     def watch_data(self, tid, addr: int, length: int = 8, mode: str = "w",
                    regs=None, secs: int = 6, n_want: int = 1) -> WatchResult:

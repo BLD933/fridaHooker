@@ -279,6 +279,23 @@ class Hook:
         res = self._watcher.trap(self.tid, addr, regs, secs, n_want)
         return res.first() or {}
 
+    def capture_multi(self, addrs, regs=None, secs: int = 15,
+                      n_want: int = 2) -> dict:
+        """Arm several addresses on the known tid and return {addr: sample dict}.
+
+        The cost of capture_at, paid once instead of per address. This matters because
+        the sites are read in the SAME trap window: for a caller/callee pair, two
+        separate captures may belong to two different shots, which is not a comparison.
+
+        {addr: {}} for every address, fired or not, so an empty dict means "no sample
+        here" rather than "never looked".
+        """
+        if not self.tid:
+            raise RuntimeError("hook.tid is unset; set it or use watch() to find it")
+        res = self._watcher.trap_multi(self.tid, addrs, regs=regs, secs=secs,
+                                       n_want=n_want)
+        return {a: (r.first() or {}) for a, r in res.items()}
+
     # ---------------------------------------------------------------- gates
 
     def gate(self, addr: int, value: int = 1, secs: int = 600) -> Gate:

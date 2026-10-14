@@ -551,6 +551,16 @@ class _W:
             "writer": lambda self_, _ip=self.ip: _ip,
         })()
 
+    def trap_multi(self, tid, addrs, regs=None, secs=10, n_want=2):
+        self.calls.append(("trap_multi", tid, tuple(addrs), n_want))
+        # Every requested address comes back, armed or not -- same contract as the real
+        # thing, so a test cannot pass by accident because a key was missing.
+        return {a: type("R", (), {
+            "traps": self.counts.get(a, 0),
+            "regs": self.samples.get(a, []),
+            "fired": self.counts.get(a, 0) > 0,
+        })() for a in addrs}
+
 
 class _M:
     def __init__(self, w):
@@ -689,3 +699,209 @@ def test_exit_clears_claims_even_on_exception():
     except RuntimeError:
         pass
     assert m._armed == []
+
+
+# ---------------------------------------------------------------------------
+# trap_multi: several sites in one arming
+#
+# The device accepts six at once (measured: eight asked, six armed, two ENOSPC), so the
+# tests below cover what the tool promises beyond the one-site case -- that every
+# requested address comes back with its own verdict, and that a site refused for want of
+# a comparator is never mistaken for one that armed and stayed quiet.
+# ---------------------------------------------------------------------------
+
+# Real rdmulti output shape: one hot site and one that armed but never fired.
+MULTI = """site 0x5fc5184928
+tid=4096 addr=0x5fc5184928 ring=[0x1000,0x9000) slots=4 (mask=0xe0000001)
+slot order: x0 x29 x30 x31
+
+  ip=0x5fc5184928 x0=0 x29=0x7fd2b374d0 x30=0x5fc5184944 x31=0x7fd2b374d0
+  ip=0x5fc5184928 x0=0 x29=0x7fd2b374d0 x30=0x5fc5184944 x31=0x7fd2b374d0
+traps=60 shown=2 head=3840 tail=0
+site 0x5fc51848f8
+tid=4096 addr=0x5fc51848f8 ring=[0x1000,0x9000) slots=4 (mask=0xe0000001)
+slot order: x0 x29 x30 x31
+traps=0 shown=0 head=0 tail=0
+"""
+
+# A seventh site asked for on a six-comparator pool. Its refusal goes to stderr and adb
+# interleaves the two streams, so it is reproduced here BEFORE the stdout header -- the
+# order the device actually produced, and the order that broke the first version of the
+# parser by treating the notice as an opening header.
+MULTI_REFUSED = "site 0x5fc51849d0 NOT ARMED: perf_event_open: No space left on device\n" + MULTI
+MULTI_REFUSED += """site 0x5fc51849d0
+  not armed
+"""
+
+
+def test_trap_multi_keys_every_requested_address(dev):
+    dev.sh_out = MULTI
+    res = Watch(dev).trap_multi(4096, [0x5FC5184928, 0x5FC51848F8],
+                                regs=["x0", "x29", "x30", "sp"], secs=6, n_want=2)
+    # Both keys present even though one of them never fired. A missing key would be
+    # indistinguishable from an address that was never asked about.
+    assert set(res) == {0x5FC5184928, 0x5FC51848F8}
+
+
+def test_trap_multi_splits_samples_to_the_right_site(dev):
+    dev.sh_out = MULTI
+    res = Watch(dev).trap_multi(4096, [0x5FC5184928, 0x5FC51848F8],
+                                regs=["x0", "x29", "x30", "sp"], secs=6, n_want=2)
+    hot, once = res[0x5FC5184928], res[0x5FC51848F8]
+    assert hot.traps == 60 and len(hot.regs) == 2
+    assert once.traps == 0 and once.regs == []
+    # The register values belong to the firing site, not to whichever block was read last.
+    assert hot.regs[0]["x29"] == 0x7FD2B374D0
+    assert hot.slot_order == ["x0", "x29", "x30", "x31"]
+
+
+def test_a_refusal_line_is_not_read_as_a_second_block(dev):
+    """The stderr notice carries the same 'site 0x..' prefix as a header.
+
+    Counting it as a header gave the first version of this parser a phantom block, so a
+    three-site run came back reporting four -- which reads as a bug in the tool rather
+    than in the parse.
+    """
+    dev.sh_out = MULTI_REFUSED
+    res = Watch(dev).trap_multi(4096, [0x5FC5184928, 0x5FC51848F8, 0x5FC51849D0],
+                                regs=["x0", "x29", "x30", "sp"], secs=6, n_want=2)
+    assert len(res) == 3, "the refusal created a phantom site"
+    # And it did not leak into a neighbour: the refusal names 49d0, not 4928.
+    assert res[0x5FC5184928].armed is True and res[0x5FC5184928].traps == 60
+
+
+def test_a_refused_site_is_distinguishable_from_a_quiet_one(dev):
+    """These are opposite findings and must not collapse into the same answer.
+
+    'Armed and never fired' says the code does not execute there. 'Refused for want of a
+    comparator' says nothing at all about the code -- it is a resource limit. Reporting
+    both as zero traps is how a set of addresses gets read as dead code.
+    """
+    dev.sh_out = MULTI_REFUSED
+    res = Watch(dev).trap_multi(4096, [0x5FC5184928, 0x5FC51848F8, 0x5FC51849D0],
+                                regs=["x0", "x29", "x30", "sp"], secs=6, n_want=2)
+    assert res[0x5FC5184928].armed is True and res[0x5FC5184928].traps == 60
+    # armed, zero traps: the code was never reached
+    assert res[0x5FC51848F8].armed is True and res[0x5FC51848F8].traps == 0
+    # never armed: we learned nothing about this address at all
+    assert res[0x5FC51849D0].armed is False
+
+
+def test_a_site_the_device_never_mentions_is_reported_not_dropped(dev):
+    dev.sh_out = MULTI
+    res = Watch(dev).trap_multi(4096, [0x5FC5184928, 0xDEADBEEF00],
+                                regs=["x0", "x29", "x30", "sp"], secs=6, n_want=2)
+    missing = res[0xDEADBEEF00]
+    assert missing.armed is False
+    # traps=-1 is the parser's "could not read this", not a measured zero.
+    assert missing.traps == -1
+
+
+def test_trap_multi_passes_the_arguments_in_the_device_order(dev):
+    """<tid> <n_sites> <addrs...> <mask> <secs> <n_want>.
+
+    The count is explicit because the mask is also a hex number, and inferring where the
+    addresses stop works only until a mask looks like an address.
+    """
+    dev.sh_out = MULTI
+    Watch(dev).trap_multi(4096, [0x5FC5184928, 0x5FC51848F8],
+                          regs=["x0", "x29", "x30", "sp"], secs=6, n_want=2)
+    cmd = dev.commands[-1]
+    assert "/data/local/tmp/rdmulti 4096 2 5fc5184928 5fc51848f8 0xe0000001 6 2" in cmd
+
+
+def test_trap_multi_refuses_more_sites_than_the_pool(dev):
+    """Asking for seven on a device whose pool is six would otherwise come back as a
+    partial answer -- six results for seven requests, with the seventh silently gone."""
+    dev.sh_out = MULTI
+    too_many = [0x1000 + 4 * i for i in range(7)]
+    try:
+        Watch(dev).trap_multi(4096, too_many, secs=6, n_want=1)
+    except ValueError as e:
+        assert "6" in str(e)
+    else:
+        raise AssertionError("expected a refusal above the pool size")
+    assert dev.commands == [], "must be rejected before spending a round trip"
+
+
+def test_trap_multi_rejects_a_repeated_address(dev):
+    """Each site costs a comparator, so a repeat wastes one without adding a site."""
+    dev.sh_out = MULTI
+    try:
+        Watch(dev).trap_multi(4096, [0x5FC5184928, 0x5FC5184928], secs=6, n_want=1)
+    except ValueError as e:
+        assert "repeated" in str(e)
+    else:
+        raise AssertionError("expected a refusal for a repeated address")
+    assert dev.commands == []
+
+
+# ---------------------------------------------------------------------------
+# Method.observe_multi: a chain in one window
+# ---------------------------------------------------------------------------
+
+def test_observe_multi_returns_every_site_that_fired():
+    m = Method(_M(_W({0xAAA: 5, 0xBBB: 3, 0xCCC: 0})))
+    obs = m.observe_multi("1", [0xAAA, 0xBBB, 0xCCC])
+    assert set(obs) == {0xAAA, 0xBBB}
+    assert obs[0xAAA].traps == 5 and obs[0xBBB].traps == 3
+    # All three were armed in ONE call, not three.
+    assert m.hook.watcher.calls[-1][0] == "trap_multi"
+    # ("trap_multi", tid, addrs, n_want)
+    assert m.hook.watcher.calls[-1][2] == tuple([0xAAA, 0xBBB, 0xCCC])
+
+
+def test_observe_multi_arms_every_site_in_a_single_call():
+    """The whole point. Three sites that used to cost three round trips now cost one."""
+    w = _W({0xAAA: 5, 0xBBB: 5, 0xCCC: 5})
+    m = Method(_M(w))
+    m.observe_multi("1", [0xAAA, 0xBBB, 0xCCC])
+    multi = [c for c in w.calls if c[0] == "trap_multi"]
+    assert len(multi) == 1
+    assert len([c for c in w.calls if c[0] == "trap"]) == 0
+
+
+def test_observe_multi_still_refuses_an_overlapping_claim():
+    """Rule 2 still applies to the group: a caller already holding a breakpoint on this
+    thread must not stack a second one on top of it."""
+    m = Method(_M(_W({0xAAA: 5, 0xDDD: 5})))
+    m._claim("1", 0xDDD, "already-arming")
+    with pytest.raises(Violation):
+        m.observe_multi("1", [0xAAA])
+    assert m._armed == [("1", 0xDDD, "already-arming")]
+
+
+def test_observe_multi_releases_every_claim():
+    m = Method(_M(_W({0xAAA: 5, 0xBBB: 5})))
+    m.observe_multi("1", [0xAAA, 0xBBB])
+    assert m._armed == []
+
+
+def test_observe_multi_releases_claims_even_when_the_device_call_fails():
+    m = Method(_M(_W({0xAAA: 5})))
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+
+    m.hook.watcher.trap_multi = boom
+    try:
+        m.observe_multi("1", [0xAAA])
+    except RuntimeError:
+        pass
+    assert m._armed == []
+
+
+def test_observe_multi_checks_the_control_before_arming_anything():
+    w = _W({0xAAA: 5, 0xBBB: 5})
+    m = Method(_M(w))
+    with pytest.raises(Violation) as e:
+        m.observe_multi("1", [0xAAA, 0xBBB], control=0xCCC)     # CCC absent -> 0
+    assert "INVALID" in str(e.value)
+    assert not [c for c in w.calls if c[0] == "trap_multi"], \
+        "no target may be armed on an invalid measurement"
+
+
+def test_observe_multi_carries_the_control_count_onto_every_observation():
+    m = Method(_M(_W({0xAAA: 5, 0xBBB: 5, 0xCCC: 4})))
+    obs = m.observe_multi("1", [0xAAA, 0xBBB], control=0xCCC)
+    assert obs[0xAAA].control_traps == 4 and obs[0xBBB].control_traps == 4

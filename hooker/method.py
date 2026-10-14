@@ -97,6 +97,30 @@ class Method:
                 )
         self._armed.append((tid, addr, what))
 
+    def _claim_group(self, tid, addrs, what):
+        """Claim several sites as ONE arming, for observe_multi.
+
+        _claim refuses any second claim on a thread, so claiming the sites one at a time
+        makes the second site look like an overlap with the first -- the group refusing
+        itself. That is why this exists rather than a loop over _claim.
+
+        The check that still matters is against claims made BEFORE this call: those are
+        an independent probe already contending for the same registers. The sites inside
+        the group are the deliberate exception, and they are deliberate precisely because
+        trap_multi programs them together and reads them in the same trap window.
+        """
+        for t, a, w in self._armed:
+            if t == tid:
+                raise Violation(
+                    f"{what} at {[hex(x) for x in addrs]} would be a second set of "
+                    f"breakpoints on tid {tid}. ({w} is already armed there.) Two "
+                    f"perf events on one thread contend for the arm64 debug registers "
+                    f"and BOTH report nonsense. Wait for the first to finish, or use a "
+                    f"different thread."
+                )
+        for a in addrs:
+            self._armed.append((tid, a, what))
+
     def observe(self, tid, addr, regs=None, secs=6, n_want=4,
                 control=None, control_secs=4, what="probe", **kw) -> Observation:
         """One probe, with the control checked first and alone.
@@ -152,6 +176,54 @@ class Method:
         obs.writer = res.writer()
         obs.mem = res.mem
         return obs
+
+    def observe_multi(self, tid, addrs, regs=None, secs=10, n_want=2,
+                      control=None, control_secs=4) -> dict:
+        """Several call sites in one arming, with the control checked first and alone.
+
+        This is the reason multi-site arming exists. `observe` refuses a second
+        breakpoint on one thread, which is correct -- two INDEPENDENT probes contend for
+        the debug registers -- but it made tracing a call chain cost one round trip per
+        link. Here the sites are armed together on purpose and read in the same trap
+        window, so a caller/callee pair is captured at the same instant rather than at
+        two moments that may belong to different shots.
+
+        Returns {addr: Observation} for every site that FIRED. Sites that armed and
+        stayed quiet are absent, which is the same contract `observe` has: `None` means
+        "no data", and a missing key means the same. Use `armed_addr()` to tell a site
+        that was refused for want of a comparator from one that simply never ran.
+
+        n_want is PER SITE, so a hot innermost loop does not consume the whole budget
+        before the outer frames have been sampled once.
+        """
+        addrs = list(addrs)
+        ct = None
+        if control is not None:
+            self._armed = [x for x in self._armed if x[1] != control]
+            self._claim(tid, control, "control")
+            ct = self.hook.watcher.count(tid, control, secs=control_secs)
+            self._armed = [x for x in self._armed if x[1] != control]
+            if ct <= 0:
+                raise Violation(
+                    f"the control at {control:#x} fired 0 times in {control_secs}s on "
+                    f"tid {tid}. This measurement is INVALID -- it says nothing about any "
+                    f"of the {len(addrs)} targets. Rule 1: a silent control means the "
+                    f"probe measured nothing, not that the targets are quiet. Check the "
+                    f"gate is held, the tid is right, and nothing else is armed here.")
+
+        # Claim the whole group as one arming. Claiming the sites individually makes the
+        # second one look like an overlap with the first, so the group refuses itself.
+        self._claim_group(tid, addrs, "multi")
+        try:
+            results = self.hook.watcher.trap_multi(tid, addrs, regs=regs,
+                                                   secs=secs, n_want=n_want)
+        finally:
+            for a in addrs:
+                self._armed = [x for x in self._armed if x[1] != a]
+
+        return {a: Observation(addr=a, traps=r.traps, regs=r.regs,
+                               control_traps=ct or 0)
+                for a, r in results.items() if r.fired}
 
     @staticmethod
     def readback(hook, addr, fmt="dd", *, delay_s=0.0):
