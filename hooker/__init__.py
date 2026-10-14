@@ -37,9 +37,11 @@ from .gate import Gate
 from .hook import Hook, StaleAddressError
 from .memory import Memory
 from .method import Method, Observation, Violation
+from .recorder import capture_live, replay, replay_multi
 from .watch import Watch, WatchResult, mask_for, POOL_SIZE
 
 __all__ = [
     "Hook", "Device", "Memory", "Watch", "WatchResult", "Gate", "mask_for",
     "Method", "Observation", "Violation", "POOL_SIZE", "StaleAddressError",
+    "capture_live", "replay", "replay_multi",
 ]

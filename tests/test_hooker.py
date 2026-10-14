@@ -1430,3 +1430,159 @@ def test_snapshot_delegates_to_the_shared_walker(dev, monkeypatch):
     P.snapshot("1234", 0x5000)
     assert called["array"] == 0x5000
     assert called["limit"] == 16
+# ---------------------------------------------------------------------------
+# Record / replay: the analysis path, tested without a device
+#
+# A replay is not a measurement. Every conclusion here came from a LIVE control run in
+# the same window as the target, and Method.observe() refuses to report when its control
+# is silent. A recording cannot be checked that way, so these tests exist to exercise the
+# parser and the frame/block extraction -- and to prove a replay can never be handed back
+# indistinguishable from a live result.
+# ---------------------------------------------------------------------------
+
+def test_a_replay_round_trips_the_parsed_fields(dev):
+    """Capture -> replay -> the same parse, with replay flipped.
+
+    This is the acceptance property. If the replay took a different path than the live
+    parse, or restored stored fields instead of re-parsing, the fields would diverge and
+    this fails. It is also what makes a parser change detectable without a device.
+    """
+    from hooker.recorder import replay
+    dev.sh_out = SAMPLE
+    live = Watch(dev).trap(21751, 0x74CCF2CF50, regs=["x2", "x18", "x26"], secs=6, n_want=2)
+    again = replay({"format": 1, "tool": "rdwatch", "raw": SAMPLE,
+                    "tid": "21751", "addr": 0x74CCF2CF50}, device=dev)
+
+    assert again.traps == live.traps
+    assert again.slot_order == live.slot_order
+    assert again.regs == live.regs
+    assert again.ip == live.ip
+    # and the one field that must differ
+    assert live.replay is False
+    assert again.replay is True
+
+
+def test_a_replay_reparses_rather_than_restoring_stored_fields(dev):
+    """The recording keeps raw text, not parsed fields, so replaying exercises the parse.
+
+    A recording that stored the answer would test the serialiser and pass forever after
+    the parser broke. So a recording whose stored fields DISAGREE with its raw output
+    must replay to the raw output's parse -- which is the whole reason for the choice.
+    """
+    from hooker.recorder import replay
+    dev.sh_out = SAMPLE
+    tampered = {"format": 1, "tool": "rdwatch", "raw": SAMPLE,
+                "tid": "21751", "addr": 0x74CCF2CF50,
+                "stored": {"traps": 999999, "regs": [{"x0": 1}]}}
+    r = replay(tampered, device=dev)
+    assert r.traps != 999999
+    assert r.traps == int(SAMPLE.split("traps=")[1].split()[0])
+
+
+def test_a_multi_site_replay_replays_the_block_splitter(dev):
+    from hooker.recorder import replay_multi
+    dev.sh_out = MULTI_BT
+    addrs = [0x5D427AAA54, 0x5D427AAAA8]
+    res = replay_multi({"format": 1, "tool": "rdmulti", "raw": MULTI_BT,
+                        "tid": "6174", "addrs": addrs}, device=dev)
+    assert set(res) == set(addrs)
+    # Each site keeps its OWN chain -- the misattribution the splitter exists to prevent.
+    assert len(res[0x5D427AAA54].frames) == 3
+    assert len(res[0x5D427AAAA8].frames) == 2
+    assert all(r.replay for r in res.values())
+
+
+def test_a_replay_is_flagged_and_a_live_result_is_not(dev):
+    """The flag is the only thing standing between a recording and a reported finding,
+    so it is asserted directly rather than inferred."""
+    from hooker.recorder import replay
+    dev.sh_out = SAMPLE
+    assert Watch(dev).trap(1, 0x74CCF2CF50, secs=4, n_want=1).replay is False
+    assert replay({"format": 1, "tool": "rdwatch", "raw": SAMPLE}, device=dev).replay is True
+
+
+def test_a_recording_that_cannot_be_read_fails_loudly(dev, tmp_path):
+    """Refusing is the point. A quiet fallback would let a fixture pass against nothing,
+    which is the same failure the stale-address check was added to stop."""
+    from hooker.recorder import load, save
+    good = tmp_path / "ok.json"
+    save({"format": 1, "tool": "rdwatch", "raw": SAMPLE}, str(good))
+    assert load(str(good))["raw"] == SAMPLE
+
+    future = tmp_path / "future.json"
+    save({"format": 99, "tool": "rdwatch", "raw": SAMPLE}, str(future))
+    with pytest.raises(ValueError) as e:
+        load(str(future))
+    assert "Re-capture" in str(e.value)
+
+    headless = tmp_path / "headless.json"
+    save({"format": 1, "tool": "rdwatch"}, str(headless))
+    with pytest.raises(ValueError):
+        load(str(headless))
+
+
+def test_recordings_survive_a_save_load_cycle(dev, tmp_path):
+    from hooker.recorder import replay, save, load
+    dev.sh_out = BT_SAMPLE
+    p = save({"format": 1, "tool": "rdbt", "raw": BT_SAMPLE, "tid": "7443",
+              "addr": 0x5B2AF7F928}, str(tmp_path / "bt.json"))
+    r = replay(load(p), device=dev)
+    assert len(r.frames) == 6
+    assert r.frames[0] == (0x7FE6B77E60, 0x5B2AF7F978)
+
+
+def test_every_scripted_fixture_replays_through_the_real_parser(dev):
+    """The payoff: the hand-typed fixtures stop being a parallel copy of what the tools
+    print and become recordings the real parse path consumes. Each is asserted to still
+    produce what its hand-written test already expected."""
+    from hooker.recorder import replay, replay_multi
+    dev.sh_out = SAMPLE
+    assert replay({"format": 1, "tool": "rdwatch", "raw": SAMPLE}, device=dev).traps > 0
+
+    dev.sh_out = BT_SAMPLE
+    assert len(replay({"format": 1, "tool": "rdbt", "raw": BT_SAMPLE}, device=dev).frames) == 6
+
+    dev.sh_out = MULTI
+    res = replay_multi({"format": 1, "tool": "rdmulti", "raw": MULTI,
+                        "addrs": [0x5FC5184928, 0x5FC51848F8]}, device=dev)
+    assert res[0x5FC5184928].traps == 60 and res[0x5FC51848F8].traps == 0
+
+    dev.sh_out = MULTI_BT
+    res = replay_multi({"format": 1, "tool": "rdmulti", "raw": MULTI_BT,
+                        "addrs": [0x5D427AAA54, 0x5D427AAAA8]}, device=dev)
+    assert len(res[0x5D427AAA54].frames) == 3
+
+
+def test_a_chain_keeps_the_null_return_frame_at_its_end(dev):
+    """printf's %#lx prints zero as "0", not "0x0".
+
+    So the last frame of every chain -- the one where the walk reached the end of the
+    stack -- is printed as "ret=0". A regex that demands the 0x prefix drops it, which
+    makes every chain one frame short of what was actually walked and turns the reported
+    depth into a count of what parsed rather than what existed.
+
+    This is not hypothetical: moving frame extraction into _parse() introduced exactly
+    this, and the live bt_trap() path kept working because its own parser never had the
+    0x requirement. Two parsers for one format is how it happened.
+    """
+    dev.sh_out = BT_SAMPLE
+    res = Watch(dev).bt_trap(7443, 0x5B2AF7F928, secs=6)
+    assert len(res.frames) == 6
+    assert res.frames[-1] == (0x7FE6B77F10, 0), "the terminating frame must survive"
+    # ...and the frames before it are untouched
+    assert res.frames[0] == (0x7FE6B77E60, 0x5B2AF7F978)
+
+
+def test_uppercase_hex_in_a_recording_parses_too(dev):
+    """A hand-written fixture using 0xAAAA must not be silently empty while the device's
+    lowercase output works -- that asymmetry is how a fixture starts lying about what the
+    tool prints."""
+    dev.sh_out = """tid=1 addr=0x1000 ring=[0x1000,0x9000) slots=4 (mask=0xe0000001)
+slot order: x0 x29 x30 x31
+  ip=0x1000 x0=0 x29=0x7fdda785a0 x30=0x1004 x31=0x7fdda785a0
+  frame 0: fp=0x7fdda785a0 ret=0xABCD
+  frame 1: fp=0x7fdda785b0 ret=0
+traps=1 shown=1 head=64 tail=0
+"""
+    res = Watch(dev).bt_trap(1, 0x1000, secs=4)
+    assert [r for _, r in res.frames] == [0xABCD, 0]

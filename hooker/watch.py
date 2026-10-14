@@ -122,6 +122,18 @@ class WatchResult:
     # read it as "this code never runs" when it meant "you are pointing at last
     # launch's addresses" -- four separate times.
     mapped: bool | None = None
+    # True when this was parsed from a recording rather than from a live device.
+    #
+    # A recording is the analysis code's input, not a measurement. It cannot say whether
+    # the code still runs: the gate may not have been held, the tid may have been wrong,
+    # the physics may not have been executing. Every conclusion in this project came from
+    # a LIVE control run in the same window as the target, and that is the discipline
+    # Method.observe() enforces by refusing to report when its control is silent. A
+    # recording has no control to be silent, so anything wrapping one must check this
+    # flag rather than reporting it as a result.
+    #
+    # Live results never set it. Only the recorder does.
+    replay: bool = False
 
     @property
     def fired(self) -> bool:
@@ -265,9 +277,24 @@ class Watch:
                 cur = []
                 res.frame_chains.append(cur)
                 continue
-            m = re.match(r"frame\s+(\d+):\s+fp=(0x[0-9a-fA-F]+)\s+ret=(0x[0-9a-fA-F]+)", s)
+            # ret is (0x)?([0-9a-fA-F]+) rather than 0x[0-9a-fA-F]+ for two reasons, both real.
+            #
+            # ZERO: printf's %#lx prints 0 as "0", not "0x0" -- the alternate-form marker
+            # is only used for nonzero values. So the last frame of every chain, the one
+            # whose return address is null, is "ret=0" and a regex demanding 0x silently
+            # drops it. Every chain came back one frame short of what was walked, which
+            # made the reported depth a count of what parsed rather than what existed.
+            #
+            # UPPERCASE: the capture is matched case-insensitively so a hand-written
+            # fixture using 0xAAAA is not silently empty while the device's lowercase
+            # output works.
+            m = re.match(r"frame\s+\d+:\s+fp=(?:0x)?(?P<fp>[0-9a-fA-F]+)\s+"
+                             r"ret=(?:0x)?(?P<ret>[0-9a-fA-F]+)", s)
             if m and cur is not None:
-                cur.append((int(m.group(2), 16), int(m.group(3), 16)))
+                # Named groups: the optional "0x" prefix would otherwise shift the
+                # indices, and miscounting them silently pairs each frame's fp with
+                # another frame's return address.
+                cur.append((int(m.group("fp"), 16), int(m.group("ret"), 16)))
         # `frames` is the first chain, so the single-site API keeps meaning what it always
         # meant: the chain at the trap. frame_chains is the addition.
         res.frames = res.frame_chains[0] if res.frame_chains else []
@@ -444,21 +471,18 @@ class Watch:
             f"{secs} {n_want} {depth} 2>&1", timeout=secs + 25)
 
         res = self._parse(out, tid, addr)
-        if not res.fired:
-            return res
 
-        frames = []
-        for line in out.splitlines():
-            line = line.strip()
-            if not line.startswith("frame "):
-                continue
-            try:
-                fp = int(line.split("fp=")[1].split()[0], 16)
-                ret = int(line.split("ret=")[1].split()[0], 16)
-            except (IndexError, ValueError):
-                continue
-            frames.append((fp, ret))
-        res.frames = frames[:depth]
+        # _parse() already extracted the frame chains -- that is where they moved to so
+        # rdbt and rdmulti share one parser. This used to walk the output a second time
+        # and overwrite res.frames, which meant the two parsers could disagree: the
+        # duplicate accepted "ret=0" while _parse required a 0x prefix, so the live path
+        # silently dropped the terminating frame that the duplicate kept. Two parsers for
+        # one format is how that happened.
+        #
+        # Only the cap is applied here, because depth is a request about how much of the
+        # chain the caller wants, not a parsing concern.
+        if res.frames and len(res.frames) > depth:
+            res.frames = res.frames[:depth]
         return res
 
     def backtrace(self, tid, addr: int, depth: int = 16, **kw) -> list:
