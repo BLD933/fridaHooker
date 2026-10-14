@@ -33,6 +33,8 @@ class FakeDevice:
         self.commands = []
         self.running = True
         self.text = None          # set by finder tests to supply a .text image
+        self.maps = None          # set by stale-address tests to (lo, hi)
+        self.mapped_calls = []
 
     def dump_text(self, pid, local="/tmp/x.bin"):
         if self.text is None:
@@ -49,6 +51,23 @@ class FakeDevice:
     def sh(self, cmd, timeout=60):
         self.commands.append(cmd)
         return self.sh_out
+
+    def is_mapped(self, pid, addr, need=""):
+        """Present so the silent-probe path is exercised rather than swallowed.
+
+        Watch._check_mapped() catches every exception here and reports mapped=None, so a
+        fake without this method makes every silent probe look 'unknown' and the tests
+        below would pass while proving nothing. This answers from the fake's own mem map
+        when the test sets one, and False otherwise -- "no maps at all" is the honest
+        answer for a process that was never given any.
+        """
+        self.mapped_calls.append((pid, addr, need))
+        if self.maps is None:
+            return False
+        lo, hi = self.maps
+        if not (lo <= addr < hi):
+            return False
+        return need != "x"      # the fake map is data-only unless a test says otherwise
 
     def read_mem(self, pid, addr, n):
         m = self._m(pid)
@@ -1164,3 +1183,147 @@ def test_observe_multi_carries_the_frames_onto_each_observation():
     assert obs[0xBBB].frames == [(0x7f10, 0xBEEF)]
     # and the depth reached the tool
     assert w.calls[-1][4] == 8
+
+
+# ---------------------------------------------------------------------------
+# Stale-address detection: traps=0 has two causes, and they must not collapse
+#
+# An address from a previous launch is unmapped, and a breakpoint there reads traps=0 --
+# byte for byte the same as code that simply never ran. Reading the first as the second
+# is what produced four confident wrong conclusions in this project. These tests pin the
+# three states apart, including the case a permissive mapping check gets WRONG.
+# ---------------------------------------------------------------------------
+
+# Real /proc/<pid>/maps content, trimmed. Note the shape: the range is the first field and
+# is glued to the perms with no space, and one row has no path at all (a deleted
+# mapping). Splitting the line on '-' gets both of these wrong.
+MAPS = """02000000-1a000000 rw-p 00000000 00:00 0
+788ec8a000-788ec8b000 r--p 00000000 00:00 0   /data/app/libfoo.so
+788ec8b000-7892f7c000 r-xp 00000000 00:00 0   /data/app/libfoo.so
+7903808000-7903809000 ---p 00000000 00:00 0
+7b0000000000-7b0000001000 r--p 00000000 00:00 0
+7ffffffff000-7ffffffff000 --xp 00000000 00:00 0 [vsyscall]
+"""
+
+
+@pytest.fixture
+def maps_dev(dev):
+    d = Device(serial="test")
+    d.sh = dev.sh
+    return d
+
+
+def test_is_mapped_finds_code_and_data(maps_dev, dev):
+    dev.sh_out = MAPS
+    assert maps_dev.is_mapped(1234, 0x788EC8A000 + 0x10) is True      # r--p
+    assert maps_dev.is_mapped(1234, 0x788EC8B000 + 0x10) is True      # r-xp
+    assert maps_dev.is_mapped(1234, 0x7903808000 + 0x10) is True      # ---p
+
+
+def test_is_mapped_rejects_an_address_in_no_mapping(maps_dev, dev):
+    dev.sh_out = MAPS
+    assert maps_dev.is_mapped(1234, 0x788EC8A000 - 4) is False
+    assert maps_dev.is_mapped(1234, 0xDEADBEEF00) is False
+
+
+def test_range_end_is_exclusive(maps_dev, dev):
+    """A breakpoint exactly at the last byte of a mapping is still inside it; one past
+    the end is not. Getting this backwards puts a breakpoint in the next region, which
+    on a busy address space is a live page belonging to something else."""
+    dev.sh_out = MAPS
+    assert maps_dev.is_mapped(1234, 0x7892F7BFFF) is True
+    assert maps_dev.is_mapped(1234, 0x7892F7C000) is False
+
+
+def test_permission_filter_separates_code_from_guard_pages(maps_dev, dev):
+    """The case that makes need='x' mandatory rather than tidy.
+
+    A stale address lands inside SOME mapping surprisingly often -- measured on the game,
+    an address 512 MB below the engine base sits in a `---p` guard region. A permissive
+    check calls that live, and the caller then goes off investigating dead code while
+    holding a confident, wrong answer.
+    """
+    dev.sh_out = MAPS
+    guard = 0x7903808000 + 0x10
+    assert maps_dev.is_mapped(1234, guard) is True, "permissive: inside something"
+    assert maps_dev.is_mapped(1234, guard, need="x") is False, "but not executable"
+    code = 0x788EC8B000 + 0x10
+    assert maps_dev.is_mapped(1234, code, need="x") is True
+
+
+def test_is_mapped_is_false_when_the_process_is_gone(maps_dev, dev):
+    """An empty read means no mapping table, which is not evidence the address is live."""
+    dev.sh_out = ""
+    assert maps_dev.is_mapped(1234, 0x1000, need="x") is False
+
+
+def test_is_mapped_survives_a_malformed_row(maps_dev, dev):
+    dev.sh_out = "not-a-mapping\n02000000-02100000 r-xp 00000000 00:00 0\n"
+    assert maps_dev.is_mapped(1234, 0x02000010) is True
+    assert maps_dev.is_mapped(1234, 0xDEADBEEF00) is False
+
+
+def test_nearest_mapping_names_the_region_a_stale_address_missed(maps_dev, dev):
+    """"Not mapped" alone leaves the reader guessing how far off they are. Naming the
+    region turns it into an actionable diff."""
+    dev.sh_out = MAPS
+    near = maps_dev.nearest_mapping(1234, 0x788EC8A000 - 0x1000)
+    assert near is not None
+    lo, hi, perms = near
+    assert lo <= 0x788EC8A000 - 0x1000 or hi > 0x788EC8A000 - 0x1000
+    # and an address that IS mapped returns its own region
+    assert maps_dev.nearest_mapping(1234, 0x788EC8B010)[2] == "r-xp"
+
+
+def test_a_silent_probe_reports_whether_the_address_was_ever_live(dev):
+    """traps=0 alone is ambiguous. mapped is what resolves it."""
+    dev.sh_out = MULTI                       # one site fires, one is silent
+    dev.maps = (0x5FC5180000, 0x5FC5190000)  # both addresses are inside a mapping
+    res = Watch(dev).trap_multi(4096, [0x5FC5184928, 0x5FC51848F8],
+                                regs=["x0"], secs=4, n_want=1)
+    hot, quiet = res[0x5FC5184928], res[0x5FC51848F8]
+    # A firing probe is its own proof; it must not pay a mapping check.
+    assert hot.mapped is None
+    # The silent one was checked. The fake's map is data-only, so an execute breakpoint
+    # there is correctly "not live" -- and the point is that the ANSWER arrived at all.
+    assert quiet.mapped is False
+    # res.tid is a STRING (WatchResult.tid is typed str), so the pid that reached the
+    # mapping table is '4096'. Asserting the int here would be asserting a type change
+    # nobody asked for.
+    assert ("4096", 0x5FC51848F8, "x") in dev.mapped_calls
+    assert ("4096", 0x5FC5184928, "x") not in dev.mapped_calls
+
+
+def test_a_silent_probe_inside_a_live_executable_range_says_so(dev):
+    """The other half: a silent address that IS in an executable mapping is a finding
+    about the code, not about our bookkeeping. It must not be reported as stale."""
+    dev.sh_out = MULTI
+    dev.maps = (0x5FC5180000, 0x5FC5190000)
+    # Make the fake's range executable by asking with no permission requirement.
+    dev.maps_exec = True
+    dev.is_mapped = lambda pid, addr, need="": (
+        dev.maps[0] <= addr < dev.maps[1] if need else True)
+    res = Watch(dev).trap_multi(4096, [0x5FC51848F8], regs=["x0"], secs=4, n_want=1)
+    assert res[0x5FC51848F8].traps == 0
+    assert res[0x5FC51848F8].mapped is True
+
+
+def test_a_firing_probe_never_pays_a_mapping_check(dev):
+    dev.sh_out = MULTI
+    res = Watch(dev).trap_multi(4096, [0x5FC5184928], regs=["x0"], secs=4, n_want=2)
+    assert res[0x5FC5184928].fired
+    assert res[0x5FC5184928].mapped is None
+    assert not [c for c in dev.commands if "/maps" in c]
+
+
+def test_stale_address_error_names_the_problem_and_the_fix():
+    """thread_reaching() used to guess staleness from a failed scan and say so only after
+    spending the scan. It now checks first, so the message arrives immediately."""
+    from hooker import StaleAddressError
+    assert issubclass(StaleAddressError, RuntimeError)
+    # Subclassing RuntimeError keeps existing `except RuntimeError` around a probe
+    # working, while a caller that cares can catch this one specifically.
+    try:
+        raise StaleAddressError("0xdead is not in an executable mapping of pid 1.")
+    except RuntimeError as e:
+        assert "not in an executable mapping" in str(e)

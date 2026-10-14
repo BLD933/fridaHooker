@@ -198,6 +198,78 @@ class Device:
                 got[int(p[1], 16)] = int(p[3])
         return got
 
+    def is_mapped(self, pid, addr: int, need: str = "") -> bool:
+        """Is `addr` inside a current mapping of `pid`, optionally with given access?
+
+        The distinction this exists for: a breakpoint on an address outside every
+        mapping reads traps=0, exactly like a breakpoint on code that simply never ran.
+        Those are opposite findings, and reading the first as the second has produced
+        confident wrong conclusions about the game four times in this project. One
+        `cat /proc/<pid>/maps` settles which one happened.
+
+        need, when given, is a permission the mapping must carry -- "r", "w" or "x".
+        This is not a nicety. A stale address measured against the LIVE map lands inside
+        some region remarkably often: on this game an address 512 MB below the engine
+        base reports mapped, inside a `---p` guard region. Answering "mapped" for that
+        restores the very ambiguity the check exists to remove, and does so with
+        confidence. An execute breakpoint must therefore ask for "x", and a stale address
+        falling in a guard or data page then correctly reports unmapped -- which is the
+        answer that points at the real problem.
+
+        False also covers "the process is gone", which is the honest answer then: there
+        is no mapping table to consult and the caller needs a relaunch either way.
+        """
+        maps = self.sh(f"cat /proc/{pid}/maps")
+        if not maps:
+            return False
+        # The range is the FIRST FIELD, and it is glued to the permission flags with no
+        # space: "788ec8a000-7892f7c000 r-xp ...". Splitting on whitespace and taking
+        # field[0] is right, but splitting the range itself must use '-', and splitting
+        # the LINE on '-' first is wrong -- the path column can contain '-' too, and
+        # every other row (a deleted library mapping, say) ends in one.
+        for line in maps.splitlines():
+            parts = line.split()
+            if not parts or "-" not in parts[0]:
+                continue
+            lo, _, hi = parts[0].partition("-")
+            try:
+                lo_i, hi_i = int(lo, 16), int(hi, 16)
+            except ValueError:
+                continue
+            if lo_i <= addr < hi_i:
+                if need:
+                    perms = parts[1] if len(parts) > 1 else "---"
+                    if need not in perms:
+                        return False    # inside a region, but not one with that access
+                return True
+        return False
+
+    def nearest_mapping(self, pid, addr: int):
+        """The mapping whose range is closest to `addr`, as (lo, hi, perms) or None.
+
+        For the message a stale address deserves. "0x... is not mapped" leaves the reader
+        guessing how far off they are; naming the mapping they were probably aiming near
+        turns it into an actionable diff -- an address 4 KB below a real one is a stale
+        base, whereas one in a different library is a wrong library.
+        """
+        maps = self.sh(f"cat /proc/{pid}/maps")
+        best = None
+        for line in maps.splitlines():
+            parts = line.split()
+            if not parts or "-" not in parts[0]:
+                continue
+            lo_s, _, hi_s = parts[0].partition("-")
+            try:
+                lo_i, hi_i = int(lo_s, 16), int(hi_s, 16)
+            except ValueError:
+                continue
+            if lo_i <= addr < hi_i:
+                return (lo_i, hi_i, parts[1] if len(parts) > 1 else "?")
+            gap = lo_i - addr if lo_i > addr else addr - hi_i
+            if best is None or gap < best[0]:
+                best = (gap, (lo_i, hi_i, parts[1] if len(parts) > 1 else "?"))
+        return best[1] if best else None
+
     def tasks(self, pid) -> list:
         """Every tid in a process. One round trip; the answer is one `ls`."""
         return self.sh(f"ls /proc/{pid}/task").split()

@@ -109,6 +109,19 @@ class WatchResult:
     # limit, the other is a finding about the code. Default True keeps every existing
     # single-site result meaning what it meant before this field existed.
     armed: bool = True
+    # Was the address inside an executable mapping of the target at the time of the
+    # probe? Tri-state by intent, and the middle state is the whole point:
+    #
+    #   None -> not asked, or the probe fired (a trap proves the address was executable)
+    #   True -> in an executable mapping, and it never fired: the code exists and did
+    #           not run. A finding about the code.
+    #   False-> not in an executable mapping: the address was never live here. Almost
+    #           always a stale base after a restart.
+    #
+    # Without this, traps=0 means both of the bad cases at once, and this project has
+    # read it as "this code never runs" when it meant "you are pointing at last
+    # launch's addresses" -- four separate times.
+    mapped: bool | None = None
 
     @property
     def fired(self) -> bool:
@@ -169,7 +182,30 @@ class Watch:
                 f"timeout {secs + 5} {RDWATCHD} {tid} {addr:x} {length} {mode} "
                 f"{mask_for(regs):#x} {secs} {n_want} 2>&1", timeout=secs + 25)
 
-        return self._parse(out, tid, addr)
+        # A silent probe is ambiguous on its own, so pay one round trip to say WHICH of
+        # the two reasons it was silent. Only on that path: a trap proves the address was
+        # executable, so a probe that fired needs no check.
+        return self._check_mapped(self._parse(out, tid, addr), addr)
+
+    def _check_mapped(self, res: WatchResult, addr: int, pid=None) -> WatchResult:
+        """Fill in res.mapped when a probe came back silent.
+
+        The pid comes from the tid when not given, because what matters is the PROCESS's
+        address space -- /proc/<pid>/maps. A stale address is unmapped in both, but the tid
+        form is not even guaranteed to exist for a thread that has already exited, and
+        /proc/<tid>/maps does exist, which makes it the more plausible-looking mistake.
+        """
+        if res.traps > 0 or res.mapped is not None:
+            return res
+        if pid is None:
+            pid = res.tid
+        try:
+            res.mapped = self.device.is_mapped(pid, addr, need="x")
+        except Exception:
+            # A failed check must not turn a silent probe into an error. "Unknown" is a
+            # legitimate answer and the caller still has traps=0 to reason about.
+            res.mapped = None
+        return res
 
     def _parse(self, out: str, tid, addr: int) -> WatchResult:
         """Turn raw tool output into a WatchResult.
@@ -285,7 +321,14 @@ class Watch:
             f"timeout {secs + 5} {RDMULTI} {tid} {len(addrs)} {addrs_x} "
             f"{mask_for(regs):#x} {secs} {n_want} {depth} 2>&1", timeout=secs + 25)
 
-        return self._parse_multi(out, tid, addrs)
+        results = self._parse_multi(out, tid, addrs)
+        # Per site, and only for the silent ones. A multi-site run is exactly where this
+        # matters most: one address stale after a restart and another genuinely dead
+        # would otherwise come back as one undifferentiated set of zeros, which is the
+        # failure mode this check exists to prevent -- repeated once per site.
+        for a, r in results.items():
+            self._check_mapped(r, a)
+        return results
 
     def backtrace_multi(self, tid, addrs, regs=None, secs: int = 20,
                         n_want: int = 1, depth: int = 16) -> dict:

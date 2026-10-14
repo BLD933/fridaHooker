@@ -19,6 +19,20 @@ from .watch import Watch
 _DECODER = None
 
 
+class StaleAddressError(RuntimeError):
+    """The address is not in the target's address space at all.
+
+    Not the same as "this code never ran". ASLR moves the engine's base every launch, so
+    every address derived from a previous launch points into nothing, and a breakpoint
+    there reads traps=0 -- byte for byte identical to a real negative result. This exists
+    to make those two distinguishable, because collapsing them is how this project has
+    drawn four confident wrong conclusions about the game.
+
+    Subclasses RuntimeError so any existing `except RuntimeError` around a probe keeps
+    working; it is exported so a caller can catch this specific case and relaunch.
+    """
+
+
 def _decoder():
     """A shared Capstone disassembler for arm64 little-endian.
 
@@ -243,17 +257,42 @@ class Hook:
         """Which thread executes a function. Found by hit count, never by name.
 
         Two threads in one target were both named MCRenderer and which one reached the
-        physics changed between launches.
+        physics changed between launches. The name filter is not the answer, so the search
+        arms a breakpoint on every thread at once (tidscan) rather than filtering first.
 
-        Costs about two minutes -- it probes ~280 threads. Set `hook.tid` when you
-        already know it and skip the search; that delay twice let a real event finish
-        before a watcher was armed.
+        THE MAPPING CHECK COMES FIRST, and that ordering is the point. Before tidscan
+        this scanned ~280 threads and only then guessed from the failure that the address
+        was probably stale. Guessing after spending the scan tells the caller nothing it
+        did not already suspect. Checking /proc/<pid>/maps first costs one round trip and
+        either ends the call immediately with StaleAddressError or raises the odds that
+        the silence which follows is a real finding about the code.
         """
+        # An execute breakpoint needs an executable mapping. Without need="x" a stale
+        # address can land inside a guard or data region and be reported mapped, which
+        # would send the caller off chasing dead code -- the exact mistake this guards.
+        if not self.device.is_mapped(self.pid, func_addr, need="x"):
+            near = self.device.nearest_mapping(self.pid, func_addr)
+            hint = ""
+            if near:
+                lo, hi, perms = near
+                hint = (f" The nearest mapping is {lo:#x}-{hi:#x} {perms}"
+                        f"{' -- that is ' + str(func_addr - lo) + ' bytes in' if lo <= func_addr < hi else ''}")
+            raise StaleAddressError(
+                f"{func_addr:#x} is not in an executable mapping of pid {self.pid}. "
+                f"Every address here is per-process, so a restart invalidates all of "
+                f"them; you are almost certainly using the previous launch's base.{hint} "
+                f"Call hook.refresh() to re-derive it, or Hook(...) again for a new pid.")
+
         tid, hits = P.pick_physics_tid(self.pid, self.base, func_addr)
         if not tid:
+            # The address IS mapped, so this is now a statement about the code and not
+            # about our bookkeeping. Say so, because that is the whole difference the
+            # check above bought.
             raise RuntimeError(
-                f"no thread reaches {func_addr:#x}. Either the address is stale after a "
-                "restart (call hook.refresh()) or the thread running this code changed.")
+                f"{func_addr:#x} is mapped in pid {self.pid} and executable, but no "
+                f"thread reached it during the scan window. The address is live; the "
+                f"code did not run. Either the physics thread changed or the window was "
+                f"too short for a one-shot path.")
         return str(tid)
 
     def watch(self, func_addr: int, regs=None, secs: int = 20):
@@ -273,6 +312,13 @@ class Hook:
         The generic form of what PhysicsGate does at the fetch. Returns {} when nothing
         fired, so the caller can tell "no trap" from "no register" -- those are different
         problems and one of them is usually a stale address.
+
+        The {} stays falsy on purpose. Adding "traps" and "mapped" keys to a silent
+        result would make the dict truthy, and every `if result:` in this codebase would
+        then read a failed probe as data -- precisely the mistake this project keeps
+        making, reintroduced through a convenience method. The mapping verdict lives on
+        the WatchResult (res.mapped) for callers that want the diagnosis; reaching it is
+        one trap() call, and the empty dict still refuses to masquerade as a sample.
         """
         if not self.tid:
             raise RuntimeError("hook.tid is unset; set it or use watch() to find it")
