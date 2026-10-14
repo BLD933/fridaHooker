@@ -1609,4 +1609,183 @@ def test_a_capture_is_named_for_its_address_and_tid(tmp_path):
     dev = FakeDevice()
     dev.sh_out = BT_OK
     r = Watch(dev).bt_trap(7443, 0x5B2AF7F928, secs=6, save=True)
-    r = Watch(dev).bt_trap(7443, 0x5B2AF7F928, secs=6, save=True) if False else r
+    assert r.saved_to and r.saved_to.endswith(".json")
+import os
+import sys
+
+sys.path.insert(0, "/home/bld/fridaHooker/.claude/worktrees/backtrace")
+from hooker.modules import ModuleMap
+from hooker.resolver import Resolved, Resolver, LibSymbols, resolver
+from hooker.symbols import SymbolTable
+
+RESOLVER_MAPS = """\
+7f0000000000-7f0000010000 r-xp 00000000 08:01 1  /system/lib64/libc.so
+7f0000010000-7f0000020000 rw-p 00100000 08:01 1  /system/lib64/libc.so
+7f1000000000-7f1000200000 r-xp 00000000 08:01 2  /system/lib64/libGLESv2.so
+7f2000000000-7f2800000000 r-xp 00000000 08:01 3  /system/lib/VHx1KJMabc123
+"""
+
+# A fake symtab: the resolver's job is to merge sources correctly, and that is testable
+# without pulling a real 14 MB library. The REAL parse is verified on-device separately.
+FAKE = LibSymbols("libc.so", [(0x1000, "memset"), (0x2000, "sprintf"),
+                              (0x9000, "abort")])
+# memset sits at offset 0x1000; libc is mapped at 0x7F0000000000, so a RETURN
+# address (an instruction inside memset) is base+0x1000+0x1c.
+
+
+def _r():
+    r = Resolver(modules=ModuleMap.parse(RESOLVER_MAPS))
+    return r
+
+
+def test_a_pulled_library_names_an_address_it_could_never_name_before():
+    """The point of V3. A libc frame printed '(outside the engine table)' until now."""
+    r = _r()
+    r._libs["/system/lib64/libc.so"] = FAKE
+    res = r.resolve(0x7F0000001000)          # module offset 0x1000, memset exactly
+    assert res.name == "memset"
+    assert res.source.startswith("ondisk")
+    assert res.module == "libc.so"
+
+
+def test_a_return_address_resolves_with_its_delta():
+    """Not an exact match. A return address is the instruction AFTER the call, so it
+    lands inside the caller -- every address a frame walk yields looks like this."""
+    r = _r()
+    r._libs["/system/lib64/libc.so"] = FAKE
+    res = r.resolve(0x7F0000001000 + 0x1C)
+    assert res.name == "memset" and res.delta == 0x1C
+    assert "+0x1c" in res.label()
+
+
+def test_an_address_past_every_symbol_claims_no_name():
+    """The honesty boundary, and the reason MAX_DELTA exists in the curated table too.
+    Claiming the nearest symbol above an unknown address produces a confident wrong name,
+    which is the failure this project has paid for repeatedly."""
+    r = _r()
+    r._libs["/system/lib64/libc.so"] = FAKE
+    # Inside libc's mapping (0x20000 bytes) but far past its last symbol at
+    # 0x9000 -- the case where a nearest-entry lookup would wrongly claim `abort`.
+    res = r.resolve(0x7F0000001000 + 0xF000)
+    assert res.name is None
+    assert res.resolved is False
+    # but the MODULE is still named -- that is a finding, not nothing
+    assert res.module == "libc.so"
+    assert res.source == "module"
+
+
+def test_every_result_says_where_it_came_from():
+    """A name detached from its provenance is how a proven finding becomes an inferred
+    one. symbols.json's twelve entries are of mixed quality -- only two are independently
+    corroborated -- and a reader who cannot tell which source answered is being asked to
+    trust them as one kind of thing."""
+    r = _r()
+    r._libs["/system/lib64/libc.so"] = FAKE
+    for addr in (0x7F0000001000, 0x7F100001000, 0xDEADBEEF00):
+        res = r.resolve(addr)
+        assert res.source is not None
+        assert res.label() != "(unresolved)" or res.module is None
+
+
+def test_curated_beats_ghidra_for_the_same_offset():
+    """V1's names MEAN something; V2's say code exists there. Both are right about the
+    address and they differ in whether the name is informative, so V1 wins."""
+    r = Resolver(modules=ModuleMap.parse(RESOLVER_MAPS))
+    r.curated = SymbolTable({"0x1000": "physics_step"})
+    r.ghidra = {0x1000: "FUN_00201000"}
+    # engine module starts at 0x7f200000000; its offset 0x1000 is the seeded entry
+    res = r.resolve(0x7F200001000, engine_base=0x7F200000000)
+    assert res.name == "physics_step"
+    assert res.source == "curated"
+
+
+def test_ghidra_answers_where_the_curated_table_has_nothing():
+    """Coverage without meaning -- which is the trade, and it is only worth making where
+    the curated table is silent."""
+    r = Resolver(modules=ModuleMap.parse(RESOLVER_MAPS))
+    r.curated = SymbolTable({"0x1000": "physics_step"})
+    r.ghidra = {0x5000: "FUN_00205000"}
+    res = r.resolve(0x7F2000000000 + 0x5000, engine_base=0x7F200000000)
+    assert res.name == "FUN_00205000"
+    assert res.source == "ghidra"
+
+
+def test_ghidra_is_not_applied_to_modules_it_does_not_describe():
+    """symbols_export.json is the ENGINE's analysis. Applying it to a libc address
+    would attach an engine name to a system library, which is the worst possible answer
+    -- confidently wrong, and wrong about a different binary."""
+    r = Resolver(modules=ModuleMap.parse(RESOLVER_MAPS))
+    r.ghidra = {0x100: "FUN_00200100"}
+    res = r.resolve(0x7F000000100 + 0x100)     # inside libc
+    assert not (res.name == "FUN_00200100")
+
+
+def test_curated_is_skipped_when_no_engine_base_is_supplied():
+    """symbols.json is build 4035 and its offsets are measured from THAT build's mapping
+    start. Measuring them against a live base would land in a plausible different
+    function -- so with no base, the lookup is skipped rather than mis-applied."""
+    r = Resolver(modules=ModuleMap.parse(RESOLVER_MAPS))
+    r.curated = SymbolTable({"0x1000": "physics_step"})
+    r.ghidra = {}
+    res = r.resolve(0x7F200001000)             # no engine_base
+    assert not (res.name == "physics_step")
+
+
+def test_a_module_that_cannot_be_pulled_still_names_the_module():
+    """The library is the finding. Failing to name it does not make the frame
+    unresolved -- it makes it unresolved IN libc.so, which is where to go next."""
+    r = _r()
+    r.set_device(_NoDevice())
+    res = r.resolve(0x7F0000001000)             # libc, never pulled
+    assert res.name is None
+    assert res.module == "libc.so"
+    assert res.source == "module"
+
+
+def test_a_failed_pull_is_remembered_rather_than_retried_per_frame():
+    """At 700 Hz a resolver that retried would turn every lookup into an adb round trip.
+    The cost is paid once per module and the answer reused."""
+    r = _r()
+    r.set_device(_NoDevice(fail=True))
+    calls = []
+
+    def fake_pull(path):
+        calls.append(path)
+
+    r.pull_library = fake_pull
+    for _ in range(5):
+        r.resolve(0x7F0000001000)
+    assert len(calls) == 1
+
+
+def test_loading_an_absent_ghidra_export_is_not_an_error():
+    """A machine without the export still resolves what it can. Refusing to resolve at
+    all would be worse than resolving less."""
+    r = Resolver(modules=ModuleMap.parse(RESOLVER_MAPS)).load_ghidra("/nonexistent.json")
+    assert r.ghidra == {}
+
+
+def test_a_libsymbols_with_no_symbols_carries_a_reason():
+    empty = LibSymbols("x.so", [], "none")
+    assert len(empty) == 0
+    assert empty.note
+    assert empty.lookup(0x100) == (None, None)
+
+
+def test_resolved_reports_whether_it_actually_named_anything():
+    named = Resolved(name="memset", source="ondisk:symtab")
+    assert named.resolved is True
+    mod_only = Resolved(module="libc.so", offset=0x10, source="module")
+    assert mod_only.resolved is False
+
+
+class _NoDevice:
+    serial = None
+
+    def __init__(self, fail=False):
+        self.fail = fail
+
+    def sh(self, cmd, timeout=60):
+        if self.fail:
+            return "adb: error: failed to stat"
+        return ""
