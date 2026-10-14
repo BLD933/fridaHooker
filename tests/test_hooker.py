@@ -70,9 +70,19 @@ class FakeDevice:
         return need != "x"      # the fake map is data-only unless a test says otherwise
 
     def read_mem(self, pid, addr, n):
+        """Read n bytes, zero-filling unwritten ones -- as real memory does.
+
+        But a span that reaches PAST anything ever written for this pid returns None,
+        which is what /proc/<pid>/mem does for an unmapped address. Without that, this
+        fake can only ever produce successful reads, so no test can tell a partial read
+        from a complete one -- and code that must distinguish them (read_float64_array
+        treats a short span as unreadable rather than reporting half a struct) would be
+        untestable.
+        """
         m = self._m(pid)
-        out = bytes(m.get(addr + i, 0) for i in range(n))
-        return out if len(out) == n else None
+        if not m or addr + n > max(m) + 1:
+            return None
+        return bytes(m.get(addr + i, 0) for i in range(n))
 
     def write_mem(self, pid, addr, data):
         # Mirror Device.write_mem's guard exactly, so the test exercises the real
@@ -1327,3 +1337,96 @@ def test_stale_address_error_names_the_problem_and_the_fix():
         raise StaleAddressError("0xdead is not in an executable mapping of pid 1.")
     except RuntimeError as e:
         assert "not in an executable mapping" in str(e)
+
+
+# ------------------------------------------------------------ typed arrays
+
+def test_float64_array_reads_the_whole_span_in_one_call(dev):
+    """One read for n values, not n reads. Every read is an adb round trip at ~150 ms
+    here, and this is called inside a loop over 16 balls -- the loop version is not
+    merely tidier to write, it is n times slower on a device."""
+    import struct as _s
+    vals = [136.0, 3.8, -12.25, 0.0]
+    dev.write_mem("1234", 0x6000, _s.pack("<4d", *vals))
+    mem = Memory(dev).bind("1234")
+    before = len(dev.commands)
+    got = mem.read_float64_array(0x6000, 4)
+    assert got == vals
+    reads = [c for c in dev.commands[before:] if "procread" in c or "read" in c.lower()]
+    assert len(reads) <= 1, f"expected one read, got {len(reads)}"
+
+
+def test_float64_array_preserves_field_order_and_types(dev):
+    import struct as _s
+    dev.write_mem("1234", 0x6000, _s.pack("<2d", 1.5, -2.5))
+    mem = Memory(dev).bind("1234")
+    got = mem.read_float64_array(0x6000, 2)
+    assert got[0] == 1.5 and got[1] == -2.5
+    assert all(isinstance(v, float) for v in got)
+
+
+def test_int32_array_reads_state_and_id_fields(dev):
+    import struct as _s
+    dev.write_mem("1234", 0x7000, _s.pack("<3i", 1, 4, 7))
+    mem = Memory(dev).bind("1234")
+    assert mem.read_int32_array(0x7000, 3) == [1, 4, 7]
+
+
+def test_typed_array_returns_none_for_an_unreadable_span(dev):
+    """Exactly n elements, all None. A short list would shift every later index, so the
+    caller would read field 2 as field 1's value instead of noticing the read failed."""
+    # A pid that was never written. The fake serves zeroes for any address it knows,
+    # so "never written" is not the same as "unreadable" -- only an unknown process is.
+    mem = Memory(dev)
+    assert mem.read_float64_array(0x6000, 3, pid="nope") == [None, None, None]
+    assert mem.read_int32_array(0x6000, 2, pid="nope") == [None, None]
+
+
+def test_typed_array_treats_a_short_span_as_unreadable(dev):
+    """Reading part of a span and reporting those values would hand back a struct that
+    looks complete and is not, so a short read is all-None like a missing one."""
+    import struct as _s
+    dev.write_mem("1234", 0x6000, _s.pack("<d", 1.5))     # 8 bytes; 2 were asked for
+    mem = Memory(dev).bind("1234")
+    assert mem.read_float64_array(0x6000, 2) == [None, None]
+    assert mem.read_float64_array(0x6000, 1) == [1.5]
+
+
+def test_typed_array_of_zero_is_empty_not_an_error(dev):
+    mem = Memory(dev).bind("1234")
+    assert mem.read_float64_array(0x6000, 0) == []
+    assert mem.read_int32_array(0x6000, 0) == []
+
+
+def test_pointer_array_honours_an_explicit_stride(mem, dev):
+    """Stride exists so an array of something other than pointers is expressible without
+    a second walk. The default stays 8, so every existing call site is unchanged."""
+    slots = [0x7480000000, 0x7480000400, 0x7480000800]
+    for i, v in enumerate(slots):
+        dev.write_mem("1234", 0x5000 + i * 16, struct.pack("<Q", v))
+    # 16-byte stride skips the interleaved slots; the default 8 would stop at the first
+    # gap, which is the point -- the two must not be interchangeable.
+    assert mem.read_pointer_array(0x5000, limit=3, stride=16) == slots
+    assert mem.read_pointer_array(0x5000, limit=3) == [slots[0]]
+
+
+def test_snapshot_delegates_to_the_shared_walker(dev, monkeypatch):
+    """snapshot() used to inline the array walk as `for slot in range(16)` with the
+    heap-range test written out again. Having the rule in two places is how it drifted
+    into reading BALL_SIZE per slot in the first place; this pins that it goes through
+    read_pointer_array now."""
+    import predict_shot as P
+
+    called = {}
+
+    def spy(self, array, limit=64, stride=8, pid=None):
+        called["array"] = array
+        called["limit"] = limit
+        return [0x7480000000]          # one plausible pointer
+
+    monkeypatch.setattr(Memory, "read_pointer_array", spy)
+    # No ball struct at that address, so the validator rejects it and balls is empty --
+    # but the walk happened, which is the thing being asserted.
+    P.snapshot("1234", 0x5000)
+    assert called["array"] == 0x5000
+    assert called["limit"] == 16

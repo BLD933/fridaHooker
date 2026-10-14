@@ -332,21 +332,27 @@ def snapshot(pid, array):
     one pointer each -- and is NOT BALL_SIZE long. Reading BALL_SIZE bytes here read
     48 slots instead of the 16 balls, and the extras were only discarded because they
     failed the validator below. That made the ball count a side effect of the filter
-    rather than something known, so the slot count is now bounded by the scan: keep
-    walking pointers until one is not a plausible heap address, and cap at 16, which
-    is the game's ball count.
+    rather than something known, so the slot count is now bounded by the scan.
+
+    The walk itself is Memory.read_pointer_array, which stops at the first slot that is
+    not a plausible heap address. It used to be inlined here as `for slot in range(16)`
+    with the same test written out, which meant the array-reading rule existed twice --
+    and once is how it drifted into reading BALL_SIZE per slot in the first place.
 
     Validation is on values, not on count: tableHalfWidth reads 136.0 and the radius
-    3.800 for a real ball, which nothing else in the heap does by accident.
+    3.800 for a real ball, which nothing else in the heap does by accident. The walker
+    decides how far to go; the validator decides which of those are balls. Keeping them
+    separate is the point -- neither one tells you the ball count.
     """
+    # Imported here, not at module scope: hooker imports predict_shot, so a top-level
+    # import would be circular. Serial and key are passed explicitly -- this module has
+    # its own, and letting Memory re-derive them from the environment would give the
+    # process a second, possibly different, idea of which device it is on.
+    from hooker import Memory
+    from hooker.device import Device
+    mem = Memory(Device(serial=ADB_DEV, sukey=SUKEY))
     balls = []
-    for slot in range(16):
-        raw = read_mem(pid, array + slot * 8, 8)
-        if raw is None:
-            break
-        p = struct.unpack("<Q", raw)[0]
-        if not (MIN_POS <= p <= MAX_POS):
-            break
+    for p in mem.read_pointer_array(array, limit=16, pid=pid):
         blob = read_mem(pid, p, BALL_SIZE)
         if blob is None:            # in range but unmapped -- not a ball
             continue
