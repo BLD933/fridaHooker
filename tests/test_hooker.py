@@ -529,9 +529,10 @@ class _W:
     carries writer() and mem so Observation can be built without the test needing a real
     device.
     """
-    def __init__(self, counts, samples=None, ip=0, mem=0):
+    def __init__(self, counts, samples=None, ip=0, mem=0, frames=None):
         self.counts = counts
         self.samples = samples or {}
+        self.frames = frames or {}
         self.ip = ip
         self.mem = mem
         self.calls = []
@@ -552,13 +553,14 @@ class _W:
             "writer": lambda self_, _ip=self.ip: _ip,
         })()
 
-    def trap_multi(self, tid, addrs, regs=None, secs=10, n_want=2):
-        self.calls.append(("trap_multi", tid, tuple(addrs), n_want))
+    def trap_multi(self, tid, addrs, regs=None, secs=10, n_want=2, depth=0):
+        self.calls.append(("trap_multi", tid, tuple(addrs), n_want, depth))
         # Every requested address comes back, armed or not -- same contract as the real
         # thing, so a test cannot pass by accident because a key was missing.
         return {a: type("R", (), {
             "traps": self.counts.get(a, 0),
             "regs": self.samples.get(a, []),
+            "frames": self.frames.get(a, []),
             "fired": self.counts.get(a, 0) > 0,
         })() for a in addrs}
 
@@ -989,3 +991,176 @@ def test_threads_reaching_returns_only_live_tids_most_active_first(scan_dev, dev
 def test_threads_reaching_orders_by_count_not_by_list_order(scan_dev, dev):
     dev.sh_out = ("TID 11 HITS 3\nTID 22 HITS 900\nTID 33 HITS 40\n")
     assert scan_dev.threads_reaching(1234, 0xABC, secs=8) == [22, 33, 11]
+
+
+# ---------------------------------------------------------------------------
+# Backtrace at multi-site: several chain links AND their callers, one arming
+#
+# Before this, arming six links and learning who called them were two passes, and a
+# second pass is a second moment -- so "who called this" could not be answered about one
+# observed chain. rdmulti now takes a depth and walks the x29 chain at every site.
+# ---------------------------------------------------------------------------
+
+# Real rdmulti output with depth: two sites, each with its own chain. The chains differ,
+# which is the whole point -- a parser that attributed frames to the wrong site would
+# produce the same shape and be caught only by this.
+MULTI_BT = """site 0x5d427aaa54
+tid=6174 addr=0x5d427aaa54 ring=[0x1000,0x9000) slots=4 (mask=0xe0000001)
+slot order: x0 x29 x30 x31
+
+  ip=0x5d427aaa54 x0=0 x29=0x7fdda785a0 x30=0x5d427aaad0 x31=0x7fdda785a0
+  frame 0: fp=0x7fdda785a0 ret=0x5d427aaaa0
+  frame 1: fp=0x7fdda785b0 ret=0x5d427aab98
+  frame 2: fp=0x7fdda785c0 ret=0x7bc1338e14
+traps=31 shown=1 head=1984 tail=0
+site 0x5d427aaaa8
+tid=6174 addr=0x5d427aaaa8 ring=[0x1000,0x9000) slots=4 (mask=0xe0000001)
+slot order: x0 x29 x30 x31
+
+  ip=0x5d427aaaa8 x0=0 x29=0x7fdda785d0 x30=0x5d427aab98 x31=0x7fdda785d0
+  frame 0: fp=0x7fdda785d0 ret=0x5d427aaad0
+  frame 1: fp=0x7fdda785e0 ret=0x7bc1338e14
+traps=1 shown=1 head=64 tail=0
+"""
+
+
+def test_multi_site_frames_land_on_their_own_site(dev):
+    """Each block's frames belong to that block's sample.
+
+    The misattribution this guards against is the one rdmulti already had once, in a
+    different form: output that parses fine and reports another site's chain. Here the
+    two sites have different chains, so a swap is visible rather than plausible.
+    """
+    dev.sh_out = MULTI_BT
+    res = Watch(dev).trap_multi(6174, [0x5D427AAA54, 0x5D427AAAA8],
+                                regs=["x0", "x29", "x30", "sp"], secs=6, n_want=1,
+                                depth=12)
+    assert len(res[0x5D427AAA54].frames) == 3
+    assert len(res[0x5D427AAAA8].frames) == 2
+    assert res[0x5D427AAA54].frames[0] == (0x7FDDA785A0, 0x5D427AAAA0)
+    assert res[0x5D427AAAA8].frames[0] == (0x7FDDA785D0, 0x5D427AAAD0)
+
+
+def test_frames_are_innermost_first(dev):
+    """Frame 0 is the immediate caller, and that ordering is what makes the chain
+    readable as a call path rather than a set of addresses."""
+    dev.sh_out = MULTI_BT
+    res = Watch(dev).trap_multi(6174, [0x5D427AAA54],
+                                regs=["x0", "x29", "x30", "sp"], secs=6, n_want=1,
+                                depth=12)
+    rets = [r for _, r in res[0x5D427AAA54].frames]
+    assert rets == [0x5D427AAAA0, 0x5D427AAB98, 0x7BC1338E14]
+
+
+def test_depth_adds_x29_to_the_mask(dev):
+    """Without x29 there is nothing to walk, and the device refuses.
+
+    The refusal is on the device, so a caller who forgets x29 pays a round trip and gets
+    an error that reads like a broken tool. Adding it here is what bt_trap() does too.
+    """
+    dev.sh_out = MULTI_BT
+    Watch(dev).trap_multi(6174, [0x5D427AAA54], regs=["x0", "sp"],
+                          secs=6, n_want=1, depth=8)
+    cmd = dev.commands[-1]
+    # x0=bit0, x29=bit29, sp=bit31 -> 0xa0000001. x30 is NOT added: only what is needed
+    # to walk, so a depth run does not silently start capturing registers nobody asked for.
+    assert " 0xa0000001 " in cmd
+
+
+def test_depth_is_passed_last_so_existing_call_shapes_are_unchanged(dev):
+    dev.sh_out = MULTI_BT
+    Watch(dev).trap_multi(6174, [0x5D427AAA54], regs=["x0", "x29", "x30", "sp"],
+                          secs=6, n_want=1, depth=12)
+    cmd = dev.commands[-1]
+    assert " 0xe0000001 6 1 12" in cmd
+
+
+def test_no_depth_means_no_frames_and_no_x29_requirement(dev):
+    """depth=0 is the old behaviour, and a run that never asked for frames must not be
+    made to carry x29 it does not need."""
+    dev.sh_out = MULTI
+    Watch(dev).trap_multi(6174, [0x5FC5184928], regs=["x0"],
+                          secs=6, n_want=1)
+    cmd = dev.commands[-1]
+    assert " 0x1 6 1 0" in cmd
+
+
+def test_backtrace_multi_returns_chains_only_for_sites_that_fired(dev):
+    dev.sh_out = MULTI_BT
+    got = Watch(dev).backtrace_multi(6174, [0x5D427AAA54, 0x5D427AAAA8],
+                                     regs=["x0", "x29", "x30", "sp"],
+                                     secs=6, n_want=1, depth=12)
+    assert set(got) == {0x5D427AAA54, 0x5D427AAAA8}
+    assert got[0x5D427AAA54][0][1] == 0x5D427AAAA0
+
+
+def test_a_site_that_trapped_with_no_frames_is_distinct_from_one_that_never_trapped(dev):
+    """'Trapped, but the frame pointer was null' and 'never ran' are opposite findings.
+
+    capture_backtrace_multi returns None for the second and [] for the first precisely so
+    a caller can tell them apart; collapsing them to "no frames" is how a live function
+    gets reported as dead.
+    """
+    dev.sh_out = """site 0x111
+tid=6174 addr=0x111 ring=[0x1000,0x9000) slots=4 (mask=0xe0000001)
+slot order: x0 x29 x30 x31
+
+  ip=0x111 x0=0 x29=0x0 x30=0x5d427aaad0 x31=0x0
+traps=4 shown=1 head=256 tail=0
+site 0x222
+tid=6174 addr=0x222 ring=[0x1000,0x9000) slots=4 (mask=0xe0000001)
+slot order: x0 x29 x30 x31
+traps=0 shown=0 head=0 tail=0
+"""
+    w = Watch(dev)
+    res = w.trap_multi(6174, [0x111, 0x222], regs=["x0", "x29", "x30", "sp"],
+                       secs=6, n_want=1, depth=12)
+    assert res[0x111].fired and res[0x111].frames == []
+    assert not res[0x222].fired and res[0x222].frames == []
+
+
+def test_several_chains_from_one_site_that_traps_more_than_once(dev):
+    """frame_chains keeps every chain; `frames` is the first.
+
+    A site that traps n_want times produced n chains, and reporting only the last would
+    make which one you got depend on drain order rather than on the argument.
+    """
+    dev.sh_out = """site 0x111
+tid=6174 addr=0x111 ring=[0x1000,0x9000) slots=4 (mask=0xe0000001)
+slot order: x0 x29 x30 x31
+
+  ip=0x111 x0=0 x29=0x7fdda785a0 x30=0x5d427aaaa0 x31=0x7fdda785a0
+  frame 0: fp=0x7fdda785a0 ret=0xAAAA
+  frame 1: fp=0x7fdda785b0 ret=0xBBBB
+  ip=0x111 x0=0 x29=0x7fdda785c0 x30=0x5d427aaacc x31=0x7fdda785c0
+  frame 0: fp=0x7fdda785c0 ret=0xCCCC
+traps=9 shown=2 head=576 tail=0
+"""
+    res = Watch(dev).trap_multi(6174, [0x111], regs=["x0", "x29", "x30", "sp"],
+                                secs=6, n_want=2, depth=12)
+    assert len(res[0x111].frame_chains) == 2
+    assert [r for _, r in res[0x111].frame_chains[0]] == [0xAAAA, 0xBBBB]
+    assert [r for _, r in res[0x111].frame_chains[1]] == [0xCCCC]
+    # and the single-site field is the first, not whichever drained last
+    assert res[0x111].frames[0][1] == 0xAAAA
+
+
+def test_rdbt_output_still_parses_through_the_same_code(dev):
+    """bt_trap() feeds rdbt output to the same _parse(), so moving frame extraction into
+    it must not change what the single-site path returns."""
+    dev.sh_out = BT_SAMPLE
+    res = Watch(dev).bt_trap(7443, 0x5B2AF7F928, secs=6)
+    assert len(res.frames) == 6
+    assert res.frames[0] == (0x7FE6B77E60, 0x5B2AF7F978)
+    assert len(res.frame_chains) == 1
+
+
+def test_observe_multi_carries_the_frames_onto_each_observation():
+    w = _W({0xAAA: 5, 0xBBB: 3}, frames={0xAAA: [(0x7f00, 0xDEAD)],
+                                         0xBBB: [(0x7f10, 0xBEEF)]})
+    m = Method(_M(w))
+    obs = m.observe_multi("1", [0xAAA, 0xBBB], depth=8)
+    assert obs[0xAAA].frames == [(0x7f00, 0xDEAD)]
+    assert obs[0xBBB].frames == [(0x7f10, 0xBEEF)]
+    # and the depth reached the tool
+    assert w.calls[-1][4] == 8

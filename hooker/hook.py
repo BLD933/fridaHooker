@@ -296,6 +296,22 @@ class Hook:
                                        n_want=n_want)
         return {a: (r.first() or {}) for a, r in res.items()}
 
+    def capture_backtrace_multi(self, addrs, regs=None, secs: int = 15,
+                                n_want: int = 1, depth: int = 16) -> dict:
+        """Arm several addresses on the known tid and return each one's callers.
+
+        {addr: [(fp, ret), ...]} for every address, innermost frame first. Sites that
+        fired with an empty chain are present with an empty list, which means "trapped,
+        frame pointer was null"; sites that never fired are present with None. That
+        distinction is the reason this returns a key for everything rather than only the
+        hits: "trapped but no frames" and "never trapped" are opposite findings.
+        """
+        if not self.tid:
+            raise RuntimeError("hook.tid is unset; set it or use watch() to find it")
+        res = self._watcher.trap_multi(self.tid, addrs, regs=regs, secs=secs,
+                                       n_want=n_want, depth=depth)
+        return {a: (r.frames if r.fired else None) for a, r in res.items()}
+
     # ---------------------------------------------------------------- gates
 
     def gate(self, addr: int, value: int = 1, secs: int = 600) -> Gate:

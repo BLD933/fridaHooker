@@ -54,6 +54,10 @@ class Observation:
     control_traps: int = 0
     writer: int = 0
     mem: int = 0
+    # [(fp, ret), ...] innermost first, empty unless a depth was asked for. Carried on
+    # the observation so a chain and its callers arrive together rather than needing a
+    # second arming to explain what the caller was.
+    frames: list = field(default_factory=list)
 
     @property
     def fired(self) -> bool:
@@ -178,7 +182,7 @@ class Method:
         return obs
 
     def observe_multi(self, tid, addrs, regs=None, secs=10, n_want=2,
-                      control=None, control_secs=4) -> dict:
+                      control=None, control_secs=4, depth=0) -> dict:
         """Several call sites in one arming, with the control checked first and alone.
 
         This is the reason multi-site arming exists. `observe` refuses a second
@@ -195,6 +199,9 @@ class Method:
 
         n_want is PER SITE, so a hot innermost loop does not consume the whole budget
         before the outer frames have been sampled once.
+
+        depth>0 additionally recovers each site's x29 frame chain, so a chain and its
+        callers come back from the same arming rather than a second one.
         """
         addrs = list(addrs)
         ct = None
@@ -216,13 +223,14 @@ class Method:
         self._claim_group(tid, addrs, "multi")
         try:
             results = self.hook.watcher.trap_multi(tid, addrs, regs=regs,
-                                                   secs=secs, n_want=n_want)
+                                                   secs=secs, n_want=n_want,
+                                                   depth=depth)
         finally:
             for a in addrs:
                 self._armed = [x for x in self._armed if x[1] != a]
 
         return {a: Observation(addr=a, traps=r.traps, regs=r.regs,
-                               control_traps=ct or 0)
+                               control_traps=ct or 0, frames=r.frames)
                 for a, r in results.items() if r.fired}
 
     @staticmethod

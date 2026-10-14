@@ -98,6 +98,11 @@ class WatchResult:
     mem: int = 0
     ip: int = 0
     frames: list = field(default_factory=list)
+    # One chain per trap. `frames` is the first of these, kept as a separate field so the
+    # existing single-site API means what it always meant; this is what a multi-site run
+    # needs, where a site that fires N times produced N chains and the last one alone
+    # would be an arbitrary choice.
+    frame_chains: list = field(default_factory=list)
     # Whether the site was actually programmed into a debug register. A multi-site run
     # can come back with some sites refused for want of a comparator, and those must be
     # distinguishable from sites that armed and then never fired -- one is a resource
@@ -208,10 +213,33 @@ class Watch:
             if sample:
                 res.regs.append(sample)
 
+        # Frame chains, by the same parse for both tools. rdbt prints them for one site and
+        # rdmulti prints them inside a multi-site block, but the lines are identical, so
+        # extracting them here rather than in each caller means a change to the frame
+        # format cannot be applied to one tool and forgotten for the other.
+        #
+        # Every chain found is kept, one per `ip=` line, so a site that traps more than once
+        # yields a chain per trap rather than only the last. Frames follow their own ip,
+        # so they append to the chain that line opened; an empty chain means the site
+        # trapped with a null frame pointer, which stays distinct from "never trapped".
+        cur = None
+        for line in out.splitlines():
+            s = line.strip()
+            if s.startswith("ip="):
+                cur = []
+                res.frame_chains.append(cur)
+                continue
+            m = re.match(r"frame\s+(\d+):\s+fp=(0x[0-9a-fA-F]+)\s+ret=(0x[0-9a-fA-F]+)", s)
+            if m and cur is not None:
+                cur.append((int(m.group(2), 16), int(m.group(3), 16)))
+        # `frames` is the first chain, so the single-site API keeps meaning what it always
+        # meant: the chain at the trap. frame_chains is the addition.
+        res.frames = res.frame_chains[0] if res.frame_chains else []
+
         return res
 
     def trap_multi(self, tid, addrs, regs=None, secs: int = 20,
-                   n_want: int = 8) -> dict:
+                   n_want: int = 8, depth: int = 0) -> dict:
         """Arm execute breakpoints at several addresses at once.
 
         Returns {addr: WatchResult} -- one entry per address asked for, whether or not it
@@ -226,6 +254,11 @@ class Watch:
         n_want is PER SITE, because that is what tracing a chain means: N samples from
         each link, not N samples in total landing wherever the loop happens to be. A site
         that never fires does not shorten the others.
+
+        depth>0 also walks the x29 frame chain at every trap, recovering each site's
+        callers from the target's own stack at that instant. x29 is added to the mask when
+        it is missing, because without a frame pointer there is nothing to walk and the
+        device would refuse -- which reads as a broken tool rather than a missing register.
         """
         addrs = list(addrs)
         if not addrs:
@@ -242,12 +275,36 @@ class Watch:
             check_watchpoint(a, "x", 8)
 
         regs = list(regs) if regs else list(DEFAULT_REGS)
+        if depth > 0 and "x29" not in regs:
+            regs.append("x29")
         addrs_x = " ".join(f"{a:x}" for a in addrs)
+        # depth is LAST and optional: the argument list before it is positional (the tids
+        # have no count, so they must be taken from the front), and appending to the end
+        # keeps every existing call shape working.
         out = self.device.sh(
             f"timeout {secs + 5} {RDMULTI} {tid} {len(addrs)} {addrs_x} "
-            f"{mask_for(regs):#x} {secs} {n_want} 2>&1", timeout=secs + 25)
+            f"{mask_for(regs):#x} {secs} {n_want} {depth} 2>&1", timeout=secs + 25)
 
         return self._parse_multi(out, tid, addrs)
+
+    def backtrace_multi(self, tid, addrs, regs=None, secs: int = 20,
+                        n_want: int = 1, depth: int = 16) -> dict:
+        """Arm several addresses and walk the frame chain at each of them, in one pass.
+
+        Returns {addr: [(fp, ret), ...]} for the sites that fired, innermost frame first.
+
+        This is the combination that needed two passes before -- rdmulti could arm several
+        links but not walk frames, rdbt could walk frames but only at one address. The
+        reason they have to be together rather than merely sequential is that a second
+        pass is a second moment: the chain observed then is not necessarily the chain
+        observed now, and "who called this" is exactly the question where that matters.
+
+        Sites that did not fire are absent. Use trap_multi() when you need to tell a quiet
+        site from one that was refused for want of a comparator.
+        """
+        res = self.trap_multi(tid, addrs, regs=regs, secs=secs, n_want=n_want,
+                              depth=depth)
+        return {a: r.frames for a, r in res.items() if r.fired}
 
     def _parse_multi(self, out: str, tid, addrs) -> dict:
         """Split rdmulti's tagged blocks and run each through the single-site parser.

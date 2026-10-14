@@ -1,9 +1,29 @@
 /* rdmulti — arm SEVERAL hardware breakpoints on one thread, report them tagged.
- *
+
  * rdwatch arms one site, waits, disarms. That is why every experiment in this project
  * is sequential and slow: a four-deep call chain is four round trips, and each one
  * re-pays the cost of finding the thread again. rdmulti arms every site first and then
  * walks all of them in one pass, so a chain is captured in a single window.
+ *
+ * --depth N ADDS THE CALLERS TO EACH SITE.
+ *
+ * rdbt walks the x29 frame chain, but only at one address. So "arm six links of a chain"
+ * and "learn who called this" were two passes, and the answer to "who calls the shot
+ * driver" needs both at once: several links AND their callers, in one window, because a
+ * second pass is a second moment and the code may have moved on. With depth>0 each site
+ * also reports its frame chain, recovered from the target's own stack at the instant of
+ * the trap.
+ *
+ * WHY THE FRAMES ARE BUFFERED WITH THEIR SAMPLE, NOT PRINTED AS THEY ARE DECODED.
+ * A hardware breakpoint does not stop the thread -- the kernel consumes the exception and
+ * the thread keeps running. By the time a host-side reader could look, the stack under
+ * that frame is gone. So the walk happens here, inside the trap window, as a couple of
+ * preads. Same reason stack scanning after a breakpoint has never worked on this target.
+ *
+ * tid is converted to a tgid via /proc/<tid>/status before opening /proc/<pid>/mem.
+ * They are equal for a main thread and NOT equal for a secondary one, and the physics
+ * runs on a renderer thread -- so assuming tid == pid would open the wrong file and the
+ * walk would read nothing.
  *
  * WHY THE OUTPUT IS TAGGED, AND WHY THAT IS THE WHOLE API. Each site's block is byte
  * for byte what rdwatch would have printed for that site alone, prefixed by
@@ -15,10 +35,11 @@
  *
  * THE COMPARATOR POOL IS SMALL AND IS NOT NEGOTIABLE. arm64 has a handful of debug
  * registers -- get_num_brps() -- shared by execute and watch points alike, and each
- * perf event here consumes one. Past that, perf_event_open fails with ENOSPC. That is
- * not a failure of the run: the sites that did arm are still armed, and this reports
- * both halves. Asking for eight sites and getting four is a result; asking for eight
- * and getting nothing, because the code gave up on the first ENOSPC, would be a bug.
+ * perf event here consumes one. Measured on this device: six arm, the seventh is
+ * refused with ENOSPC. That is not a failure of the run: the sites that did arm are
+ * still armed, and this reports both halves. Asking for eight sites and getting six is a
+ * result; asking for eight and getting nothing, because the code gave up on the first
+ * ENOSPC, would be a bug.
  *
  * The count is passed explicitly rather than parsed out of the address list, because
  * the register mask is also a hex number and "addresses until one looks like a mask"
@@ -29,8 +50,10 @@
  * fires contributes nothing and does not cut the others short -- the run ends when
  * every ARMED site is satisfied or the window closes.
  *
- * usage: rdmulti <tid> <n_sites> <addr1> ... <addrN> <regs_hex_mask> <max_secs> <n_want>
- *   e.g. rdmulti 11246 2 3a94dd4 3a90fd8 0x60003 20 4
+ * usage: rdmulti <tid> <n_sites> <addr1> ... <addrN> <regs_hex_mask> <max_secs> <n_want> [depth]
+ *   e.g. rdmulti 11246 2 3a94dd4 3a90fd8 0x60003 20 4 16
+ *   depth defaults to 0, which means no frame walk and no x29 requirement -- the
+ *   behaviour this had before, byte for byte.
  *
  * Three facts about this kernel (4.19.191, SM-A037G) that this file depends on,
  * each established by measurement -- get any of them wrong and the registers
@@ -127,7 +150,102 @@ struct site {
 	 * rdwatch prints for one site and the only shape the existing parser takes. */
 	uint64_t sip[MAXSAMP];
 	uint64_t sval[MAXSAMP][64];
+	/* The frame chain recovered at each sample, as text, so it can be printed inside
+	 * this site's block with the sample it belongs to. A walk that printed itself would
+	 * interleave with the other sites' samples as the ring loop visits them in turn. */
+	char sframes[MAXSAMP][256];
 };
+
+/* tid -> tgid, read from /proc/<tid>/status.
+ *
+ * The frame walk needs the PROCESS's /proc/<pid>/mem, not the thread's: a stack lives in
+ * the process's address space. For a main thread tid == pid, but the physics runs on
+ * MCRenderer, a secondary thread, where they differ -- and using the tid there opens the
+ * wrong file, so every pread fails and the walk returns nothing at all. Read Tgid rather
+ * than assuming. Same function, same reason, as rdbt.c's.
+ */
+static int tgid_of(int tid)
+{
+	char path[64], line[256];
+	int tgid = 0;
+	FILE *f;
+
+	snprintf(path, sizeof path, "/proc/%d/status", tid);
+	f = fopen(path, "r");
+	if (!f) return -1;
+	while (fgets(line, sizeof line, f))
+		if (!strncmp(line, "Tgid:", 5)) { tgid = atoi(line + 5); break; }
+	fclose(f);
+	return tgid;
+}
+
+/* Which slot in the captured register array holds register `bit`?
+ *
+ * NOT a constant. The kernel lays out one 8-byte slot per set bit of sample_regs_user,
+ * in increasing bit order, so the slot for x29 depends on which bits the caller asked
+ * for. Hardcoding an index would silently read whichever register happened to be
+ * captured, and a plausible-looking wrong return address is worse than no chain at all.
+ */
+static int slot_of(uint64_t mask, int bit)
+{
+	int slot = 0, k;
+	for (k = 0; k < bit; k++)
+		if (mask & (1ULL << k)) slot++;
+	return (mask & (1ULL << bit)) ? slot : -1;
+}
+
+/* Walk the x29 frame chain into `out`.
+ *
+ * On arm64 each frame is:
+ *     [x29]     = the caller's frame pointer
+ *     [x29 + 8] = the caller's link register, i.e. the return address
+ *
+ * Three stops, each for a reason, because a broken chain must end the walk rather than
+ * run off reading arbitrary memory:
+ *     - an unmapped frame (pread fails): the chain went past the stack
+ *     - next_fp <= fp: a cycle, or a frame that grew downward is not how this chain
+ *       goes. Either way following it would loop forever.
+ *     - depth exhausted: there is no end to the stack in a thread this deep
+ *
+ * Writes TEXT into a caller-supplied buffer rather than printing. rdbt prints because it
+ * has one site and nothing to interleave with; here the blocks are assembled per site and
+ * printed together at the end, and a walk that printed as it decoded would scatter its
+ * frames among the other sites' samples.
+ *
+ * Returns the buffer, or "" when there is nothing to walk. An empty chain is a real
+ * answer -- the frame pointer was null, or the stack ran out -- and is not the same as a
+ * walk that could not happen at all (no /proc/<pid>/mem), so the caller must be able to
+ * tell those apart.
+ */
+static char *walk_frames(char *out, size_t outsz, int memfd, uint64_t fp, int depth)
+{
+	size_t used = 0;
+	int frame = 0;
+
+	out[0] = '\0';
+	if (memfd < 0) return out;
+
+	while (fp && frame < depth) {
+		uint64_t next_fp = 0, ret = 0;
+		int n;
+
+		if (pread(memfd, &next_fp, 8, (off_t)fp) != 8) break;
+		if (pread(memfd, &ret, 8, (off_t)(fp + 8)) != 8) break;
+
+		/* Truncate rather than overflow: a deep chain in a narrow buffer must lose its
+		 * tail, not scribble over the next site's samples. */
+		n = snprintf(out + used, outsz - used,
+		             "frame %d: fp=%#lx ret=%#lx\n",
+		             frame, (unsigned long)fp, (unsigned long)ret);
+		if (n < 0 || (size_t)n >= outsz - used) break;
+		used += (size_t)n;
+
+		if (next_fp <= fp) break;      /* cycle, or not a stack chain */
+		fp = next_fp;
+		frame++;
+	}
+	return out;
+}
 
 static uint64_t H(unsigned char *m, size_t o) { uint64_t v; memcpy(&v, m + o, 8); return v; }
 static int popcnt(uint64_t v) { int n = 0; while (v) { n += v & 1; v >>= 1; } return n; }
@@ -136,12 +254,13 @@ int main(int argc, char **argv)
 {
 	struct site S[MAXSITES];
 	uint64_t regs, nslot;
-	int tid, nsite, i, maxs = 20, nwant = 8, done;
+	int tid, nsite, i, maxs = 20, nwant = 8, depth = 0, done;
+	int memfd = -1, fp_slot = -1;
 
 	signal(SIGTRAP, SIG_IGN);
 	if (argc < 6) {
 		fprintf(stderr, "usage: rdmulti <tid> <n_sites> <addr1> ... <addrN> "
-		                "<regs_hex_mask> <max_secs> <n_want>\n");
+		                "<regs_hex_mask> <max_secs> <n_want> [depth]\n");
 		return 2;
 	}
 
@@ -169,10 +288,46 @@ int main(int argc, char **argv)
 	regs  = strtoull(argv[3 + nsite], NULL, 16);
 	maxs  = atoi(argv[4 + nsite]);
 	nwant = atoi(argv[5 + nsite]);
+	depth = (argc > 6 + nsite) ? atoi(argv[6 + nsite]) : 0;
 	if (nwant > 8) nwant = 8;                 /* the ring walk below stops at 8 anyway */
 	if (maxs < 1) maxs = 1;
 	if (nwant < 1) nwant = 1;
+	if (depth < 0) depth = 0;
+	if (depth > 64) depth = 64;                /* same cap rdbt uses */
 	nslot = (uint64_t)popcnt(regs);
+
+	/* x29 is required to walk, and refusing beats printing a chain built from some
+	 * other register. Only when depth was actually asked for: a plain multi-site run
+	 * that happens not to want x29 is legitimate and must not be rejected. */
+	if (depth > 0) {
+		fp_slot = slot_of(regs, 29);
+		if (fp_slot < 0) {
+			fprintf(stderr, "depth=%d was asked for but the register mask %#llx has "
+			        "no x29 (bit 29), so there is no frame pointer to walk\n",
+			        depth, (unsigned long long)regs);
+			return 2;
+		}
+	}
+
+	/* Open the target's memory ONCE, before any trap: every site is on the same tid, so
+	 * one handle serves all of them. Done here rather than inside the walk because an
+	 * open() is a syscall and a failed open must be reported before the run rather than
+	 * silently turning every chain into an empty string. */
+	if (depth > 0) {
+		int tgid = tgid_of(tid);
+		char path[64];
+
+		if (tgid > 0) {
+			snprintf(path, sizeof path, "/proc/%d/mem", tgid);
+			memfd = open(path, O_RDONLY);
+		}
+		if (memfd < 0)
+			fprintf(stderr, "note: cannot open /proc/%d/mem (%s); registers will be "
+			        "captured but no frame chain\n",
+			        tgid > 0 ? tgid : 0, strerror(errno));
+		else
+			fprintf(stderr, "frame walk: pid %d, depth %d\n", tgid, depth);
+	}
 
 	/* Arm them all, and keep going past a failure. The comparator pool is small
 	 * enough that ENOSPC on the fourth of four sites is the expected case, not an
@@ -283,6 +438,17 @@ int main(int argc, char **argv)
 					S[s].sip[S[s].nshown] = ip;
 					memcpy(S[s].sval[S[s].nshown], got, sizeof got);
 					(void)sl;
+					/* Walk NOW, while the registers are in hand. The thread does not
+					 * stop at a hardware breakpoint -- the kernel eats the exception and
+					 * it keeps running -- so a walk done after this loop would read a
+					 * stack that has already been unwound past. That is also why this
+					 * runs here and not on the Python side: each frame is a pread, and
+					 * a host-side walk would be one adb round trip per frame. */
+					S[s].sframes[S[s].nshown][0] = '\0';
+					if (depth > 0)
+						walk_frames(S[s].sframes[S[s].nshown],
+						            sizeof S[s].sframes[0],
+						            memfd, got[fp_slot], depth);
 					S[s].nshown++;
 				}
 				p += rs;
@@ -335,6 +501,19 @@ int main(int argc, char **argv)
 				if (regs & (1ULL << k))
 					printf("x%d=%#lx ", (int)k,
 					       (unsigned long)S[i].sval[j][sl++]);
+			/* The frames that belong to THIS sample, not to some other site and not to
+			 * a different sample. rdbt emits them as "  frame N: fp=... ret=..." on their
+			 * own lines; the leading two spaces and the shape are kept identical so the
+			 * one parser reads both tools. */
+			if (depth > 0 && S[i].sframes[j][0]) {
+				const char *f = S[i].sframes[j];
+				while (*f) {
+					const char *nl = strchr(f, '\n');
+					int n = nl ? (int)(nl - f) : (int)strlen(f);
+					printf("\n  %.*s", n, f);
+					f = nl ? nl + 1 : f + n;
+				}
+			}
 		}
 
 		r = read(S[i].fd, &cnt, 8);
@@ -348,6 +527,7 @@ int main(int argc, char **argv)
 
 	{
 		int armed = 0;
+		if (memfd >= 0) close(memfd);
 		for (i = 0; i < nsite; i++) {
 			if (S[i].armed) {
 				munmap(S[i].m, MAPLEN);
