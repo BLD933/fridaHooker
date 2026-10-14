@@ -33,6 +33,8 @@ POOL_SIZE = 6
 # rdwatch's default mask: x0, x1, x19, sp.
 DEFAULT_REGS = ["x0", "x1", "x19", "sp"]
 
+RDSAMPLE = "/data/local/tmp/rdsample"
+
 VALID_MODES = ("x", "r", "w", "rw")
 VALID_LENGTHS = (1, 2, 4, 8)
 CHASE_TYPES = ("u8", "u32", "u64", "f32", "f64")
@@ -112,6 +114,9 @@ class WatchResult:
     # ret=0x3736353433323130 -- the ASCII string "01234567" -- and the absence of this
     # field is why it read as a frame through eight runs.
     rejected: list = field(default_factory=list)
+    # Where this capture was written, when `save=` was passed. None otherwise -- a
+    # capture that is not persisted has to say so rather than appear merely forgotten.
+    saved_to: str | None = None
     # One entry per trap that chased: (reg, pointer_value, [(off, type, value, via)]).
     # Several entries means several samples, which is how a caller tells a stable value
     # from a single reading of something that moves every frame.
@@ -318,9 +323,122 @@ def chase_spec(chases) -> str:
     return " ".join(c.spec() for c in chases)
 
 
+class Sample:
+    """A distribution over many samples, rather than one reading.
+
+    WHY THIS EXISTS. n_want=8 out of a ~700 Hz loop answers "what does this register
+    hold", which is the right question once and a useless one repeatedly. Answering "is
+    the backtrace reliable?" by running the same probe eight times and comparing is how a
+    misleading answer was produced: one frame out of a wide distribution read as the rule.
+
+    `rate` comes from the kernel's event count, so it is exact and INDEPENDENT of `every`
+    -- which is the whole design. The kernel records every Nth event, so the ring holds
+    n records for n samples and cannot lap at 700 Hz, while read(2) still counts all of
+    them. n=200 with every=50 samples 10000 events and says so.
+
+    `distinct` per register is the number worth reading first. One value across every
+    sample is a constant. Hundreds means the register is being reused, and a min/max on
+    it means much less than it looks. A `+` means the device's table filled, so the count
+    is a LOWER BOUND -- a register that changes every frame cannot be counted exactly.
+    """
+
+    __slots__ = ("addr", "tid", "regs", "samples", "elapsed", "every",
+                 "traps_total", "rate", "distinct", "mins", "maxs",
+                 "bounded", "raw", "slot_order")
+
+    def __init__(self, **kw):
+        for k in self.__slots__:
+            setattr(self, k, kw.get(k))
+
+    def __repr__(self):
+        return (f"<Sample {self.samples} samples, {self.traps_total} traps, "
+                f"{self.rate:.1f}/s>" if self.rate else f"<Sample {self.samples}>")
+
+    def constants(self) -> list:
+        """Registers that held exactly ONE value across every sample."""
+        if not self.distinct:
+            return []
+        return [f"x{k}" for k, d in self.distinct.items() if d == 1 and not self.bounded.get(k)]
+
+    def movers(self) -> list:
+        """Registers that changed between samples, most-changed first.
+
+        The interesting case. A register that always holds the same object is a constant;
+        one that holds a different one every call is a working register, and a single
+        sample of it would have been reported as if it were the former.
+        """
+        if not self.distinct:
+            return []
+        out = [(k, d) for k, d in self.distinct.items()
+               if d != 1 or self.bounded.get(k)]
+        out.sort(key=lambda kv: -kv[1])
+        return [f"x{k} ({d}{'+' if self.bounded.get(k) else ''})" for k, d in out]
+
+
 class Watch:
     def __init__(self, device: Device):
         self.device = device
+
+    def sample(self, tid, addr: int, regs=None, secs: int = 12,
+               n: int = 200, every: int = 1) -> Sample:
+        """Collect a distribution over many samples, with a measured rate.
+
+        `every` is the decimation the kernel applies: it records every Nth event, so a
+        run of `n` samples at every=50 sees 50*n events and says so. That is what stops
+        the ring lapping at 700 Hz, and it is why the reported rate is independent of it.
+
+        `n` is capped at 512 device-side -- what the ring holds -- so a larger n costs
+        nothing and silently collects 512. The distinct-count table is the same size,
+        which is why a register that changes every frame reports a bounded count rather
+        than a wrong precise one.
+        """
+        regs = list(regs) if regs else list(DEFAULT_REGS)
+        out = self.device.sh(
+            f"timeout {secs + 5} {RDSAMPLE} {tid} {addr:x} {mask_for(regs):#x} "
+            f"{secs} {n} {every} 2>&1", timeout=secs + 25)
+        return self._parse_sample(out, tid, addr)
+
+    @staticmethod
+    def _parse_sample(out: str, tid, addr: int) -> Sample:
+        """Parse rdsample's summary into a Sample.
+
+        The per-register lines are aligned to the SLOT ORDER line, not to the register
+        numbers -- so x29's summary row is the fourth, because it is the fourth requested
+        register. Keying the result by the register number printed in the row gets this
+        right; keying it by array position does not.
+        """
+        s = Sample(addr=addr, tid=str(tid), raw=out)
+        s.slot_order = []
+        s.distinct, s.mins, s.maxs, s.bounded = {}, {}, {}, {}
+
+        m = re.search(r"samples=(\d+)\s+elapsed=([\d.]+)s\s+every=(\d+)", out)
+        if m:
+            s.samples, s.elapsed, s.every = int(m.group(1)), float(m.group(2)), \
+                int(m.group(3))
+        m = re.search(r"traps_total=(\d+)", out)
+        if m:
+            s.traps_total = int(m.group(1))
+        m = re.search(r"rate=([\d.]+)/s", out)
+        if m:
+            s.rate = float(m.group(1))
+
+        for line in out.splitlines():
+            if line.startswith("slot order:"):
+                s.slot_order = line.split(":", 1)[1].split()
+                break
+
+        # "  x29       1   0x7ff8f4f3a90  0x7ff8f4f3a90"
+        for line in out.splitlines():
+            m = re.match(r"\s+x(\d+)\s+(\d+)(\+?)\s+0x([0-9a-f]+)\s+0x([0-9a-f]+)",
+                         line)
+            if not m:
+                continue
+            reg = int(m.group(1))
+            s.distinct[reg] = int(m.group(2))
+            s.bounded[reg] = m.group(3) == "+"
+            s.mins[reg] = int(m.group(4), 16)
+            s.maxs[reg] = int(m.group(5), 16)
+        return s
 
     def trap(self, tid, addr: int, regs=None, secs: int = 20,
              n_want: int = 8, mode: str = "x",
@@ -510,7 +628,7 @@ class Watch:
 
     def bt_trap(self, tid, addr: int, regs=None, secs: int = 20,
                 n_want: int = 1, depth: int = 16,
-                chase=None, n_chase: int = 1) -> WatchResult:
+                chase=None, n_chase: int = 1, save=None) -> WatchResult:
         """Arm a breakpoint and walk the x29 frame chain at each trap.
 
         rdbt, not rdwatch: it reads [fp] and [fp+8] for each frame INSIDE the trap
@@ -592,7 +710,22 @@ class Watch:
             frames.append((fp, ret))
         res.frames = frames[:depth]
         res.chase = self._parse_chase(out)
+        res.saved_to = self._maybe_save(res, save)
         return res
+
+    @staticmethod
+    def _maybe_save(res, save):
+        """Persist when asked, and only when asked.
+
+        Opt-in rather than automatic: recording every trap changes what a run leaves
+        behind and accumulates without bound. `save` may be a path or True for the
+        default location, and the path comes back on the result so a caller can print
+        it without having to reconstruct the filename.
+        """
+        if save is None or save is False:
+            return None
+        from .capture import save_capture
+        return save_capture(res, path=None if save is True else str(save))
 
     @staticmethod
     def _parse_chase(out: str) -> list:

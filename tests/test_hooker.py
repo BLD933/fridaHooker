@@ -1470,3 +1470,143 @@ def test_a_chase_needs_at_least_one_field():
 
 def test_via_is_rendered_into_the_spec():
     assert Chase('x19', [(0, 'u64')], via=0x8).spec() == 'x19:0x0=u64@via=0x8'
+
+# ---------------------------------------------------------------------------
+# Sampling: a distribution and a measured rate, rather than one reading
+# ---------------------------------------------------------------------------
+from hooker.watch import Sample
+
+SAMPLE_OUT = '''tid=4096 addr=0x5b5fc4ca54 slots=5 every=5 n=200 secs=12
+slot order: x0 x1 x29 x30 x31 
+samples=137 elapsed=12.31s every=5
+traps_total=685 rate=55.6/s (kernel count, independent of decimation)
+
+  reg   distinct        min        max
+  x0            2   0x0000000000000000  0x00007f0000001a00
+  x1           11+  0x00007f1a2b3c000  0x00007f2c4d5e000
+  x29           1   0x00007ff8f4f3a90  0x00007ff8f4f3a90
+  x30           1   0x00005b5fc4ca50  0x00005b5fc4ca50
+  x31           1   0x00007ff8f4f3a90  0x00007ff8f4f3a90
+'''
+
+def test_a_sample_reports_counts_and_the_rate():
+    s = Watch._parse_sample(SAMPLE_OUT, 4096, 0x5B5FC4CA54)
+    assert s.samples == 137
+    assert s.traps_total == 685
+    assert abs(s.rate - 55.6) < 0.1
+    assert s.every == 5
+
+def test_the_rate_is_the_kernel_count_and_not_the_sample_count():
+    """This independence is the design. every=5 records every 5th event, so 137 samples
+    saw 685 events -- and the rate comes from read(2), not from dividing samples by
+    time. A rate derived from the sample count would be five times too small and would
+    look entirely plausible."""
+    s = Watch._parse_sample(SAMPLE_OUT, 4096, 0x5B5FC4CA54)
+    from_samples = s.samples / s.elapsed
+    assert abs(s.rate - s.traps_total / s.elapsed) < 0.1
+    assert s.rate > from_samples * 4
+
+def test_distinct_tells_a_constant_register_from_a_reused_one():
+    """The question a single sample cannot answer. x29 held one value across every
+    sample; x1 held many. One reading of x1 would have looked like x29 -- which is
+    exactly how a single-frame run read as the rule."""
+    s = Watch._parse_sample(SAMPLE_OUT, 4096, 0x5B5FC4CA54)
+    assert s.distinct[29] == 1 and s.distinct[30] == 1
+    assert s.distinct[1] > 1
+    assert s.constants() == ['x29', 'x30', 'x31']
+    assert any(m.startswith('x1') for m in s.movers())
+
+def test_a_full_distinct_table_marks_the_count_bounded():
+    """11+ means the device's table filled, so it is a LOWER BOUND. A register that
+    changes every frame cannot be counted exactly, and reporting a precise-looking 512
+    would be a small lie."""
+    s = Watch._parse_sample(SAMPLE_OUT, 4096, 0x5B5FC4CA54)
+    assert s.bounded[1] is True
+    assert s.bounded[29] is False
+    # and a bounded register is NOT reported as a constant
+    assert 'x1' not in s.constants()
+
+def test_min_and_max_come_from_the_summary_rows():
+    s = Watch._parse_sample(SAMPLE_OUT, 4096, 0x5B5FC4CA54)
+    assert s.mins[29] == 0x7FF8F4F3A90
+    assert s.mins[30] == 0x5B5FC4CA50
+    assert s.maxs[0] == 0x7F0000001A00
+
+def test_sample_passes_every_and_n_in_the_device_order():
+    dev = FakeDevice()
+    dev.sh_out = SAMPLE_OUT
+    Watch(dev).sample(4096, 0x5B5FC4CA54, secs=12, n=200, every=5)
+    cmd = dev.commands[-1]
+    assert '/data/local/tmp/rdsample' in cmd
+    assert cmd.rstrip().endswith('12 200 5 2>&1')
+
+def test_a_run_with_no_samples_still_parses():
+    """No samples is a finding, not a crash: the rate and the reason are the answer."""
+    out = ('samples=0 elapsed=12.00s every=1\ntraps_total=0\n'           'NO SAMPLES -- the breakpoint did not fire in 12 seconds\n')
+    s = Watch._parse_sample(out, 4096, 0x5B5FC4CA54)
+    assert s.samples == 0 and s.traps_total == 0
+    assert s.rate is None
+    assert 'NO SAMPLES' in s.raw
+# ---------------------------------------------------------------------------
+# Persisting a capture, opt-in
+# ---------------------------------------------------------------------------
+import json
+import os
+
+import pytest
+
+from hooker import load_capture
+from hooker.capture import FORMAT, save_capture
+
+
+def test_save_writes_a_capture_only_when_asked(tmp_path):
+    dev = FakeDevice()
+    dev.sh_out = BT_OK
+    r = Watch(dev).bt_trap(1, 0x7F0000000500, secs=6)
+    assert r.saved_to is None
+    p = str(tmp_path / 'c.json')
+    dev.sh_out = BT_OK
+    r = Watch(dev).bt_trap(1, 0x7F0000000500, secs=6, save=p)
+    assert r.saved_to == p and os.path.exists(p)
+
+def test_a_saved_capture_is_marked_as_a_replay_and_not_a_measurement(tmp_path):
+    dev = FakeDevice()
+    dev.sh_out = BT_OK
+    p = str(tmp_path / 'c.json')
+    Watch(dev).bt_trap(1, 0x7F0000000500, secs=6, save=p)
+    doc = load_capture(p)
+    assert doc['replay'] is True
+    assert 'the gate was held' in doc['note']
+
+def test_a_capture_keeps_the_RAW_output_not_only_parsed_fields(tmp_path):
+    dev = FakeDevice()
+    dev.sh_out = BT_OK
+    p = str(tmp_path / 'c.json')
+    Watch(dev).bt_trap(1, 0x7F0000000500, secs=6, save=p)
+    doc = load_capture(p)
+    assert doc['raw'] == BT_OK
+    assert doc['parsed']['slot_order'] == ['x0', 'x29', 'x30', 'x31']
+    assert doc['parsed']['frames']
+
+def test_a_capture_records_the_validity_verdict_at_the_time(tmp_path):
+    dev = FakeDevice()
+    dev.sh_out = BT_LEAKED
+    p = str(tmp_path / 'c.json')
+    Watch(dev).bt_trap(1, 0x7F0000000500, secs=6, save=p)
+    doc = load_capture(p)
+    assert doc['parsed']['valid_problems']
+    assert doc['parsed']['rejected']
+
+def test_loading_an_unknown_format_is_refused_rather_than_guessed(tmp_path):
+    p = tmp_path / 'old.json'
+    p.write_text(json.dumps({'format': 999, 'raw': 'x'}))
+    with pytest.raises(ValueError) as e:
+        load_capture(str(p))
+    assert '999' in str(e.value)
+
+def test_a_capture_is_named_for_its_address_and_tid(tmp_path):
+    """'The third one' does not survive a week."""
+    dev = FakeDevice()
+    dev.sh_out = BT_OK
+    r = Watch(dev).bt_trap(7443, 0x5B2AF7F928, secs=6, save=True)
+    r = Watch(dev).bt_trap(7443, 0x5B2AF7F928, secs=6, save=True) if False else r
