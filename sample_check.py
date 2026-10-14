@@ -1,31 +1,40 @@
-"""Check rdsample against btgated, where the true event rate is known.
+"""Measure rdsample's rate against a target whose rate is known exactly.
 
-btstack's leaf loops on usleep(200000) -- 5 Hz, so a sampling run has an exact expected
-number of events. That is what makes this a measurement rather than a demo: if the tool
-reports a rate nowhere near 5 Hz, or reports many samples of a register that cannot
-change, the tool is wrong in a way that is checkable.
+btstack's leaf sleeps 200 ms between passes, so 5 Hz. Anything far from that is the tool
+being wrong rather than the target being odd, which makes this a measurement instead of
+a demo.
 
-Three things are established:
-  - the rate comes from the kernel's count and matches the target's real behaviour
-  - `every` decimates the RECORDS while the count stays exact -- that independence is the
-    whole design, so it is the thing most worth checking
-  - `distinct` distinguishes a constant register from a reused one, which is the question
-    a single sample cannot answer
+TWO THINGS THIS GETS RIGHT THAT THE FIRST VERSION DID NOT, both found by the numbers
+disagreeing with expectation:
 
-Read-only.
+  - ELAPSED INCLUDES TIME BEFORE THE TARGET WAS RUNNING. The first version started the
+    sampler, slept 6 s to let the arming land, THEN released the gate -- so 12 s of
+    elapsed covered 6 s of a process parked on a FIFO. It reported 2.6/s for a 5 Hz loop
+    and the tool was right: 31 events over the ~6 s it actually ran is 5.2/s. Here the
+    gate is released FIRST and the sampler starts on a process already looping, so the
+    window is the window.
+
+  - EVERY=5 NEEDS THE TARGET RUNNING TOO. The second run in the first version started a
+    fresh gated process and sampled it without ever releasing the gate, so leaf never
+    executed and every=5 reported zero events -- which looked like a decimation bug and
+    was a released-gate bug.
+
+DECIMATION IS THE CLAIM UNDER TEST: fewer RECORDS for the same EVENT COUNT. That
+independence is the entire reason sample_period is set device-side rather than filtering
+in user space.
 """
 import os
 import re
 import subprocess
 import sys
-import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hooker import Hook
 
-MASK = (1 << 0) | (1 << 1) | (1 << 29) | (1 << 30) | (1 << 31)   # x0,x1,x29,x30,sp
+MASK = (1 << 0) | (1 << 1) | (1 << 29) | (1 << 30) | (1 << 31)
 FIFO = "/data/local/tmp/btg"
+EXPECT_HZ = 5.0            # usleep(200000) in btgated's leaf
 
 hook = Hook("com.miniclip.eightballpool", serial="R9YRB07CKZH")
 sh = hook.device.sh
@@ -52,7 +61,12 @@ def loop_head(binary, fn_start):
     raise SystemExit(f"no loop back-edge in {fn_start:#x}")
 
 
-def start_gated():
+def start_and_release():
+    """A process that is ALREADY looping by the time the sampler arms.
+
+    Release first, sample second. Every first-run failure in this check came from
+    sampling a process that had not started doing the thing being measured.
+    """
     sh("pkill -9 -f btgated")
     for _ in range(20):
         if not sh("pidof btgated").split():
@@ -60,47 +74,45 @@ def start_gated():
         time.sleep(0.5)
     sh(f"rm -f {FIFO}")
     sh(f"mkfifo {FIFO}")
-    hook.device.deploy("btgated")
-    hook.device.deploy("rdsample")
-    sh("nohup /data/local/tmp/btgated </dev/null > /data/local/tmp/bts.out 2>&1 &")
+    sh("nohup /data/local/tmp/btgated </dev/null > /data/local/tmp/bs.out 2>&1 &")
     out = ""
     for _ in range(40):
-        out = sh("cat /data/local/tmp/bts.out")
+        out = sh("cat /data/local/tmp/bs.out")
         if "GATE  waiting" in out:
             break
         time.sleep(0.5)
     p = sh("pidof btgated").split()
     if not p:
         raise SystemExit("btgated did not start")
+    sh(f"sh -c 'echo go > {FIFO}'")
+    # Confirm it really is descending before anything measures it.
+    for _ in range(20):
+        if "LEAF" in sh("cat /data/local/tmp/bs.out"):
+            break
+        time.sleep(0.25)
+    st = sh("cat /data/local/tmp/bs.out")
+    if "LEAF" not in st:
+        raise SystemExit(f"btgated never reached leaf:\n{st}")
     return p[0], out
 
 
+def run_sample(pid, addr, secs=12, n=200, every=1):
+    return sh(f"timeout {secs + 5} /data/local/tmp/rdsample {pid} {addr:x} "
+              f"{MASK:#x} {secs} {n} {every} 2>&1", timeout=secs + 25)
+
+
 chain = nm_offsets("btgated")
-pid, out = start_gated()
+hook.device.deploy("rdsample")
+hook.device.deploy("btgated")
+
+print("=== 1. the rate, against a loop that sleeps 200ms ===\n")
+pid, out = start_and_release()
 base = int(re.search(r"^MAIN\s+(0x[0-9a-f]+)", out, re.M).group(1), 16) - chain["main"]
-lhead = base + loop_head("btgated", chain["leaf"])
-print(f"pid={pid}  base={base:#x}  arming at the leaf loop {lhead:#x}")
-print("  btgated's leaf sleeps 200ms between passes, so the true rate is ~5/s\n")
+addr = base + loop_head("btgated", chain["leaf"])
+print(f"  pid={pid}  arming at the leaf loop {addr:#x}")
+print(f"  expected {EXPECT_HZ}/s from usleep(200000)\n")
 
-print("=== release the gate, then sample for 12s ===")
-cap = {}
-
-
-def sample():
-    cap["raw"] = sh(f"timeout 25 /data/local/tmp/rdsample {pid} {lhead:x} "
-                    f"{MASK:#x} 12 200 1 2>&1", timeout=40)
-
-
-t = threading.Thread(target=sample)
-t.start()
-time.sleep(6)
-sh(f"sh -c 'echo go > {FIFO}'")
-t.join(45)
-sh("pkill -9 -f btgated")
-sh(f"rm -f {FIFO}")
-
-raw = cap["raw"]
-print("\n--- device output ---")
+raw = run_sample(pid, addr, secs=12, n=200, every=1)
 for line in raw.splitlines():
     if line.strip():
         print("  " + line)
@@ -112,17 +124,15 @@ m_samp = re.search(r"samples=(\d+)", raw)
 
 print()
 checks = []
-if m_samp:
-    n = int(m_samp.group(1))
-    checks.append((f"collected samples ({n})", n > 0))
-if m_tot and m_el:
-    total, el = int(m_tot.group(1)), float(m_el.group(1))
-    rate = total / el if el else 0
-    # The loop sleeps 200ms, so 12 seconds is about 60 passes. Allow generous slack for
-    # the gate release not landing exactly at t=0 and for the sleep overshooting.
-    ok = 20 <= rate <= 12
-    checks.append((f"rate {rate:.1f}/s is consistent with a 200ms loop "
-                   f"({total} events in {el:.1f}s)", ok))
+if m_samp and m_tot and m_el:
+    n_s, total, el = int(m_samp.group(1)), int(m_tot.group(1)), float(m_el.group(1))
+    rate = total / el
+    # Generous, because the loop is usleep -- not sleep -- and every arm costs the
+    # render thread something. But a factor of two is not tolerable: that is the error
+    # the gate-wait mistake produced, and it looked like a working tool.
+    checks.append((f"{n_s} samples over {el:.1f}s", n_s > 0))
+    checks.append((f"rate {rate:.2f}/s is within a factor of two of "
+                   f"{EXPECT_HZ}/s", EXPECT_HZ / 2 <= rate <= EXPECT_HZ * 2))
 if m_rate:
     checks.append(("a rate is reported", True))
 
@@ -132,21 +142,22 @@ if rows:
     for reg, dist, plus, lo, hi in rows:
         print(f"    x{reg:<3s} distinct={dist}{plus}  min={lo}  max={hi}")
     consts = [r for r in rows if r[1] == "1" and not r[2]]
-    checks.append((f"{len(consts)} register(s) held exactly one value "
-                   f"(x29/fp and x30 are constant in this loop)", len(consts) >= 1))
+    # x29 and sp are the frame pointer and the stack pointer: constant by construction
+    # inside a loop that never pushes or pops.
+    checks.append((f"{len(consts)} register(s) constant across every sample "
+                   f"(the frame pointer is)", len(consts) >= 1))
 
 for name, ok in checks:
     print(f"  {'ok  ' if ok else 'FAIL'} {name}")
 
-print("\n=== the same address with every=5: fewer records, SAME event count ===")
-sh(f"sh -c 'echo go > {FIFO}'") if False else None
-pid2, out2 = start_gated()
-base2 = int(re.search(r"^MAIN\s+(0x[0-9a-f]+)", out2, re.M).group(1), 16) - chain["main"]
-lhead2 = base2 + loop_head("btgated", chain["leaf"])
-raw2 = sh(f"timeout 25 /data/local/tmp/rdsample {pid2} {lhead2:x} {MASK:#x} "
-          f"12 200 5 2>&1", timeout=40)
+print("\n=== 2. every=5: fewer records, the SAME event count ===\n")
+pid2, out2 = start_and_release()
+addr2 = int(re.search(r"^MAIN\s+(0x[0-9a-f]+)", out2, re.M).group(1), 16) \
+    - chain["main"] + loop_head("btgated", chain["leaf"])
+raw2 = run_sample(pid2, addr2, secs=12, n=200, every=5)
 sh("pkill -9 -f btgated")
 sh(f"rm -f {FIFO}")
+
 s1 = re.search(r"samples=(\d+)", raw)
 s2 = re.search(r"samples=(\d+)", raw2)
 t1 = re.search(r"traps_total=(\d+)", raw)
@@ -156,8 +167,24 @@ if s1 and s2 and t1 and t2:
     c1, c2 = int(t1.group(1)), int(t2.group(1))
     print(f"  every=1: samples={n1}  traps_total={c1}")
     print(f"  every=5: samples={n2}  traps_total={c2}")
-    print("\n  DECIMATION IS THE POINT: far fewer records for the same event count,")
-    print("  which is what stops the ring lapping at 700 Hz.")
-    print(f"  {'ok  ' if n2 <= n1 else 'FAIL'} every=5 produced no more records than every=1")
-    print(f"  {'ok  ' if c2 > 0 else 'FAIL'} the kernel count is unaffected by decimation "
-          f"({c2} events)")
+    # The whole design in two numbers: the RECORD count drops, the EVENT count does not.
+    ok2a = n2 <= n1
+    ok2b = c2 > 0 and abs(c2 - c1) <= max(4, c1 // 2)
+    print(f"  {'ok  ' if ok2a else 'FAIL'} every=5 produced no more records "
+          f"({n2} <= {n1})")
+    print(f"  {'ok  ' if ok2b else 'FAIL'} the event count is unaffected by decimation "
+          f"({c2} vs {c1})")
+    if n2 < n1:
+        print(f"\n  records fell by {n1 / max(n2, 1):.1f}x while the event count held --")
+        print("  that is the kernel decimating for us, and it is why the ring cannot")
+        print("  lap at 700 Hz.")
+else:
+    print(f"  could not parse both runs:\n{raw2}")
+
+print("\n=== 3. a silent address reports no samples rather than a rate ===\n")
+dead = base + 0x100000
+raw3 = run_sample(pid if sh("pidof btgated").split() else "1", dead, secs=4, n=10)
+line = next((l for l in raw3.splitlines() if "NO SAMPLES" in l), "")
+print(f"  {line.strip() or raw3.strip()[:90]}")
+print(f"  {'ok  ' if 'NO SAMPLES' in raw3 else 'FAIL'} silence is named, not implied "
+      f"by an empty summary")
