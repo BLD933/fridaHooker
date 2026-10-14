@@ -1,2 +1,4 @@
 __pycache__/
 *.pyc
+*_arm64
+!shade_r5_arm64

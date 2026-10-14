@@ -209,15 +209,33 @@ def physics_tid(pid):
 
 
 def pick_physics_tid(pid, base, step):
-    """hbscan every candidate thread and keep the one that hits the step entry."""
-    for tid in physics_tid(pid):
-        out = sh(f"timeout 20 /data/local/tmp/hbscan {tid} {step:x} 1 2 2>&1", timeout=40)
-        for line in out.splitlines():
-            if "hits" in line:
-                hits = int(line.split("hits")[1].strip())
-                if hits > 0:
-                    return tid, hits
-    return None, 0
+    """The thread that reaches the step entry, found by hit count.
+
+    Every thread in the process is armed at once and counted, rather than being narrowed
+    by name and then probed one at a time. The name filter was never the answer -- two
+    threads here are both called MCRenderer and only one ever reaches the physics, and
+    which one changes between launches -- so it was paying a round trip per thread to
+    narrow a list whose wrong members had to be discarded anyway.
+
+    Measured on this game: ~290 threads, and the name-filtered version spent 42 s in
+    per-thread `cat /proc/<tid>/comm` before probing its 3 survivors. Scanning all of them
+    at once costs one round trip and is not limited by the six-comparator per-thread
+    ceiling, because one breakpoint on each of 290 DIFFERENT threads is one comparator
+    each -- that ceiling is per thread, not global.
+    """
+    # Imported here, not at module scope: hooker imports predict_shot, so a top-level
+    # `from hooker import Device` would be circular.
+    from hooker import Device
+    # This module carries its own ADB_DEV/SUKEY, and a default-constructed Device would
+    # re-derive them from the environment -- a second, possibly different, definition of
+    # "the device". Pass them in explicitly so a scan can never land on the wrong serial.
+    dev = Device(serial=ADB_DEV, sukey=SUKEY)
+    counts = dev.tid_scan(pid, step)
+    live = [(t, c) for t, c in counts.items() if c > 0]
+    if not live:
+        return None, 0
+    live.sort(key=lambda kv: -kv[1])
+    return live[0][0], live[0][1]
 
 
 def capture_array(pid, fetch_addr, secs, gesture):

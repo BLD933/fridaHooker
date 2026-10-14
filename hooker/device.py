@@ -198,6 +198,59 @@ class Device:
                 got[int(p[1], 16)] = int(p[3])
         return got
 
+    def tasks(self, pid) -> list:
+        """Every tid in a process. One round trip; the answer is one `ls`."""
+        return self.sh(f"ls /proc/{pid}/task").split()
+
+    def tid_scan(self, pid, addr: int, tids=None, secs: int = 8) -> dict:
+        """Which of these threads reaches `addr`? {tid: hits}, in ONE round trip.
+
+        tids defaults to every thread in `pid` when it is None. An explicitly EMPTY list
+        means scan nothing and returns {} -- it does not fall back to enumerating. Those
+        are different requests: "every thread" and "no thread" both being answered by
+        "scan them all" means a caller who has already decided there is nothing to look
+        at would instead be handed a fresh ~290-thread scan.
+
+        This replaces a loop that read each thread's /proc/<tid>/comm one adb round trip
+        at a time. The game has ~290 threads, so that was ~290 round trips and 42
+        seconds -- during which an event being waited for has usually finished.
+
+        The point that makes it cheap: arm64 debug registers are PER THREAD, so one
+        breakpoint on each of 290 different threads is one comparator each. The six-site
+        ceiling that limits Watch.trap_multi is per thread and does not apply here at
+        all -- there is no contention to avoid.
+
+        Returns {} when nothing was armed, which is different from "armed, zero hits":
+        the first is a scan that could not run, the second is a fact about the code.
+        """
+        if tids is None:
+            tids = self.tasks(pid)
+        else:
+            tids = list(tids)
+        if not tids:
+            return {}
+        self.deploy("tidscan")
+        args = " ".join(str(t) for t in tids)
+        out = self.sh(f"timeout {secs + 5} /data/local/tmp/tidscan {addr:x} "
+                      f"{secs} {args} 2>&1", timeout=secs + 30)
+        got = {}
+        for line in out.splitlines():
+            p = line.split()
+            # TID <n> HITS <count>   |   TID <n> ERROR <why>
+            if len(p) == 4 and p[0] == "TID" and p[2] == "HITS":
+                got[int(p[1])] = int(p[3])
+        return got
+
+    def threads_reaching(self, pid, addr: int, secs: int = 8) -> list:
+        """The tids that actually hit `addr`, most active first.
+
+        Ties are broken by count rather than by name, because two threads in this game
+        are both called MCRenderer and only one of them ever reaches the physics -- and
+        which one changes between launches.
+        """
+        counts = self.tid_scan(pid, addr, secs=secs)
+        return [t for t, _ in sorted(counts.items(), key=lambda kv: -kv[1]) if _ > 0]
+
     def watch_changes(self, pid, addrs, watch_secs: int = 60,
                       rec_secs: int = 3) -> str:
         """Run shotwatch on the device and return its SNAP lines.

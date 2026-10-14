@@ -15,6 +15,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from hooker.hook import Hook
+from hooker.device import Device
 from hooker.memory import Memory
 from hooker.watch import Watch, mask_for
 
@@ -905,3 +906,86 @@ def test_observe_multi_carries_the_control_count_onto_every_observation():
     m = Method(_M(_W({0xAAA: 5, 0xBBB: 5, 0xCCC: 4})))
     obs = m.observe_multi("1", [0xAAA, 0xBBB], control=0xCCC)
     assert obs[0xAAA].control_traps == 4 and obs[0xBBB].control_traps == 4
+
+
+# ---------------------------------------------------------------------------
+# tid_scan: which thread reaches this address, in one round trip
+#
+# The path it replaces read every thread's /proc/<tid>/comm over its own adb shell --
+# ~290 of them, 42 s on this game -- then probed the survivors one at a time. These
+# tests pin the parsing that makes the one-shot replacement safe.
+#
+# These use a REAL Device with its shell swapped out, because tid_scan/threads_reaching
+# live on Device and the point of the test is their argument handling and parsing. The
+# FakeDevice stand-in carries no such methods, so passing it here would test nothing.
+# ---------------------------------------------------------------------------
+
+TIDSCAN = """TID 100 ERROR No such process
+TID 200 HITS 477
+TID 300 HITS 0
+TID 400 ERROR No such process
+=== done 2 of 4 armed ===
+"""
+
+
+@pytest.fixture
+def scan_dev(dev):
+    """Device with the FakeDevice's shell behind it. Records commands like `dev` does."""
+    d = Device(serial="test")
+    d.sh = dev.sh
+    return d
+
+
+def test_tid_scan_returns_counts_keyed_by_tid(scan_dev, dev):
+    dev.sh_out = TIDSCAN
+    got = scan_dev.tid_scan(1234, 0xABC, tids=[100, 200, 300, 400], secs=8)
+    assert got == {200: 477, 300: 0}
+    # The 300 case matters: armed and zero is a fact about the code, and dropping it
+    # would leave "no line" meaning both "did not hit" and "could not arm".
+    assert got[300] == 0
+
+
+def test_tid_scan_passes_the_address_and_every_tid(scan_dev, dev):
+    """<addr_hex> <secs> <tid...> -- address FIRST.
+
+    The tids come last because there is no count for them, so the address has to be
+    identified positionally from the front. A scan that cannot parse its own arguments
+    would watch the wrong bytes and report zero for every thread.
+    """
+    dev.sh_out = TIDSCAN
+    scan_dev.tid_scan(1234, 0xABC, tids=[100, 200], secs=8)
+    cmd = dev.commands[-1]
+    assert "/data/local/tmp/tidscan abc 8 100 200" in cmd
+
+
+def test_tid_scan_skips_error_lines_without_failing(scan_dev, dev):
+    """Threads exit under us; ESRCH is ordinary and must not abort the scan."""
+    dev.sh_out = TIDSCAN
+    got = scan_dev.tid_scan(1234, 0xABC, tids=[100, 200], secs=8)
+    assert 100 not in got and 200 in got
+
+
+def test_tid_scan_with_nothing_armed_returns_empty(scan_dev, dev):
+    """Empty means the scan could not run. It is NOT the same as "no thread hit"."""
+    dev.sh_out = "TID 100 ERROR Permission denied\n=== done 0 of 1 armed ===\n"
+    assert scan_dev.tid_scan(1234, 0xABC, tids=[100], secs=4) == {}
+
+
+def test_tid_scan_with_no_threads_never_reaches_the_device(scan_dev, dev):
+    dev.sh_out = TIDSCAN
+    assert scan_dev.tid_scan(1234, 0xABC, tids=[], secs=4) == {}
+    assert not [c for c in dev.commands if "tidscan" in c], \
+        "an empty tid list must not spend a round trip"
+
+
+def test_threads_reaching_returns_only_live_tids_most_active_first(scan_dev, dev):
+    dev.sh_out = TIDSCAN
+    live = scan_dev.threads_reaching(1234, 0xABC, secs=8)
+    assert live == [200]
+    # Zero hits is not "reaching".
+    assert 300 not in live
+
+
+def test_threads_reaching_orders_by_count_not_by_list_order(scan_dev, dev):
+    dev.sh_out = ("TID 11 HITS 3\nTID 22 HITS 900\nTID 33 HITS 40\n")
+    assert scan_dev.threads_reaching(1234, 0xABC, secs=8) == [22, 33, 11]
