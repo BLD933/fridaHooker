@@ -128,10 +128,108 @@ def test_trap_count_and_samples(dev):
     assert res.regs[0]["x8"] == 0x748EA32880
 
 
-def test_ip_is_not_a_register(dev):
+def test_ip_is_not_a_register_but_is_kept_as_the_writer(dev):
+    """ip is not a register, and is not discarded either.
+
+    Stripping it from the register dicts is right for an execute breakpoint -- the
+    address was known already. It is wrong for a watchpoint, where ip IS the answer to
+    "who writes this field". So it lives on the result, not in the samples.
+    """
     dev.sh_out = SAMPLE
     res = Watch(dev).trap(21751, 0x74CCF2CF50, ["x8", "x22", "x26"], secs=10)
     assert "ip" not in res.regs[0]
+    assert res.ip == 0x74CCF2CF50
+    assert res.writer() == 0x74CCF2CF50
+
+
+# ------------------------------------------------------- data watchpoints
+
+WATCH_SAMPLE = """tid=17633 addr=0x6426b50b68 len=8 mode=w ring=[0x1000,0x9000) slots=1 (mask=0x1)
+slot order: x0
+  ip=0x6426b4e8b0 mem=0x2 x0=0x30000200000009
+traps=3
+"""
+
+
+def test_watchpoint_command_carries_mode_and_length(dev):
+    """rdwatchd's layout is <tid> <addr> <len> <mode> [regs] [secs] [n_want].
+
+    NOT the execute layout with mode/length appended -- that reads secs as the mode and
+    the device answers "mode must be r, w or rw (got '6')", which parses to traps=0 and
+    looks exactly like a dead watchpoint. Assert the argument ORDER, since that is the
+    part that is easy to get wrong and impossible to notice from the trap count alone.
+    """
+    dev.sh_out = WATCH_SAMPLE
+    Watch(dev).trap(17633, 0x6426B50B68, ["x0"], secs=6, n_want=3,
+                    mode="w", length=8)
+    assert dev.commands, "no command was issued"
+    cmd = dev.commands[-1]
+    assert "/rdwatchd " in cmd
+    tail = cmd.split(" 17633 ")[1]
+    assert tail.startswith("6426b50b68 8 w "), tail
+    assert tail.rstrip().endswith("2>&1")
+
+
+def test_execute_command_is_unchanged_by_the_new_arguments(dev):
+    """The execute call must produce today's command shape, byte for byte.
+
+    probesites.sh and PhysicsGate both depend on it, so a silent change here would break
+    liveness() everywhere without failing an obvious test.
+    """
+    dev.sh_out = SAMPLE
+    Watch(dev).trap(21751, 0x74CCF2CF50, ["x8", "x22", "x26"], secs=10)
+    assert dev.commands[-1] == (
+        "timeout 15 /data/local/tmp/rdwatch 21751 74ccf2cf50 0x4400100 "
+        "10 8 2>&1")
+
+
+def test_length_must_be_1_2_4_or_8(dev):
+    from hooker.watch import check_watchpoint
+    with pytest.raises(ValueError, match="1, 2, 4, 8"):
+        check_watchpoint(0x1000, "w", 3)
+
+
+def test_unknown_mode_is_rejected(dev):
+    from hooker.watch import check_watchpoint
+    with pytest.raises(ValueError, match="mode must be"):
+        check_watchpoint(0x1000, "xrw", 8)
+
+
+def test_unaligned_data_address_is_rejected_before_any_round_trip(dev):
+    """arm64 requires natural alignment, and a misaligned watchpoint does NOT fail.
+
+    perf accepts it, allocates a ring, prints a banner, and never fires -- so the silence
+    reads as "nobody writes this field". Rejecting it host-side is what stops that, and
+    dev.commands being empty proves nothing was spent on the rejected request.
+    """
+    dev.sh_out = WATCH_SAMPLE
+    with pytest.raises(ValueError, match="aligned"):
+        Watch(dev).trap(17633, 0x6426B50B6A, ["x0"], secs=6, mode="w", length=8)
+    assert dev.commands == []
+
+
+def test_data_sample_parses_the_writer_and_mem(dev):
+    dev.sh_out = WATCH_SAMPLE
+    res = Watch(dev).watch_data(17633, 0x6426B50B68, length=8, mode="w")
+    assert res.fired and res.traps == 3
+    assert res.writer() == 0x6426B4E8B0
+    assert res.mem == 0x2
+    assert res.regs[0]["x0"] == 0x30000200000009
+
+
+def test_zero_trap_watchpoint_is_not_data(dev):
+    """A silent watchpoint returns a zero-trap result, and falsy.
+
+    Rule: a zero must be unmistakeable. Four conclusions in this project were drawn from
+    a zero that a broken harness produced, and three of them were wrong.
+    """
+    dev.sh_out = ("tid=17633 addr=0x6426b50b68 len=8 mode=w ring=[0x1000,0x9000) "
+                  "slots=1 (mask=0x1)\ntraps=0 shown=0 head=0 tail=0\n")
+    res = Watch(dev).watch_data(17633, 0x6426B50B68)
+    assert not res.fired
+    assert not res
+    assert res.first() is None
+    assert res.writer() == 0
 
 
 def test_zero_traps_is_not_falsy_data(dev):
@@ -325,10 +423,18 @@ from hooker import Method, Observation, Violation
 
 
 class _W:
-    """Stands in for Watch; counts are scripted per address."""
-    def __init__(self, counts, samples=None):
+    """Stands in for Watch; counts are scripted per address.
+
+    `trap` records the kwargs it was handed, because the whole point of threading
+    mode/length through Method.observe is that they reach Watch.trap. The fake result
+    carries writer() and mem so Observation can be built without the test needing a real
+    device.
+    """
+    def __init__(self, counts, samples=None, ip=0, mem=0):
         self.counts = counts
         self.samples = samples or {}
+        self.ip = ip
+        self.mem = mem
         self.calls = []
 
     def count(self, tid, addr, secs=4, **kw):
@@ -336,11 +442,15 @@ class _W:
         return self.counts.get(addr, 0)
 
     def trap(self, tid, addr, regs=None, secs=6, n_want=4, **kw):
-        self.calls.append(("trap", tid, addr))
+        self.calls.append(("trap", tid, addr, kw))
         n = self.counts.get(addr, 0)
+        # NOT a lambda: assigned on a type() instance, a lambda becomes a bound method
+        # and gets `self` passed, so res.writer() would need an argument.
         return type("R", (), {
             "traps": n, "regs": self.samples.get(addr, []),
             "fired": n > 0, "first": (self.samples.get(addr, [None])[0]),
+            "ip": self.ip, "mem": self.mem,
+            "writer": lambda self_, _ip=self.ip: _ip,
         })()
 
 
@@ -410,6 +520,42 @@ def test_control_is_checked_before_the_target_and_only_once():
         m.observe("1", 0xAAA, control=0xC71)
     # call tuples are (kind, tid, addr); the control's address is index 2.
     assert [c[2] for c in w.calls].count(0xC71) == 1
+
+
+def test_observe_forwards_mode_and_length_to_watch():
+    """A data watchpoint armed through Method must reach Watch.trap with its mode.
+
+    The point of forwarding is that rules 1 and 2 then cover watchpoints without being
+    restated: a silent control still invalidates, and two armed breakpoints on one tid
+    are still refused.
+    """
+    w = _W({0xC71: 9, 0xBEEF0: 3}, ip=0x6426B4E8B0, mem=0x2)
+    m = Method(_M(w))
+    with m:
+        obs = m.observe("1", 0xBEEF0, control=0xC71, mode="w", length=8)
+    assert obs.writer == 0x6426B4E8B0
+    assert obs.mem == 0x2
+    assert w.calls[-1][3] == {"mode": "w", "length": 8}
+
+
+def test_data_observe_zero_traps_returns_none_not_a_zero():
+    """A watchpoint that did not fire must be None, not a zero-trap Observation.
+
+    Same rule as for execute breakpoints and for the same reason: a zero is the exact
+    shape a broken harness produces, and this project drew four wrong conclusions from
+    one.
+    """
+    m = Method(_M(_W({0xC71: 9, 0xBEEF0: 0})))
+    with m:
+        assert m.observe("1", 0xBEEF0, control=0xC71, mode="w", length=8) is None
+
+
+def test_data_observe_still_enforces_the_control():
+    """Rule 1 applies to watchpoints unchanged."""
+    m = Method(_M(_W({0xC71: 0, 0xBEEF0: 5})))
+    with m:
+        with pytest.raises(Violation, match="INVALID"):
+            m.observe("1", 0xBEEF0, control=0xC71, mode="w", length=8)
 
 
 def test_filter_contradiction_is_rejected():

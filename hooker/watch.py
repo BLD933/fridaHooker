@@ -14,9 +14,39 @@ from dataclasses import dataclass, field
 from .device import Device
 
 RDWATCH = "/data/local/tmp/rdwatch"
+RDWATCHD = "/data/local/tmp/rdwatchd"
 
 # rdwatch's default mask: x0, x1, x19, sp.
 DEFAULT_REGS = ["x0", "x1", "x19", "sp"]
+
+VALID_MODES = ("x", "r", "w", "rw")
+VALID_LENGTHS = (1, 2, 4, 8)
+
+
+def check_watchpoint(addr: int, mode: str, length: int) -> None:
+    """Validate a breakpoint request before spending a round trip on it.
+
+    Each device.sh() costs a root prompt plus adb -- about 10 s -- so a rejected request
+    should never reach the device. The C side checks the same things and names the same
+    failures; this one exists so a mistake costs nothing.
+
+    The alignment rule is the important one. arm64 requires a data watchpoint's address to
+    be naturally aligned to its length, and a misaligned one does NOT fail: perf accepts
+    it, allocates a ring, prints a banner, and then simply never fires. That silence reads
+    as "nobody writes this field", which is a conclusion this project has already drawn
+    four times from a broken harness.
+    """
+    if mode not in VALID_MODES:
+        raise ValueError(f"mode must be one of {VALID_MODES}; got {mode!r}")
+    if length not in VALID_LENGTHS:
+        raise ValueError(f"length must be one of {VALID_LENGTHS}; got {length!r}")
+    if mode != "x" and addr % length:
+        down = addr - (addr % length)
+        raise ValueError(
+            f"watchpoint address {addr:#x} is not {length}-byte aligned. arm64 requires "
+            f"it, and a misaligned data watchpoint does not fail -- it just never fires, "
+            f"which reads as \"nobody writes {addr:#x}\". Round down to {down:#x} or up "
+            f"to {down + length:#x}.")
 
 
 def mask_for(regs) -> int:
@@ -40,6 +70,11 @@ class WatchResult:
     `traps` is the honest signal and the other fields are not: an address that never
     executes yields an empty `regs` with a zero count, and mistaking that for "no data
     available" is how a broken probe looks like a quiet game.
+
+    `mem` is the address reported by a data watchpoint. On this kernel it reads 0x2, which
+    is the WCR BAS field (bas+2, the byte offset in the watched range) rather than the
+    faulting address -- so treat it as corroboration that the hit landed in the range
+    asked for, and read the writer from `ip`, which is measured and correct.
     """
     addr: int = 0
     tid: str = ""
@@ -47,6 +82,8 @@ class WatchResult:
     traps: int = 0
     slot_order: list = field(default_factory=list)
     raw: str = ""
+    mem: int = 0
+    ip: int = 0
 
     @property
     def fired(self) -> bool:
@@ -58,24 +95,54 @@ class WatchResult:
     def first(self) -> dict | None:
         return self.regs[0] if self.regs else None
 
+    def writer(self) -> int:
+        """The instruction that trapped -- for a data watchpoint, the writer.
+
+        `ip` is stripped from every sample during parsing, so it is carried here
+        separately rather than inside the register dicts. That strip is correct for an
+        execute breakpoint, where you already know the address, and it is wrong for a
+        watchpoint, where `ip` is the entire answer: "who writes this field".
+        """
+        return self.ip or 0
+
 
 class Watch:
     def __init__(self, device: Device):
         self.device = device
 
     def trap(self, tid, addr: int, regs=None, secs: int = 20,
-             n_want: int = 8) -> WatchResult:
-        """Arm an execute breakpoint and collect up to n_want samples.
+             n_want: int = 8, mode: str = "x",
+             length: int = 8) -> WatchResult:
+        """Arm a breakpoint and collect up to n_want samples.
+
+        mode="x" (the default) is an execute breakpoint on a code address and behaves
+        exactly as it always has. mode="r"/"w"/"rw" is a data watchpoint on a memory
+        address, which needs `length` to be one of 1/2/4/8 and the address aligned to
+        it. Both go through one binary and one parse path, because two would mean the
+        ring walk -- the part of this that has already been wrong twice -- exists twice.
 
         n_want should be small. The physics loop runs about 700 times a second, so a
         breakpoint left enabled sits on a thread that is also the game's render thread
         and costs traps for nothing. One sample is usually all that is needed; take one
-        and get out of the thread's way.
+        and get out of the thread's way. For a watchpoint that matters MORE, not less: a
+        write watchpoint on a field the engine updates every frame traps just as often.
         """
+        check_watchpoint(addr, mode, length)
         regs = list(regs) if regs else list(DEFAULT_REGS)
-        out = self.device.sh(
-            f"timeout {secs + 5} {RDWATCH} {tid} {addr:x} {mask_for(regs):#x} "
-            f"{secs} {n_want} 2>&1", timeout=secs + 25)
+        if mode == "x":
+            out = self.device.sh(
+                f"timeout {secs + 5} {RDWATCH} {tid} {addr:x} {mask_for(regs):#x} "
+                f"{secs} {n_want} 2>&1", timeout=secs + 25)
+        else:
+            # NOT the execute layout with mode/length appended. rdwatchd takes
+            # <tid> <addr> <len> <mode> [regs] [secs] [n_want] -- len and mode come
+            # BEFORE the register mask. Appending them to rdwatch's order looks right
+            # and is not: rdwatchd then read secs as the mode and refused with
+            # "mode must be r, w or rw (got '6')", which surfaced as traps=0 and looked
+            # like a dead watchpoint rather than a malformed command.
+            out = self.device.sh(
+                f"timeout {secs + 5} {RDWATCHD} {tid} {addr:x} {length} {mode} "
+                f"{mask_for(regs):#x} {secs} {n_want} 2>&1", timeout=secs + 25)
 
         res = WatchResult(addr=addr, tid=str(tid), raw=out)
 
@@ -99,16 +166,36 @@ class Watch:
                 if "=" not in tok:
                     continue
                 k, v = tok.split("=", 1)
-                if k == "ip":
-                    continue
                 try:
-                    sample[k] = int(v, 16)
+                    val = int(v, 16)
                 except ValueError:
-                    pass
+                    continue
+                if k == "ip":
+                    res.ip = val          # kept: for a watchpoint this IS the answer
+                elif k == "mem":
+                    res.mem = val
+                else:
+                    sample[k] = val
             if sample:
                 res.regs.append(sample)
 
         return res
+
+    def watch_data(self, tid, addr: int, length: int = 8, mode: str = "w",
+                   regs=None, secs: int = 6, n_want: int = 1) -> WatchResult:
+        """Arm a data watchpoint on a memory address.
+
+        Defaults are the safety, not a convenience: n_want=1 and secs=6. A caller who
+        forgets the arguments gets one sample and cannot storm the render thread, which
+        is the same reasoning as holdbyte's mandatory SIGALRM -- an unbounded watchpoint
+        on a hot field costs a trap per write for as long as it is armed.
+
+        Use res.writer() for the instruction that faulted. `mem` is corroboration only;
+        on this kernel it carries the WCR BAS byte offset rather than the faulting
+        address.
+        """
+        return self.trap(tid, addr, regs=regs, secs=secs, n_want=n_want,
+                         mode=mode, length=length)
 
     def watch(self, tid, addr: int, regs=None, secs: int = 20):
         """Yield register dicts, one per trap.

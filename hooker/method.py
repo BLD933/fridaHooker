@@ -42,11 +42,18 @@ class Violation(RuntimeError):
 
 @dataclass
 class Observation:
-    """One trustworthy measurement."""
+    """One trustworthy measurement.
+
+    `writer` is the instruction that trapped, which for a data watchpoint is the whole
+    answer to "who writes this field". It is 0 for an execute breakpoint, where the
+    address was known already.
+    """
     addr: int = 0
     traps: int = 0
     regs: list = field(default_factory=list)
     control_traps: int = 0
+    writer: int = 0
+    mem: int = 0
 
     @property
     def fired(self) -> bool:
@@ -91,7 +98,7 @@ class Method:
         self._armed.append((tid, addr, what))
 
     def observe(self, tid, addr, regs=None, secs=6, n_want=4,
-                control=None, control_secs=4, what="probe") -> Observation:
+                control=None, control_secs=4, what="probe", **kw) -> Observation:
         """One probe, with the control checked first and alone.
 
         The control is verified BEFORE the target, in its own call. Doing it per
@@ -100,6 +107,16 @@ class Method:
 
         Returns None rather than a zero-trap Observation when the target never fired, so
         `if result:` reads correctly and a zero cannot be mistaken for data.
+
+        **kw forwards to Watch.trap, so `mode="w", length=8` arms a data watchpoint and
+        every rule here still applies.** The control should then be an EXECUTE
+        breakpoint -- the physics step entry, say -- because that is what proves the gate
+        is held and that the tid is the thread actually running physics. A watchpoint
+        control would prove neither, since both would be silent together.
+
+        Rule 2 bites harder for a watchpoint: most cores expose only two data comparators
+        per thread, so a second armed watchpoint is likelier to contend than a second
+        execute breakpoint is.
         """
         ct = None
         if control is not None:
@@ -121,14 +138,20 @@ class Method:
         self._claim(tid, addr, what)
         try:
             res = self.hook.watcher.trap(tid, addr, regs=regs, secs=secs,
-                                        n_want=n_want)
+                                        n_want=n_want, **kw)
         finally:
             self._armed = [x for x in self._armed if x[1] != addr]
 
         if not res.fired:
             return None
-        return Observation(addr=addr, traps=res.traps, regs=res.regs,
-                           control_traps=ct or 0)
+        obs = Observation(addr=addr, traps=res.traps, regs=res.regs,
+                          control_traps=ct or 0)
+        # For a data watchpoint the writer IS the answer, and it lives on the result
+        # rather than in the register dicts (ip is stripped from those). Keep it, or the
+        # whole point of arming a watchpoint is thrown away.
+        obs.writer = res.writer()
+        obs.mem = res.mem
+        return obs
 
     @staticmethod
     def readback(hook, addr, fmt="dd", *, delay_s=0.0):

@@ -45,6 +45,17 @@
  * into the register stream -- folding it in would shift every slot by one and produce
  * plausible-looking wrong values, which is the specific failure this file's existence
  * is meant to end.
+ *
+ * The sample line prints the faulting address as `mem=`, NOT `addr=`, because the banner
+ * above already prints `addr=` for the WATCHED address. One token meaning two different
+ * things inside one tool is exactly the confusable near-miss this project keeps paying
+ * for -- an earlier test matched on "addr=" and reported a banner as a sample hit.
+ *
+ * A CAVEAT on what `mem` actually contains, measured not assumed: it reads 0x2, not the
+ * faulting address. 0x2 is the WCR BAS field, where bas+2 encodes the byte offset
+ * within the watched range. So `ip` is the payload -- it names the instruction that
+ * faulted -- and `mem` is corroboration that the hit landed in the range asked for.
+ * Do not present `mem` as the faulting address; it is not.
  */
 #define _GNU_SOURCE
 #define POLLS_PER_SEC 20
@@ -226,7 +237,7 @@ int main(int argc, char **argv)
 					memcpy(&got[k], q, 8);     /* slot k == k-th set bit */
 					q += 8;
 				}
-				printf("\n  ip=%#lx addr=%#lx ", (unsigned long)ip,
+				printf("\n  ip=%#lx mem=%#lx ", (unsigned long)ip,
 				       (unsigned long)daddr);
 				for (k = 0; k < 64; k++)
 					if (regs & (1ULL << k))
