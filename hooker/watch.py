@@ -115,7 +115,8 @@ class WatchResult:
     def first(self) -> dict | None:
         return self.regs[0] if self.regs else None
 
-    def named_frames(self, base: int, symbols=None, max_delta: int = 0x1000) -> list:
+    def named_frames(self, base: int, symbols=None, max_delta: int = 0x1000,
+                     modules=None) -> list:
         """The frame walk with function names attached.
 
         Returns [(fp, return_address, name), ...] innermost first. `name` is None where
@@ -128,14 +129,28 @@ class WatchResult:
         4035 of the engine. Pass a different one if you are reading a different binary --
         there is nothing in the table that can detect a mismatch, because the engine has
         no symbol table to check against.
+
+        With a `modules` map, frames the engine table cannot name come back carrying the
+        MODULE they landed in, which is the part worth knowing: the engine's shot driver
+        has no caller inside the engine, so the caller is somewhere else, and "somewhere
+        else" becomes a library name.
         """
+        if modules is not None:
+            return modules.annotate(self.frames, base, symbols)
         if symbols is None:
             from .symbols import table as _table
             symbols = _table()
         return symbols.symbolize_frames(self.frames, base, max_delta)
 
-    def chain(self, base: int, symbols=None, max_delta: int = 0x1000) -> str:
-        """The frame walk as readable lines: "physics_step", "IntegrateBall+0x1c"."""
+    def chain(self, base: int, symbols=None, max_delta: int = 0x1000,
+              modules=None) -> str:
+        """The frame walk as readable lines: "physics_step", "IntegrateBall+0x1c".
+
+        Pass a ModuleMap to name the frames that leave the engine by library. Without
+        one this is exactly what it always was, so existing callers are unaffected.
+        """
+        if modules is not None:
+            return modules.format_chain(self.frames, base, symbols)
         if symbols is None:
             from .symbols import table as _table
             symbols = _table()

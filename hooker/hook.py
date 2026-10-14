@@ -41,6 +41,7 @@ class Hook:
         self._watcher = Watch(self.device)
         self._pid = None
         self._base = None
+        self._modules = None
         self.tid = None              # set by a target module, or supplied
 
     def _bind_memory(self, pid) -> None:
@@ -78,6 +79,7 @@ class Hook:
         """
         self._pid = None
         self._base = None
+        self._modules = None
         self.memory.pid = None
 
     @property
@@ -86,6 +88,20 @@ class Hook:
         if self._base is None:
             self._base = self.device.engine_base(self.pid)
         return self._base
+
+    @property
+    def modules(self):
+        """Every real library mapped into the target, read once and cached.
+
+        Invalidated by refresh(), and it MUST be: after a relaunch every address in the
+        map belongs to the previous process, so a cached map would confidently name the
+        wrong library for a live frame -- the exact failure every other cache here
+        guards against by clearing _pid and _base in the same place.
+        """
+        if self._modules is None:
+            from .modules import ModuleMap
+            self._modules = ModuleMap.of(self.pid, self.device)
+        return self._modules
 
     @property
     def watcher(self) -> Watch:

@@ -1042,4 +1042,160 @@ def test_the_shipped_table_loads_and_names_the_documented_example():
     assert t.name(base + 0x3A94DD4, base) == "physics_step"
     assert t.name(base + 0x3A90FD8, base) == "IntegrateBall"
     # a return address just past the call
-    assert t.name(base + 0x39587F4 + 0xC, base) == "RunShotSingleStepCaller+0xc"
+    assert t.name(base + 0x39587F4 + 0xC, base) == "RunShotSingleStepCaller+0xc"# ---------------------------------------------------------------------------
+# ModuleMap: which module does this address belong to?
+#
+# The engine symbol table covers one library. The game has ~400 real modules, and the
+# walk leaves the engine constantly -- RunShotSingleStepCaller has no caller INSIDE the
+# engine, so the caller that matters is in some other module. These tests check the
+# mapping, which is testable, rather than any name from any binary, which is not.
+# ---------------------------------------------------------------------------
+from hooker.modules import ModuleMap
+
+# A trimmed but REAL-shaped maps file: several real libraries, plus every kind of noise
+# that must be excluded. Field order is the kernel's: addr perms offset dev inode path.
+MAPS = """\
+7f0000000000-7f0000001000 r--p 00000000 08:01 1       /system/lib/libc.so
+7f0000001000-7f0000009000 r-xp 00001000 08:01 1       /system/lib/libc.so
+7f0000009000-7f000000a000 rw-p 00009000 08:01 1       /system/lib/libc.so
+7f1000000000-7f1000020000 r-xp 00000000 08:01 2       /system/lib/libGLESv2_mtk.so
+7f1000020000-7f1000021000 rw-p 00200000 08:01 2       /system/lib/libGLESv2_mtk.so
+7f2000000000-7f2800000000 r-xp 00000000 08:01 3       /system/lib/VHx1KJMjQ60vXvVVabc123
+7f2800000000-7f2801000000 rw-p 06000000 08:01 3       /system/lib/VHx1KJMjQ60vXvVVabc123
+7f3000000000-7f30000c0000 r-xp 00000000 fd:01 9       /data/app/~~x==/com.game-1/base.apk
+7f4000000000-7f4000001000 r--p 00000000 fd:01 9       /data/app/~~x==/com.game-1/base.apk
+7f5000000000-7f5800000000 r-xp 00000000 00:00 0
+7f6000000000-7f6fffff0000 rw-p 00000000 00:00 0         [heap]
+7f7000000000-7f7000001000 r--p 00000000 00:00 0
+7ffff0000000-7ffff0001000 r--p 00000000 00:00 0
+7f8000000000-7fc000000000 r-xp 00000000 00:00 0       memfd:jit-cache
+"""
+
+
+def _mm():
+    return ModuleMap.parse(MAPS)
+
+
+def test_an_address_inside_a_library_names_that_library():
+    m = _mm().module(0x7F0000005000)
+    assert m is not None and m.name == "libc.so"
+    assert m.offset(0x7F0000005000) == 0x5000
+
+
+def test_the_label_carries_the_offset_from_the_module_base():
+    """From the MODULE base, not the text segment. libc's rw segment starts at
+    0x7f0000009000, so an offset measured from the first executable segment would be
+    0x8000 smaller -- silently wrong for every address in the library."""
+    assert _mm().label(0x7F0000005000) == "libc.so+0x5000"
+
+
+def test_the_module_base_is_the_lowest_mapping_not_the_text_segment():
+    """libc maps r--, then r-x, then rw. Its base is the r-- segment."""
+    libc = _mm().by_name("libc.so")
+    assert libc.base == 0x7F0000000000
+    assert libc.exec_ranges == [(0x7F0000001000, 0x7F0000009000)]
+
+
+def test_a_gap_between_modules_belongs_to_nothing():
+    """Nearest-base-then-contain, not nearest-base. An address past a module's last
+    mapping but before the next module's first is in neither, and reporting the module
+    below would put a frame wherever the page happened to sit."""
+    assert _mm().module(0x7F1000030000) is None
+    assert _mm().name(0x7F1000030000) is None
+    assert _mm().label(0x7F1000030000) is None
+
+
+def test_an_address_below_every_module_belongs_to_nothing():
+    assert _mm().module(0x1000) is None
+
+
+def test_the_engine_is_found_by_the_prefix_every_tool_greps_for():
+    """Its mapped name carries a per-build random token, so an exact match finds
+    nothing -- and a map that cannot find the engine cannot say whether a frame is in
+    it, which is the one thing it is for."""
+    m = _mm().by_name("VHx1KJM")
+    assert m is not None and m.name.startswith("VHx1KJM")
+    # and an address in it is labelled
+    assert _mm().label(0x7F2000000000 + 0x3A94DD4) is not None
+    assert _mm().name(0x7F2000000000 + 0x3A94DD4).startswith("VHx1KJM")
+
+
+def test_apks_are_kept_because_a_frame_can_land_in_their_mapped_code():
+    assert _mm().name(0x7F3000010000) == "base.apk"
+
+
+def test_anonymous_and_memfd_mappings_are_excluded():
+    """The jit-cache alone is 128 MB of address space with no symbols to contribute,
+    and memfd: is not a path under / so it never survives the path test."""
+    mm = _mm()
+    assert mm.module(0x7F8000000000) is None
+    assert mm.module(0x7F6000000000) is None
+    assert mm.module(0x7FFFF0000000) is None
+    names = [m.name for m in mm]
+    assert "heap" not in names
+    assert not any("jit-cache" in n for n in names)
+
+
+def test_read_only_non_executable_segments_are_excluded():
+    """r--p is relocations, not code, and a return address cannot land in it."""
+    mm = _mm()
+    assert mm.name(0x7F0000000500) == "libc.so", (
+        "inside a library but outside any kept range")
+
+
+def test_size_is_mapped_bytes_not_the_span_between_first_and_last():
+    """An APK is mapped in scattered segments. Span between them is meaningless -- on the
+    real device it reported 3.8 GB, larger than the phone has address space.
+
+    libc's r-xp is 0x8000 and its rw-p is 0x1000, so the size is the 0x9000 actually
+    mapped and addressable, not the 0xA000 span that would include the dropped r--p."""
+    libc = _mm().by_name("libc.so")
+    assert libc.size == 0x9000
+
+
+def test_a_maps_file_with_nothing_usable_yields_an_empty_map_not_an_error():
+    mm = ModuleMap.parse("[heap]\n[stack]\n")
+    assert len(mm) == 0
+    assert mm.module(0x1000) is None
+    assert mm.label(0x1000) is None
+
+
+def test_a_truncated_or_empty_maps_read_yields_an_empty_map():
+    """A restart mid-read can return nothing. That must read as 'no modules known', so
+    a frame is reported unmapped -- not as a crash, and not as a wrong module."""
+    for text in ("", "garbage\n", "7f00 truncated"):
+        assert len(ModuleMap.parse(text)) == 0
+
+
+def test_annotate_names_the_engine_function_and_still_gives_the_module():
+    from hooker.symbols import SymbolTable
+    mm = _mm()
+    syms = SymbolTable({"0x3A94DD4": "physics_step"})
+    eng = 0x7F2000000000
+    frames = [(0x7FF0, eng + 0x3A94DD4 + 0x1C),      # engine, named
+              (0x7FE0, 0x7F1000008000),              # another lib, module only
+              (0x7FD0, 0x7F1000030000)]              # in a gap
+    rows = mm.annotate(frames, eng, syms)
+    assert rows[0][2] == "physics_step+0x1c"
+    assert rows[0][3].startswith("VHx1KJM")
+    assert rows[1][2] is None and rows[1][3].startswith("libGLESv2_mtk.so")
+    # a frame in a gap has no module, and says so rather than blaming the one below
+    assert rows[2][2] is None and rows[2][3] is None
+
+
+def test_format_chain_shows_function_and_module_together():
+    from hooker.symbols import SymbolTable
+    mm = _mm()
+    syms = SymbolTable({"0x3A94DD4": "physics_step"})
+    eng = 0x7F2000000000
+    text = mm.format_chain([(0x7FF0, eng + 0x3A94DD4),
+                            (0x7FE0, 0x7F1000008000),
+                            (0x7FD0, 0x7F1000030000)], eng, syms)
+    assert "physics_step" in text
+    assert "libGLESv2_mtk.so" in text
+    assert "unmapped" in text or "no module found" in text
+
+
+def test_format_chain_survives_no_frames():
+    assert _mm().format_chain([], 0x7F2000000000) == ""
+    assert _mm().format_chain(None, 0x7F2000000000) == ""

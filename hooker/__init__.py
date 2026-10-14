@@ -39,8 +39,9 @@ from .memory import Memory
 from .method import Method, Observation, Violation
 from .watch import Watch, WatchResult, mask_for, POOL_SIZE
 from .symbols import SymbolTable
+from .modules import ModuleMap
 
 __all__ = [
     "Hook", "Device", "Memory", "Watch", "WatchResult", "Gate", "mask_for",
-    "Method", "Observation", "Violation", "POOL_SIZE", "SymbolTable",
+    "Method", "Observation", "Violation", "POOL_SIZE", "SymbolTable", "ModuleMap",
 ]
