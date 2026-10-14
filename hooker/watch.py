@@ -35,6 +35,7 @@ DEFAULT_REGS = ["x0", "x1", "x19", "sp"]
 
 VALID_MODES = ("x", "r", "w", "rw")
 VALID_LENGTHS = (1, 2, 4, 8)
+CHASE_TYPES = ("u8", "u32", "u64", "f32", "f64")
 
 
 def check_watchpoint(addr: int, mode: str, length: int) -> None:
@@ -111,6 +112,10 @@ class WatchResult:
     # ret=0x3736353433323130 -- the ASCII string "01234567" -- and the absence of this
     # field is why it read as a frame through eight runs.
     rejected: list = field(default_factory=list)
+    # One entry per trap that chased: (reg, pointer_value, [(off, type, value, via)]).
+    # Several entries means several samples, which is how a caller tells a stable value
+    # from a single reading of something that moves every frame.
+    chase: list = field(default_factory=list)
 
     @property
     def fired(self) -> bool:
@@ -242,6 +247,75 @@ class WatchResult:
         watchpoint, where `ip` is the entire answer: "who writes this field".
         """
         return self.ip or 0
+
+
+class ChaseField:
+    """One field of a chased struct: an offset, a type, and how to print it.
+
+    Deliberately explicit rather than inferred. "Read 16 bytes and hope" is how a probe
+    ends up reporting a plausible float that was really a pointer, and the ball struct's
+    validator (halfwidth 136.0) is exactly the thing that tells a real struct from a
+    wrong one -- so the caller names the fields they care about.
+    """
+    __slots__ = ("off", "type")
+
+    def __init__(self, off: int, type: str):
+        if type not in CHASE_TYPES:
+            raise ValueError(f"chase type must be one of {sorted(CHASE_TYPES)}; "
+                             f"got {type!r}")
+        self.off = off
+        self.type = type
+
+    def spec(self) -> str:
+        return f"{self.off:#x}={self.type}"
+
+    def __repr__(self):
+        return f"ChaseField({self.off:#x}, {self.type!r})"
+
+
+class Chase:
+    """A pointer chase: read these fields, out of this register, at the trap.
+
+    This collapses a question like "what was x1 pointing at when physics_step was
+    entered" from three adb round trips into one arming. It works because the read
+    happens INSIDE the trap window: a hardware breakpoint does not stop the thread, so a
+    host-side dereference would read the NEXT frame's data, or none at all.
+
+    Bounded on the device -- max 8 specs, 16 fields each, 512 bytes read per trap -- and
+    a register is only followed if its value is mapped. An unbounded chase on the render
+    thread is a stall, which is what killed the process in an earlier GL-mutex teardown.
+    """
+    __slots__ = ("reg", "fields", "via")
+
+    def __init__(self, reg: str, fields, via: int = None):
+        if not reg.startswith("x") or not reg[1:].isdigit():
+            raise ValueError(f"chase reg must look like 'x1', got {reg!r}")
+        self.reg = reg
+        self.fields = [f if isinstance(f, ChaseField) else ChaseField(*f)
+                       for f in fields]
+        if not self.fields:
+            raise ValueError("a chase needs at least one field")
+        self.via = via
+
+    def spec(self) -> str:
+        s = f"{self.reg}:" + ",".join(f.spec() for f in self.fields)
+        if self.via is not None:
+            s += f"@via={self.via:#x}"
+        return s
+
+
+def chase_spec(chases) -> str:
+    """Render Chase objects for the command line, SPACE-separated.
+
+    Space, and not ';' -- which looks obvious and silently halves the work. This string
+    goes through `adb shell`, where ';' ends the command: a two-spec chase joined with ';'
+    was split before rdbt ever saw it, rdbt parsed the first spec, and the second register
+    was never chased. Nothing failed -- the run reported a successful chase of the wrong
+    register. A space cannot appear inside a spec, so it is unambiguous.
+    """
+    if isinstance(chases, Chase):
+        chases = [chases]
+    return " ".join(c.spec() for c in chases)
 
 
 class Watch:
@@ -435,7 +509,8 @@ class Watch:
                          mode=mode, length=length)
 
     def bt_trap(self, tid, addr: int, regs=None, secs: int = 20,
-                n_want: int = 1, depth: int = 16) -> WatchResult:
+                n_want: int = 1, depth: int = 16,
+                chase=None, n_chase: int = 1) -> WatchResult:
         """Arm a breakpoint and walk the x29 frame chain at each trap.
 
         rdbt, not rdwatch: it reads [fp] and [fp+8] for each frame INSIDE the trap
@@ -452,14 +527,37 @@ class Watch:
         x29 is added to the mask if absent. rdbt refuses a mask without it, and that
         refusal is correct: there is no frame pointer to walk, and inventing a chain from
         some other register would produce plausible-looking nonsense.
+
+        `chase` takes one Chase or a list, and reads the named fields out of the given
+        registers INSIDE the same trap window. That is the point of it: a hardware
+        breakpoint does not stop the thread, so x1 at the moment of the trap and x1 read
+        a round trip later are not the same pointer. n_chase limits how many traps chase
+        at all -- the default of 1 is deliberate, since one snapshot of a struct usually
+        answers the question and a chase on every one of ~700 traps per second costs far
+        more than it is worth.
         """
         regs = list(regs) if regs else list(DEFAULT_REGS)
         if "x29" not in regs:
             regs = regs + ["x29"]
+        # A chase reads a register, so that register has to be captured. Without this the
+        # command would be accepted and then report the register as zero -- a chase that
+        # silently reads nothing is the exact failure this whole feature exists to avoid.
+        if chase:
+            cl = [chase] if isinstance(chase, Chase) else list(chase)
+            for c in cl:
+                if c.reg not in regs:
+                    regs.append(c.reg)
 
-        out = self.device.sh(
-            f"timeout {secs + 5} {RDBT} {tid} {addr:x} {mask_for(regs):#x} "
-            f"{secs} {n_want} {depth} 2>&1", timeout=secs + 25)
+        cmd = (f"timeout {secs + 5} {RDBT} {tid} {addr:x} {mask_for(regs):#x} "
+               f"{secs} {n_want} {depth}")
+        if chase:
+            # QUOTED, because the spec is space-separated and this is a shell command
+            # line. Unquoted, "x0:0x0=u64 x1:0x0=u64 1" became three arguments: rdbt read
+            # n_want as the spec, depth as its companion, and n_chase as depth -- then
+            # reported "1 spec, first 0 traps" and carried on. A chase that silently
+            # chases nothing while looking successful is worse than no chase at all.
+            cmd += f" '{chase_spec(chase)}' {n_chase}"
+        out = self.device.sh(cmd + " 2>&1", timeout=secs + 25)
 
         res = self._parse(out, tid, addr)
         if not res.fired:
@@ -493,7 +591,66 @@ class Watch:
                 continue
             frames.append((fp, ret))
         res.frames = frames[:depth]
+        res.chase = self._parse_chase(out)
         return res
+
+    @staticmethod
+    def _parse_chase(out: str) -> list:
+        """Read the chase lines into [(reg, [(off, type, value), ...]), ...].
+
+        One entry per TRAP that chased, so a caller can see whether the value was stable
+        across samples or whether this is a single reading of something that moves.
+
+        Lines look like:
+            chase x1 = 0x7f1a2b3c40
+              +0x10 f64 136.000000
+              +0x20 f64 412.500000
+              via +0x8 -> 0x7f1a2b4d80
+                +0x0 u64 0x1234
+        """
+        entries, cur, via = [], None, False
+        for line in out.splitlines():
+            s = line.strip()
+            if s.startswith("chase "):
+                # Two shapes, and both matter:
+                #   "chase x0 = 0x7f1a..."   the register held a pointer
+                #   "chase x0 -- register is zero"   it did not
+                # The second has no "=" and no value. Parsing only the first made a
+                # refused chase parse as no chase at all, so "the register was zero" and
+                # "the chase never ran" became the same empty list.
+                m = re.match(r"chase (x\d+) = (0x[0-9a-f]+)", s)
+                if m:
+                    cur = (m.group(1), int(m.group(2), 16), [])
+                    entries.append(cur)
+                    via = False
+                    continue
+                m = re.match(r"chase (x\d+) -- (.+)$", s)
+                if m:
+                    # ptr 0 with the reason, so the entry exists and says why it is empty
+                    cur = (m.group(1), 0, [])
+                    entries.append(cur)
+                    via = False
+                    cur[2].append((None, "refused", m.group(2), False))
+                    cur = None
+                continue
+            if cur is None:
+                continue
+            if s.startswith("via "):
+                via = True
+                m = re.search(r"-> (0x[0-9a-f]+)", s)
+                if m:
+                    cur[1] = int(m.group(1), 16)
+                continue
+            m = re.match(r"\+?(0x[0-9a-f]+|0x[0-9a-f]+)\s+(u8|u32|u64|f32|f64)\s+"
+                         r"(-?[\d.]+|0x[0-9a-f]+)", s)
+            if m:
+                raw = m.group(3)
+                try:
+                    val = float(raw) if "." in raw else int(raw, 0)
+                except ValueError:
+                    val = None
+                cur[2].append((int(m.group(1), 16), m.group(2), val, via))
+        return entries
 
     def backtrace(self, tid, addr: int, depth: int = 16, **kw) -> list:
         """Just the return addresses, innermost first. Empty if it did not fire."""

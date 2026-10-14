@@ -1357,3 +1357,116 @@ def test_valid_without_a_region_map_still_runs_the_structural_checks():
     # the REJECTED frames are recorded on the result, so they are visible regardless
     bad = res.valid(None)
     assert any("REJECTED" in b for b in bad)
+
+# ---------------------------------------------------------------------------
+# ptr_chase: read through a pointer INSIDE the trap window
+# ---------------------------------------------------------------------------
+from hooker.watch import Chase, ChaseField, chase_spec
+
+CHASE_OUT = """tid=7443 addr=0x7f0000000500 ring=[0x1000,0x9000) slots=5 (mask=0xe0000003)
+slot order: x0 x1 x29 x30 x31
+  ip=0x7f0000000500 x0=0 x1=0x7f1a2b3c40 x29=0x7f1000000100 x30=0x7f0000000800 x31=0x7f1000000100
+  chase x0 -- register is zero, nothing to follow
+  chase x1 = 0x7f1a2b3c40
+    +0x10 f64 136.000000
+    +0x20 f64 412.500000
+    +0x30 f64 -12.250000
+traps=1 shown=1 head=64 tail=0
+"""
+
+
+def test_chase_specs_are_space_separated():
+    """Space, not ';'.
+
+    ';' is a COMMAND SEPARATOR to the shell that carries this, so a ';'-joined spec was
+    split before rdbt saw it -- one spec parsed, the second register silently never
+    chased, and nothing errored.
+    """
+    c = [Chase("x0", [(0, "u64")]), Chase("x1", [(0, "u64"), (8, "f64")])]
+    spec = chase_spec(c)
+    assert ";" not in spec
+    assert spec == "x0:0x0=u64 x1:0x0=u64,0x8=f64"
+
+
+def test_a_chase_quotes_the_spec_in_the_command():
+    """Unquoted, a space-separated spec arrives as THREE arguments: rdbt read n_want as
+    the spec, depth as its companion, and n_chase as depth -- then reported '1 spec,
+    first 0 traps' and carried on."""
+    dev = FakeDevice()
+    dev.sh_out = CHASE_OUT
+    Watch(dev).bt_trap(1, 0x7F0000000500, secs=6,
+                       chase=Chase("x1", [(0x10, "f64")]), n_chase=1)
+    cmd = dev.commands[-1]
+    assert "'x1:0x10=f64'" in cmd, cmd
+
+
+def test_a_chase_registers_are_added_to_the_captured_mask():
+    """A chase reads a register, so that register must be captured.
+
+    Asserted on the MASK rather than on a literal in the command: the register reaches
+    the device as a bit, and checking the command text for "x7" would pass or fail for
+    reasons that have nothing to do with the mask being right.
+    """
+    from hooker.watch import mask_for
+    dev = FakeDevice()
+    dev.sh_out = CHASE_OUT
+    Watch(dev).bt_trap(1, 0x7F0000000500, secs=6, chase=Chase("x7", [(0, "u64")]))
+    cmd = dev.commands[-1]
+    mask = int(cmd.split()[5], 16)
+    assert mask & (1 << 7), f"x7 (bit 7) missing from mask {mask:#x}"
+    # and it was not there before -- otherwise this proves nothing
+    plain = FakeDevice()
+    plain.sh_out = CHASE_OUT
+    Watch(plain).bt_trap(1, 0x7F0000000500, secs=6)
+    assert not (int(plain.commands[-1].split()[5], 16) & (1 << 7))
+
+def test_a_refused_chase_is_reported_rather_than_absent():
+    dev = FakeDevice()
+    dev.sh_out = CHASE_OUT
+    res = Watch(dev).bt_trap(1, 0x7F0000000500, secs=6,
+                             chase=[Chase('x0', [(0, 'u64')]),
+                                    Chase('x1', [(0, 'u64')])])
+    regs = {r for r, _, _ in res.chase}
+    assert regs == {'x0', 'x1'}, 'both specs must appear, refused or not'
+    zero = next(f for r, _, f in res.chase if r == 'x0')
+    assert zero[0][0] is None and 'zero' in zero[0][2]
+
+def test_chased_fields_are_parsed_with_types_and_values():
+    dev = FakeDevice()
+    dev.sh_out = CHASE_OUT
+    res = Watch(dev).bt_trap(1, 0x7F0000000500, secs=6,
+                             chase=Chase('x1', [(0x10, 'f64')]))
+    x1 = next(c for c in res.chase if c[0] == 'x1')
+    assert x1[1] == 0x7F1A2B3C40
+    got = {off: (typ, val) for off, typ, val, _ in x1[2]}
+    assert got[0x10] == ('f64', 136.0)
+    assert got[0x20] == ('f64', 412.5)
+    assert got[0x30] == ('f64', -12.25)
+
+def test_a_bad_chase_type_is_refused_before_the_device_sees_it():
+    try:
+        Chase('x1', [(0, 'f16')])
+    except ValueError as e:
+        assert 'f16' in str(e)
+    else:
+        raise AssertionError('expected a refusal for an unknown type')
+
+def test_a_chase_register_must_be_an_x_register():
+    for bad in ('r1', 'sp', '1'):
+        try:
+            Chase(bad, [(0, 'u64')])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('expected a refusal for ' + repr(bad))
+
+def test_a_chase_needs_at_least_one_field():
+    try:
+        Chase('x1', [])
+    except ValueError as e:
+        assert 'at least one field' in str(e)
+    else:
+        raise AssertionError('expected a refusal for an empty chase')
+
+def test_via_is_rendered_into_the_spec():
+    assert Chase('x19', [(0, 'u64')], via=0x8).spec() == 'x19:0x0=u64@via=0x8'
