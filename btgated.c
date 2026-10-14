@@ -60,10 +60,16 @@ int main(void)
 	printf("GATE  waiting on /data/local/tmp/btg\n");
 	fflush(stdout);
 
-	/* O_RDWR, not O_RDONLY: a FIFO opened read-only blocks until a writer appears, and
-	 * a writer is the thing we are about to do from another shell. Opening it both ways
-	 * never blocks and keeps a stray writer from getting EOF. */
-	fd = open("/data/local/tmp/btg", O_RDWR);
+	/* O_RDONLY, and this had to be corrected. O_RDWR looks safer -- it cannot hit EOF if
+	 * a writer goes away -- but on Linux opening a FIFO O_RDWR hands back ONE fd holding
+	 * both ends, so the process is its own writer and read() never blocks. The gate then
+	 * "releases" instantly, the chain runs before anything is armed, and every probe
+	 * afterwards reports traps=0 for a reason that has nothing to do with the probe.
+	 *
+	 * O_RDONLY blocks in open() until a writer actually appears, which is the behaviour
+	 * a gate needs. If the writer goes away first, read() returns 0 and main() exits with
+	 * a message rather than descending -- a visible failure beats a silent one. */
+	fd = open("/data/local/tmp/btg", O_RDONLY);
 	if (fd < 0) {
 		printf("GATE  open failed: no fifo -- run btgated_check.py\n");
 		fflush(stdout);

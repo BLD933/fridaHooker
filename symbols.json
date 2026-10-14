@@ -1,0 +1,50 @@
+{
+  "_comment": [
+    "Engine function names by FILE OFFSET, not runtime address.",
+    "",
+    "Offsets are stable across launches; runtime addresses move with ASLR every time the",
+    "game starts. Lookup subtracts the engine base, so one table serves every launch.",
+    "",
+    "These names are Ghidra-assigned. They exist nowhere in the binary: the engine ELF is",
+    "truncated (section headers past EOF), so there is no .symtab, no .dynsym with internal",
+    "names, and no Ghidra export was ever persisted. Everything here was read off the Ghidra",
+    "analysis that docs/GHIDRA-SETUP.md records. There is no way to regenerate this file from",
+    "the binary -- if a name is wrong it is wrong forever, and re-deriving means re-running",
+    "the analysis, not re-reading the file.",
+    "",
+    "BUILD 4035 ONLY. An earlier build (4003) was analysed too and its offsets are NOT here.",
+    "Mixing the two would map a live address onto a same-named function from a different",
+    "binary, which is the worst kind of wrong: the name looks right and the answer is not.",
+    "",
+    "Origin: docs/CONSOLIDATED.md section 4, cross-checked against docs/GHIDRA-SETUP.md."
+  ],
+
+  "build": 4035,
+
+  "symbols": {
+    "0x2C48198": "move:",
+    "0x2C4856C": "onTable",
+    "0x2C48214": "rotate:",
+    "0x3076504": "simulateShot:time:",
+
+    "0x3076508": "FUN_78883307F8",
+    "0x39587F4": "RunShotSingleStepCaller",
+
+    "0x3A90FD8": "IntegrateBall",
+    "0x3A94DD4": "physics_step",
+    "0x3A94F50": "ball_fetch",
+    "0x3A94DE8": "friction_loop",
+    "0x3A9579C": "RunShotSingleStepZero",
+    "0x3A9583C": "RunShotSingleStep"
+  },
+
+  "_sites": {
+    "_comment": [
+      "Addresses that are a point INSIDE a function rather than its entry -- a specific",
+      "instruction worth naming when a frame lands on it. The walker resolves these through",
+      "the same table as entries; they are listed so a name can be given at the instruction",
+      "rather than at whatever function happens to contain it."
+    ],
+    "0x3A95224": "ball_loop_caller"
+  }
+}

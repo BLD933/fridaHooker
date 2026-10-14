@@ -38,8 +38,9 @@ from .hook import Hook
 from .memory import Memory
 from .method import Method, Observation, Violation
 from .watch import Watch, WatchResult, mask_for, POOL_SIZE
+from .symbols import SymbolTable
 
 __all__ = [
     "Hook", "Device", "Memory", "Watch", "WatchResult", "Gate", "mask_for",
-    "Method", "Observation", "Violation", "POOL_SIZE",
+    "Method", "Observation", "Violation", "POOL_SIZE", "SymbolTable",
 ]

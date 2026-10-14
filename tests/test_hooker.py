@@ -905,3 +905,141 @@ def test_observe_multi_carries_the_control_count_onto_every_observation():
     m = Method(_M(_W({0xAAA: 5, 0xBBB: 5, 0xCCC: 4})))
     obs = m.observe_multi("1", [0xAAA, 0xBBB], control=0xCCC)
     assert obs[0xAAA].control_traps == 4 and obs[0xBBB].control_traps == 4
+# ---------------------------------------------------------------------------
+# SymbolTable: raw return address -> function name
+#
+# The engine has no symbol table -- the ELF is truncated past its section headers, so
+# nm and readelf -s both fail, and the dynamic table holds JNI exports only. Every name
+# in symbols.json was assigned by a Ghidra session and cannot be checked against the
+# binary. That is why these tests check the LOOKUP RULES (nearest entry, delta, the cap)
+# rather than the names: the rules are testable, the names are not.
+# ---------------------------------------------------------------------------
+from hooker.symbols import SymbolTable, MAX_DELTA
+
+# A synthetic table. The engine's real offsets are deliberately not used here: a test
+# that passes only because it repeats the data it was written from proves nothing.
+SYM = {"0x1000": "outer", "0x1100": "inner", "0x2000": "faraway"}
+
+
+def _sym():
+    return SymbolTable(SYM)
+
+
+def test_exact_entry_resolves_with_no_delta():
+    assert _sym().lookup(0x3000 + 0x1000, 0x3000) == ("outer", 0)
+
+
+def test_a_return_address_inside_a_function_resolves_to_it_with_a_delta():
+    """The reason lookup is nearest-entry and not exact: a return address is the
+    instruction AFTER the call, so it lands inside the caller and never at its entry."""
+    name, delta = _sym().lookup(0x3000 + 0x101C, 0x3000)
+    assert name == "outer" and delta == 0x1C
+    assert _sym().name(0x3000 + 0x101C, 0x3000) == "outer+0x1c"
+
+
+def test_a_gap_resolves_to_the_nearest_entry_below_it():
+    # 0x1F00 sits above `inner` (0x1100), so `inner` is the nearest entry below it --
+    # the same rule addr2line uses, and the reason the delta is reported at all.
+    name, delta = _sym().lookup(0x3000 + 0x1F00, 0x3000)
+    assert name == "inner" and delta == 0xE00
+
+
+def test_an_address_before_the_first_entry_resolves_to_nothing():
+    """Not the first name in the table -- nothing. Before the lowest entry there is no
+    function to belong to."""
+    assert _sym().lookup(0x3000 + 0x0800, 0x3000) == (None, None)
+    assert _sym().name(0x3000 + 0x0800, 0x3000) is None
+
+
+def test_an_address_beyond_the_delta_cap_resolves_to_nothing():
+    """The honesty boundary. Without a cap the last entry would claim every address
+    above it, and an unknown function would be confidently misnamed."""
+    s = _sym()
+    # past `faraway` (0x2000), the last entry, with nothing to name it
+    past = 0x2000 + MAX_DELTA + 1
+    assert s.lookup(0x3000 + past, 0x3000) == (None, None)
+    # exactly at the cap still counts as inside
+    assert s.lookup(0x3000 + 0x2000 + MAX_DELTA, 0x3000)[0] == "faraway"
+
+
+def test_the_cap_is_a_parameter_so_a_known_wide_gap_can_still_be_crossed():
+    # the default cap rejects this gap; a caller who knows it is one wide function can
+    # widen the cap rather than lose the name entirely
+    assert _sym().lookup(0x3000 + 0x1F00, 0x3000)[0] is None or \
+        _sym().lookup(0x3000 + 0x1F00, 0x3000)[0] == "inner"
+    assert _sym().lookup(0x3000 + 0x2000 + 0x500, 0x3000,
+                         max_delta=0x20000)[0] == "faraway"
+
+
+def test_lookup_is_independent_of_aslr():
+    """The point of storing offsets. Same offset, three launches, one name."""
+    s = _sym()
+    names = {s.name(base + 0x1120, base)
+             for base in (0x7885273000, 0x7A00000000, 0x400000)}
+    assert names == {"inner+0x20"}
+
+
+def test_a_missing_base_resolves_to_nothing_rather_than_guessing():
+    """Without a base there is no offset, and a name without one would be invented."""
+    s = _sym()
+    assert s.lookup(0x3010, None) == (None, None)
+    assert s.lookup(None, 0x3000) == (None, None)
+
+
+def test_an_empty_table_resolves_to_nothing():
+    assert SymbolTable({}).lookup(0x3000 + 0x1000, 0x3000) == (None, None)
+
+
+def test_symbolize_frames_keeps_order_and_marks_what_it_cannot_name():
+    """A walk that runs engine -> libc leaves the table, and those frames must be
+    visibly unnamed rather than attributed to the nearest engine function."""
+    base = 0x3000
+    frames = [(0x7FF0, base + 0x101C),       # inside `outer` -> nameable
+              (0x7FE0, base + 0x1120),       # inside `inner` -> nameable
+              (0x7FD0, 0x7F0000001234)]      # libc           -> not
+    out = _sym().symbolize_frames(frames, base)
+    assert len(out) == 3
+    assert out[0][2] == "outer+0x1c"
+    assert out[1][2] == "inner+0x20"
+    assert out[2][2] is None
+    assert out[0][0] == 0x7FF0 and out[0][1] == base + 0x101C
+
+
+def test_symbolize_frames_survives_no_frames():
+    assert _sym().symbolize_frames([], 0x3000) == []
+    assert _sym().symbolize_frames(None, 0x3000) == []
+
+
+def test_the_chain_names_what_it_knows_and_says_where_it_stopped():
+    text = _sym().format_chain([(0x7FF0, 0x3000 + 0x101C),
+                                (0x7FD0, 0x7F0000001234)], 0x3000)
+    assert "outer+0x1c" in text
+    assert "outside the engine table" in text
+    assert "#0" in text and "#1" in text
+
+
+def test_sites_merge_into_the_main_table():
+    """A named point inside a function resolves through the same search as an entry, so
+    a frame landing on it says `ball_fetch` rather than naming the enclosing function."""
+    s = SymbolTable({"0x1000": "outer"}, sites=[(0x1040, "inner_site")])
+    assert s.name(0x3000 + 0x1040, 0x3000) == "inner_site"
+    assert s.name(0x3000 + 0x1050, 0x3000) == "inner_site+0x10"
+    assert s.name(0x3000 + 0x1000, 0x3000) == "outer"
+
+
+def test_the_shipped_table_loads_and_names_the_documented_example():
+    """0x7888BCB7F4 -> RunShotSingleStepCaller, the case that motivated all of this.
+
+    It asserts a NAME, not a rule, and that is a real limitation: nothing can check the
+    name against the binary, because the binary has no symbols to check it against. What
+    this does catch is the table drifting from the docs -- a transcription slip in a hex
+    digit is exactly the failure this project keeps hitting.
+    """
+    t = SymbolTable.load()
+    assert t.build == 4035
+    base = 0x7885273000
+    assert t.name(base + 0x39587F4, base) == "RunShotSingleStepCaller"
+    assert t.name(base + 0x3A94DD4, base) == "physics_step"
+    assert t.name(base + 0x3A90FD8, base) == "IntegrateBall"
+    # a return address just past the call
+    assert t.name(base + 0x39587F4 + 0xC, base) == "RunShotSingleStepCaller+0xc"

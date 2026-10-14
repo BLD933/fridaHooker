@@ -115,6 +115,32 @@ class WatchResult:
     def first(self) -> dict | None:
         return self.regs[0] if self.regs else None
 
+    def named_frames(self, base: int, symbols=None, max_delta: int = 0x1000) -> list:
+        """The frame walk with function names attached.
+
+        Returns [(fp, return_address, name), ...] innermost first. `name` is None where
+        the address is not confidently attributable -- usually libc or another library,
+        which are outside the engine table. Those frames are the boundary: naming them
+        would be a guess, and a chain that leaves the engine is a normal result rather
+        than a failed one.
+
+        `symbols` defaults to the shared table in hooker.symbols, which describes build
+        4035 of the engine. Pass a different one if you are reading a different binary --
+        there is nothing in the table that can detect a mismatch, because the engine has
+        no symbol table to check against.
+        """
+        if symbols is None:
+            from .symbols import table as _table
+            symbols = _table()
+        return symbols.symbolize_frames(self.frames, base, max_delta)
+
+    def chain(self, base: int, symbols=None, max_delta: int = 0x1000) -> str:
+        """The frame walk as readable lines: "physics_step", "IntegrateBall+0x1c"."""
+        if symbols is None:
+            from .symbols import table as _table
+            symbols = _table()
+        return symbols.format_chain(self.frames, base, max_delta)
+
     def writer(self) -> int:
         """The instruction that trapped -- for a data watchpoint, the writer.
 
