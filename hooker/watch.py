@@ -874,15 +874,28 @@ class Watch:
                 if m:
                     cur[1] = int(m.group(1), 16)
                 continue
-            m = re.match(r"\+?(0x[0-9a-f]+|0x[0-9a-f]+)\s+(u8|u32|u64|f32|f64)\s+"
-                         r"(-?[\d.]+|0x[0-9a-f]+)", s)
+            # The offset is printed with printf("%#llx"), which yields "0" -- NOT "0x0"
+            # -- for a zero offset. A pattern requiring the 0x prefix therefore drops
+            # exactly the field at +0, which is the magic the validator checks first, and
+            # the decode then reports "magic was not readable" for a struct whose magic
+            # was captured correctly a line above.
+            # The VALUE alternation puts hex FIRST. Decimal first matches the leading "0" of
+            # "0xdeadbeef" and stops there, leaving "xdeadbeef" unconsumed -- so a u64
+            # came back as 0, while the same field printed correctly a line above.
+            m = re.match(r"\+?(0[xX])?([0-9a-f]+)\s+(u8|u32|u64|f32|f64)\s+"
+                         r"(0x[0-9a-f]+|-?[\d.]+)", s)
             if m:
-                raw = m.group(3)
+                prefix, digits, typ, raw = m.groups()
                 try:
-                    val = float(raw) if "." in raw else int(raw, 0)
+                    if "." in raw:
+                        val = float(raw)                    # f32/f64 print with a point
+                    elif prefix:
+                        val = int(raw, 16)                  # u64 prints as 0x...
+                    else:
+                        val = int(raw, 10)                  # u8/u32 print in decimal
                 except ValueError:
                     val = None
-                cur[2].append((int(m.group(1), 16), m.group(2), val, via))
+                cur[2].append((int(digits, 16), typ, val, via))
         return entries
 
     def backtrace(self, tid, addr: int, depth: int = 16, **kw) -> list:
