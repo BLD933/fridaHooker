@@ -2265,7 +2265,13 @@ def _kpm(responses=None):
     d = FakeKpmDevice(responses)
     k = Kpm.__new__(Kpm)              # skip the PATH lookup; this is a fake device
     k.device = d
-    k.remote = "/data/local/tmp/kfrida_cli"
+    # TWO paths, and the fixture has to set the one each method uses: cli_path for
+    # carrying a CTL command, kpm_path for the module being deployed. A single
+    # `remote` is what made every send() build a command line starting with the .kpm,
+    # which is not an executable -- so status returned nothing and the failure read as
+    # "the module is unreachable" rather than "the path is wrong".
+    k.cli_path = "/data/local/tmp/kfrida_cli"
+    k.kpm_path = "/data/local/tmp/kfrida.kpm"
     k.module = "kfrida"
     k.timeout = 30
     k.cli_local = None

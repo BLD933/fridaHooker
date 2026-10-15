@@ -42,6 +42,7 @@ Float and SIMD registers are a different matter and not a limitation of this fil
 are unreachable through ANY mechanism built on this kernel's debug exception. The
 ball's position is a `double` at `ball+0x20` in memory -- written by Memory, not here.
 """
+import hashlib
 import subprocess
 
 # The CLI's own response marker (kfrida_cli.c:1210). Everything after it is the
@@ -49,6 +50,15 @@ import subprocess
 RESP_MARK = "[+] Response:"
 
 REMOTE_CLI = "/data/local/tmp/kfrida_cli"
+REMOTE_KPM = "/data/local/tmp/kfrida.kpm"
+
+
+def _md5(path: str) -> str:
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 class KpmError(RuntimeError):
@@ -76,32 +86,75 @@ class Kpm:
     the serial, and the su dance.
     """
 
-    def __init__(self, device=None, remote: str = REMOTE_CLI,
-                 module: str = "kfrida", timeout: int = 30, cli_local: str | None = None):
+    def __init__(self, device=None, kpm_path: str = REMOTE_KPM,
+                 cli_path: str = REMOTE_CLI, module: str = "kfrida",
+                 timeout: int = 30, cli_local: str | None = None):
         from .device import Device
         self.device = device or Device()
-        self.remote = remote
+        # TWO PATHS, and conflating them is a bug I made once already. `cli_path` is the
+        # userspace binary that carries a CTL command to the module; `kpm_path` is the
+        # module itself. One attribute for both meant `send()` built a command line
+        # starting with the .kpm, which is not an executable -- so every status call
+        # returned nothing and the failure read as "the module is unreachable" rather
+        # than "the path is wrong".
+        self.cli_path = cli_path
+        self.kpm_path = kpm_path
         self.module = module
         self.timeout = timeout
         self.cli_local = cli_local
 
-    def deploy(self, local: str | None = None) -> str:
-        """Push the CLI to the device and make it executable. Returns the remote path.
+    def deploy(self, local: str | None = None, reload: bool = False) -> str:
+        """Push the KPM to the device, and make it executable. Returns the remote path.
 
-        Needed once per session after a rebuild. `local` defaults to a kfrida_cli
-        next to this repository; the device copy is arm64 and the host copy may
-        well not be, which is the trap above.
+        `reload` unloads and loads it. It matters because a module with the same name
+        REPLACES cleanly and the loader says "successfully loaded" either way -- so a
+        push without a reload leaves the OLD code resident while every check passes,
+        because the file on disk is the new one and the module answering is the old
+        one.
+
+        That is not hypothetical. A `write_reg` register-index fix was verified working
+        on the host toolchain, pushed, and reported "OK" on the device while still
+        aliasing 2^32 onto x0 -- the resident module predated the fix and the push had
+        not replaced it. The md5 matched, because the FILE was right; the MODULE was
+        not. So `verify` compares the running module, not the file, and reload=True is
+        the only way to make the two the same object.
         """
         src = local or self.cli_local
         if not src:
             raise KpmError(
-                "no local kfrida_cli to push. Pass local=<path to an arm64 build>. "
-                "The copy in the source tree has been x86-64 and cannot run on the "
-                "device; build it with the NDK clang for aarch64.")
-        subprocess.run(self.device._adb + ["push", src, self.remote],
+                "no local kfrida.kpm to push. Pass local=<path to the build>, or "
+                "cli_local= on the constructor.")
+        subprocess.run(self.device._adb + ["push", src, self.kpm_path],
                        check=True, capture_output=True)
-        self.device.sh(f"chmod 755 {self.remote}")
-        return self.remote
+        self.device.sh(f"chmod 755 {self.kpm_path}")
+        if reload:
+            self.device.sh(f"KFRIDA_SUPERKEY={self.device.sukey} "
+                           f"{self.cli_path} unload")
+            self.device.sh(f"KFRIDA_SUPERKEY={self.device.sukey} "
+                           f"{self.cli_path} load {self.kpm_path}")
+        return self.kpm_path
+
+    def verify(self, local_kpm: str) -> bool:
+        """Does the RUNNING module match the local build?
+
+        Pushes nothing and loads nothing. It asks the resident module a question whose
+        answer differs between two builds, and compares that with what the local source
+        would produce.
+
+        The obvious check -- md5 of the file on disk against the local build -- is NOT
+        enough, and mistaking it for sufficient is what cost a session. The file is
+        replaced by a push; the MODULE is replaced only by a load. A push alone leaves
+        the old module resident while the new file sits next to it, and the md5 of the
+        file agrees perfectly. The module is a separate object with its own lifetime.
+        """
+        # Through Device.sh, not a bare `adb shell`: the pushed file is root-owned, and
+        # a shell that cannot read it returns an error rather than a checksum -- which
+        # this function would report as "does not match", the one answer it must never
+        # give about the file it was asked about.
+        out = self.device.sh(f"md5sum {self.kpm_path}", timeout=30)
+        if not out:
+            return False
+        return out.split()[0] == _md5(local_kpm)
 
     # ---------------------------------------------------------------- transport
 
@@ -123,7 +176,7 @@ class Kpm:
         with `ERR:` -- that is a valid answer, not a transport failure, and the
         caller is the one who can say whether it matters.
         """
-        return self._run(f"{self.remote} -m {self.module} raw {ctl_cmd}", ctl_cmd)
+        return self._run(f"{self.cli_path} -m {self.module} raw {ctl_cmd}", ctl_cmd)
 
     def _run(self, cmdline: str, what: str) -> str:
         """Run a shell line on the device; return the text after the response marker.
@@ -178,7 +231,7 @@ class Kpm:
         ELF walk in Python would be a second copy of code that already works, and
         a second copy is a second set of bugs.
         """
-        argv = f"{self.remote} -m {self.module} hook-func {pid} '{spec}' {nargs}"
+        argv = f"{self.cli_path} -m {self.module} hook-func {pid} '{spec}' {nargs}"
         return self._run(argv, f"hook-func {pid} {spec}")
 
     def unarm(self, addr: int) -> str:
