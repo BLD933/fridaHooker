@@ -327,43 +327,43 @@ class Hook:
         return self._kpm
 
     def write_reg(self, addr: int, value: int, reg: int = 0) -> str:
-        """Write a register of the function at `addr`, at its entry. Returns the
+        """Write one GPR of the function at `addr`, at its entry. Returns the
         module's own response text.
 
-        THE ONLY REGISTER IS x0, and that is a property of the KPM, not of this
-        method. There is no per-register command, so `reg=1` raises rather than
-        sending something the kernel would refuse.
+        WHAT THIS IS: the value is placed in the register BEFORE the instruction at
+        `addr` runs, so this is what the FUNCTION sees -- a different argument, not a
+        different return. Verified on btshape: arm second_arg, write x1, and the
+        function returns the written value.
 
-        x0 is worth having on its own. It is the return value the caller receives,
-        and it is argument 0 when the function is not skipped -- which on this target
-        is the shot object, since IntegrateBall takes the ball in x1.
+        `reg` is 0..3, which is what the KPM carries. Beyond that is refused here
+        rather than sent on to be rejected, and the refusal names the reason.
 
-        THIS SKIPS THE FUNCTION BODY. That is not a side effect to apologise for, it
-        is what the write IS: the handler sets skip_origin and then does
-        `regs->regs[0] = value` before returning to the caller, so the function never
-        runs. If you wanted the function to run AND see a different argument 0, that
-        is not available -- the KPM's spoof-only path records the value and
-        deliberately leaves regs untouched (kfrida.c:3165), so nothing in the target
-        observes it. Measured: spoof_func left oneshot returning &g_shape unchanged.
+        x0 IS SPECIAL ONLY IN THAT skip_func ALSO sets it. `skip_func` writes x0 and
+        redirects pc to the caller, so the function does not run -- that is a return
+        value replacement, and it is a different act from writing an argument.
+        `write_reg(addr, v, reg=0)` leaves the function running.
+
+        Float and SIMD registers are a different matter and not a limit of this code:
+        `struct pt_regs` is `regs[31] + sp + pc + pstate` and has no d0/s0 at all, so
+        they are unreachable through any mechanism built on this kernel's debug
+        exception. A position or velocity is a `double` in memory -- write it there.
 
         RETURNS TEXT, NOT A BOOLEAN. `ERR: hw address not hooked` is the answer when
-        no rule is armed at `addr`, and it is a finding about the address that the
-        caller usually needs to see. A False would collapse "the module refused" and
-        "the write landed" into one value, and the second is a much stronger claim.
+        no rule is armed at `addr`, and it is a finding about the address the caller
+        usually needs to see. A False would collapse "the module refused" and "the
+        write landed" into one value, and the second is a much stronger claim.
 
         The rule must already be armed; this does not arm it. `arm_kpm()` does, and
-        which order you want is the caller's decision -- arming on every write would
-        re-plant a breakpoint each time and the re-arm is not free.
+        re-arming on every write would re-plant a breakpoint each time.
         """
-        if reg != 0:
+        if not 0 <= reg <= 3:
             raise ValueError(
-                f"reg={reg} is not reachable. The KPM writes x0 only: skip_func sets "
-                f"skip_origin and the BRK handler does regs->regs[0] = spoof_retval. "
-                f"There is no per-register command, and one is not being added. Float "
-                f"and SIMD registers are a different matter again -- struct pt_regs has "
-                f"no d0/s0 at all, so they are unreachable through this mechanism. For "
-                f"a position or velocity, write memory instead.")
-        return self.kpm().skip(addr, value)
+                f"reg={reg} is out of range. The KPM carries x0..x3 (write_mask is a "
+                f"u32 and write_vals is 4 entries), which covers every real arm64 call "
+                f"signature. Float and SIMD are a separate matter: struct pt_regs has no "
+                f"d0/s0 at all, so they are unreachable through this mechanism whatever "
+                f"the mask says. For a position or velocity, write memory.")
+        return self.kpm().write(addr, reg, value)
 
     def arm_kpm(self, addr: int, nargs: int = 4) -> str:
         """Arm the KPM's function hook at `addr`, which write_reg then modifies.

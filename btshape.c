@@ -24,6 +24,7 @@ Read-only apart from its own memory.
 #include <fcntl.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -84,6 +85,22 @@ __attribute__((noinline, used)) static struct shape *oneshot(void)
 	return &g_shape;
 }
 
+/* Returns its SECOND argument, so the return value is a function of x1.
+ *
+ * oneshot takes no arguments, which is why the x0 write test could only prove that
+ * x0 reached the caller. This one reads x1, so a write to x1 has to change what
+ * comes back -- and if the write did not land, it returns the real argument
+ * instead. The two outcomes are distinguishable, which is the whole point: a test
+ * that cannot fail proves nothing.
+ */
+__attribute__((noinline, used)) static struct shape *second_arg(struct shape *ignored,
+                                                              struct shape *want)
+{
+	(void)ignored;
+	usleep(400000);
+	return want;
+}
+
 /* The exit-capture path: gate, call oneshot(), print what came back.
  *
  * Separate from main() because main() never returns on the gated path -- it calls spin()
@@ -95,7 +112,15 @@ __attribute__((noinline, used)) static int run_exit(void)
 	struct shape *(*fn)(void) = oneshot;
 	struct shape *got;
 
-	got = fn();
+	if (getenv("SHAPE_ARG")) {
+		/* The x1 test: call second_arg(ignored, want) through a pointer, so the
+		 * call is an ordinary blr and x1 is the second argument at the callee's
+		 * entry. A write to x1 changes what comes back. */
+		struct shape *(*f2)(struct shape *, struct shape *) = second_arg;
+		got = f2(NULL, &g_shape);
+	} else {
+		got = fn();
+	}
 	printf("RETADDR %p\n", (void *)got);
 	fflush(stdout);
 

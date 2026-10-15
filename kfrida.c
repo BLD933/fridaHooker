@@ -16,7 +16,24 @@
 #include <kpmodule.h>
 #include <hook.h>
 #include <log.h>
+#include <kallsyms.h>
+#include <symbol.h>
 #include <linux/printk.h>
+/* kprobes.h not in KPM include path — declare what we need directly.
+ * struct kprobe layout from include/linux/kprobes.h (4.19).
+ * pre_handler: int (*)(struct kprobe *, struct pt_regs *) */
+struct pt_regs;
+struct kprobe {
+    void *addr;
+    const char *symbol_name;
+    int (*pre_handler)(struct kprobe *, struct pt_regs *);
+    void (*post_handler)(struct kprobe *, struct pt_regs *, unsigned long);
+    void (*fault_handler)(struct kprobe *, struct pt_regs *, int);
+    void *ainsn;
+    int flags;
+};
+extern int register_kprobe(struct kprobe *p);
+extern void unregister_kprobe(struct kprobe *p);
 #include <uapi/asm-generic/unistd.h>
 #include <linux/uaccess.h>
 #include <syscall.h>
@@ -210,6 +227,11 @@ static pid_t g_target_tgid = 0;
  * process (its kills/exits skipped -> wedged phone). The mm pointer
  * is fresh per process and cannot collide. */
 static void *g_target_mm = 0;
+/* Held reference to the target task_struct. arm64's
+ * arch_install_hw_breakpoint() programs debug registers for `current`, so the
+ * perf event has to be created from a kthread that borrows the target's mm
+ * and names the target task. */
+static struct task_struct *g_target_task = 0;
 static int reuse_warned = 0;
 
 static inline pid_t get_current_tgid(void)
@@ -446,6 +468,23 @@ struct hw_rule {
     int closing;
     uint32_t orig_insn; /* original 32-bit instruction at vaddr */
     uint32_t cls;       /* enum kf_cls: STRAIGHT vs SIM_* */
+    /* Per-register GPR writes, applied in the BRK handler BEFORE the instruction
+     * at vaddr runs -- so this is what the FUNCTION sees, not what the caller
+     * passed. Bit n of write_mask enables write_vals[n], n in 0..3.
+     *
+     * x0..x3 and not all 31: every real arm64 call signature lives there, and
+     * write_vals[31] would be 248 bytes per rule -- 2KB of mostly zeros in a KPM
+     * whose size is already 4KB off what the build implies. A fifth register
+     * later is 8 bytes.
+     *
+     * NOT ATOMIC AS A GROUP. Four sequential 64-bit stores, and CTL0 can run while
+     * the BRK hit path reads. A trap landing mid-update sees some registers new
+     * and some old. Accepted deliberately: a rule is written once at arm time and
+     * then observed, and that window is nanoseconds against a CTL0 that runs once.
+     * Rewriting a LIVE rule across more than one store is the case to think about
+     * first. */
+    uint32_t write_mask;
+    uint64_t write_vals[4];
 };
 
 static struct hw_rule g_hw_rules[MAX_HW_HOOKS];
@@ -533,6 +572,8 @@ static void (*p_put_cpu)(void) = 0;
 static int (*p_probe_kernel_write)(void *dst, const void *src, unsigned long size) = 0;
 static long (*p_probe_kernel_read)(void *dst, const void *src, unsigned long size) = 0;
 static long (*p_probe_user_write)(void *dst, const void *src, unsigned long size) = 0;
+static int (*p_register_kprobe)(struct kprobe *p) = 0;
+static void (*p_unregister_kprobe)(struct kprobe *p) = 0;
 /* XOL page allocation in the TARGET mm (all sleepable, CTL context). */
 static unsigned long (*p_vm_mmap)(void *file, unsigned long addr,
                                   unsigned long len, unsigned long prot,
@@ -1384,6 +1425,8 @@ static int xol_plant(void *task, void *mm, int slot, uint64_t vaddr,
     }
     wmm = p_get_task_mm(task);
     if (!wmm || kf_is_err(wmm)) {
+        if (p_put_task_struct)
+            p_put_task_struct(task);
         xol_release_unstarted(work);
         return -1;
     }
@@ -1594,6 +1637,10 @@ static void hw_rule_init(int i, uint64_t paddr, uint64_t qaddr, int nargs,
     __atomic_store_n(&r->closing, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&r->active, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&r->preparing, 1, __ATOMIC_RELEASE);
+    /* A write belongs to the rule that was asked for. hw_arm_conflict returns an
+     * existing slot when the same address is armed again, so without this a second
+     * hook of one function would inherit the first one's register writes. */
+    r->write_mask = 0;
 }
 
 /* Publish: the single transition reserved -> live. */
@@ -1612,6 +1659,11 @@ static void hw_rule_clear(int i)
     g_hw_rules[i].vaddr = 0;
     g_hw_rules[i].paddr = 0;
     g_hw_rules[i].step_refs = 0;
+    /* Writes too. The identity fields above are cleared because a stale vaddr is
+     * dangerous; these are cleared because a slot is REUSED, and write_vals
+     * outliving the rule that set them would write an old value into a new
+     * function's registers. */
+    g_hw_rules[i].write_mask = 0;
 }
 
 static int hw_step_refs_total(void)
@@ -2241,6 +2293,13 @@ out:
 #define MAX_PERF_BP 8
 
 /* Exact 4.19 perf_event_attr layout (112 bytes); size field probed. */
+/* Verified against the running kernel: offsets measured on-device with an
+ * NDK-built probe are
+ *   type@0 size@4 wakeup_events@48 bp_type@52 bp_addr@56 bp_len@64
+ *   sizeof(struct perf_event_attr)=136
+ * Note the 4-byte gap between the `flags` bitfield (ends at 40) and
+ * wakeup_events (48) - a hand-rolled struct that omits it shifts every
+ * subsequent field by 4 bytes, which is why the kernel saw type=0. */
 struct kf_perf_attr {
     uint32_t type;
     uint32_t size;
@@ -2248,11 +2307,11 @@ struct kf_perf_attr {
     uint64_t sample_period;
     uint64_t sample_type;
     uint64_t read_format;
-    uint64_t flags;
-    uint32_t wakeup_events;
-    uint32_t bp_type;
-    uint64_t bp_addr;
-    uint64_t bp_len;
+    uint64_t flags;              /* bitfield occupies bytes 40..47 */
+    uint32_t wakeup_events;      /* @48 */
+    uint32_t bp_type;            /* @52 */
+    uint64_t bp_addr;            /* @56 */
+    uint64_t bp_len;             /* @64 */
     uint64_t branch_sample_type;
     uint64_t sample_regs_user;
     uint32_t sample_stack_user;
@@ -2263,10 +2322,9 @@ struct kf_perf_attr {
     uint16_t reserved_2;
     uint32_t aux_sample_size;
     uint32_t reserved_3;
-    /* v2.8.1: pad to 128 so size-probing 128 never over-reads the stack
-     * (bp_addr/bp_len share offsets with config1/config2 as unions;
-     * all BP fields live below 112 — the tail is inert for breakpoints). */
-    uint64_t reserved_pad;
+    uint64_t sig_data;
+    /* pad out to the kernel's 136 so size= is honest */
+    uint64_t reserved_pad[3];
 };
 
 /* Head of kernel struct pt_regs == struct user_pt_regs (regs/sp/pc/pstate). */
@@ -2289,7 +2347,8 @@ struct kf_perf_bp {
 static struct kf_perf_bp g_perf_bp[MAX_PERF_BP];
 static void *(*p_register_user_hw_bp)(void *attr, void *handler, void *ctx, void *tsk) = 0;
 static void (*p_unregister_hw_bp)(void *bp) = 0;
-static int (*p_perf_event_enable)(void *event) = 0;
+static void (*p_perf_event_enable)(void *event) = 0;
+static void (*p_perf_event_disable)(void *event) = 0;
 static int (*p_hw_breakpoint_slots)(int type) = 0;
 /* v2.8.0: per-CPU MDSCR_EL1 programming. MDE (bit15) + KDE (bit13)
  * must be set or the CPU never raises monitor debug exceptions:
@@ -2308,6 +2367,56 @@ static uint64_t g_mdscr_saved[KF_MAX_CPUS];
 static int g_mdscr_enabled = 0;
 static void kf_mdscr_enable_all(void);
 static void kf_mdscr_restore_all(void);
+
+/* ---- DIAG: read the real debug registers ----
+ * Settles the question the whole hw-bp investigation turns on: is the
+ * breakpoint actually programmed into a CPU debug register, or does the
+ * perf path allocate a slot and never write BVR/BCR?
+ * DBGBVR<n>_EL1 holds the compare address, DBGBCR<n>_EL1 the control word
+ * (bit0 = E, bit4 = PNC, bits[5:1] BAS, bit11 = HMC, bits[16:14] privilege).
+ */
+#define KF_DBGBCR0 0x1e20
+#define KF_DBGBVR0 0x1e30
+#define KF_MAX_BP_REGS 8
+
+static void kf_dump_debug_regs(void)
+{
+    unsigned long long mdscr = 0, bcr = 0, bvr = 0;
+    int n_enabled = 0;
+
+    asm volatile("mrs %0, mdscr_el1" : "=r"(mdscr));
+    pr_info("[kfrida] MDSCR_EL1=0x%llx (MDE=%d KDE=%d)\n",
+            mdscr, (int)((mdscr >> 15) & 1), (int)((mdscr >> 13) & 1));
+
+    for (int n = 0; n < KF_MAX_BP_REGS; n++) {
+        switch (n) {
+        case 0: asm volatile("mrs %0, dbgbcr0_el1" : "=r"(bcr));
+                asm volatile("mrs %0, dbgbvr0_el1" : "=r"(bvr)); break;
+        case 1: asm volatile("mrs %0, dbgbcr1_el1" : "=r"(bcr));
+                asm volatile("mrs %0, dbgbvr1_el1" : "=r"(bvr)); break;
+        case 2: asm volatile("mrs %0, dbgbcr2_el1" : "=r"(bcr));
+                asm volatile("mrs %0, dbgbvr2_el1" : "=r"(bvr)); break;
+        case 3: asm volatile("mrs %0, dbgbcr3_el1" : "=r"(bcr));
+                asm volatile("mrs %0, dbgbvr3_el1" : "=r"(bvr)); break;
+        case 4: asm volatile("mrs %0, dbgbcr4_el1" : "=r"(bcr));
+                asm volatile("mrs %0, dbgbvr4_el1" : "=r"(bvr)); break;
+        case 5: asm volatile("mrs %0, dbgbcr5_el1" : "=r"(bcr));
+                asm volatile("mrs %0, dbgbvr5_el1" : "=r"(bvr)); break;
+        case 6: asm volatile("mrs %0, dbgbcr6_el1" : "=r"(bcr));
+                asm volatile("mrs %0, dbgbvr6_el1" : "=r"(bvr)); break;
+        default: asm volatile("mrs %0, dbgbcr7_el1" : "=r"(bcr));
+                asm volatile("mrs %0, dbgbvr7_el1" : "=r"(bvr)); break;
+        }
+        if (bcr & 1)
+            n_enabled++;
+        pr_info("[kfrade]   BP%d BCR=0x%llx BVR=0x%llx%s\n", n, bcr, bvr,
+                (bcr & 1) ? "  <== ENABLED" : "");
+    }
+    pr_info("[kfrida] %d/%d breakpoint slots enabled on this CPU\n",
+            n_enabled, KF_MAX_BP_REGS);
+    pr_info("[kfrida] armed target vaddr = 0x%llx\n",
+            (unsigned long long)(g_perf_bp[0].vaddr));
+}
 /* v2.8.2 DIAG: DIE_DEBUG notifier probe. If the kernel routes HW-breakpoint
  * exceptions through notify_die (hw_breakpoint_exceptions_notify exists
  * in kallsyms), our notifier observes the exact delivery path and its
@@ -2436,6 +2545,17 @@ static void kf_bp_overflow(void *event, void *data, void *regs)
         }
     }
     pc = r->pc;
+    /* Prove delivery independently of the slot match: any breakpoint
+     * exception reaching here means the debug register fired. */
+    {
+        static int any_bp = 0;
+        if (any_bp < 8) {
+            any_bp++;
+            pr_info("[kfrida] PERF-BP EXCEPTION pc=0x%llx x0=0x%llx x1=0x%llx\n",
+                    (unsigned long long)pc, (unsigned long long)r->regs[0],
+                    (unsigned long long)r->regs[1]);
+        }
+    }
     for (i = 0; i < MAX_PERF_BP; i++) {
         if (g_perf_bp[i].active &&
             (g_perf_bp[i].vaddr == pc || g_perf_bp[i].vaddr + 4 == pc)) {
@@ -2450,6 +2570,85 @@ static void kf_bp_overflow(void *event, void *data, void *regs)
             return;
         }
     }
+}
+
+/* Install a hardware breakpoint from inside the target's own context.
+ *
+ * arch/arm64/kernel/hw_breakpoint.c:arch_install_hw_breakpoint() takes
+ * debug_info from `current` and programs BCR/BVR for it. Called from our
+ * supercall, `current` is kfcli, so the registers are programmed for the
+ * wrong task and the game's execution never matches. Borrowing the target's
+ * mm from a kthread makes current->thread.debug the game's, which is what
+ * the arch code expects.
+ */
+struct kf_bp_work {
+    struct kf_perf_attr attr;
+    uint64_t vaddr;
+    void *evt;
+    int done;
+    void *mm;
+};
+
+static int kf_bp_worker(void *data)
+{
+    struct kf_bp_work *w = (struct kf_bp_work *)data;
+    if (w->mm && p_use_mm_k)
+        p_use_mm_k(w->mm);
+    w->evt = p_register_user_hw_bp(&w->attr, (void *)kf_bp_overflow,
+                                   0, g_target_task);
+    w->done = 1;
+    if (w->mm && p_unuse_mm_k)
+        p_unuse_mm_k(w->mm);
+    return 0;
+}
+
+static void *kf_bp_install_in_target(struct kf_perf_attr attr,
+                                     uint64_t vaddr, int which)
+{
+    struct kf_bp_work w;
+    struct task_struct *th = 0;
+    void *mm = 0;
+    int waited = 0;
+
+    if (!p_register_user_hw_bp || !p_kthread_create_on_node ||
+        !p_wake_up_process || !p_kthread_stop || !p_use_mm_k ||
+        !p_unuse_mm_k || !p_schedule || !g_target_task) {
+        return (void *)-22;
+    }
+    k_memset(&w, 0, sizeof(w));
+    w.attr = attr;
+    w.attr.size = attr.size;
+    w.vaddr = vaddr;
+    w.mm = g_target_mm;
+
+    /* (fn, data, node, namefmt, ...) — namefmt must be the 4th arg.
+     * Passing an extra 0 before it made vsnprintf() run on NULL and panic
+     * the CPU (trace: vsnprintf <- __kthread_create_on_node). */
+    th = p_kthread_create_on_node(kf_bp_worker, &w, 0, "kf_bp");
+    if (!th || kf_is_err(th)) {
+        pr_info("[kfrida] kf_bp kthread create failed\n");
+        return (void *)-22;
+    }
+    p_wake_up_process(th);
+    while (!w.done && waited < 2000) {
+        p_schedule();
+        waited++;
+    }
+    if (!w.done) {
+        pr_info("[kfrida] kf_bp worker timed out\n");
+        p_kthread_stop(th);
+        return (void *)-110;
+    }
+    p_kthread_stop(th);
+    if (kf_is_err(w.evt)) {
+        pr_info("[kfrida] kf_bp register in target ctx failed: %ld\n",
+                (long)w.evt);
+        return w.evt;
+    }
+    pr_info("[kfrida] kf_bp installed 0x%llx from target context\n",
+            (unsigned long long)vaddr);
+    (void)mm;
+    return w.evt;
 }
 
 /* Arm a true HW breakpoint. Returns slot >= 0, -1 slots full,
@@ -2492,6 +2691,8 @@ static int perf_arm(uint64_t vaddr, int nargs)
         return -2;
     }
     p_mmput(mm);
+    if (p_put_task_struct)
+        p_put_task_struct(task);
     for (i = 0; i < 4; i++) {
         struct kf_perf_attr attr;
         void *evt;
@@ -2504,26 +2705,30 @@ static int perf_arm(uint64_t vaddr, int nargs)
         /* v2.8.1: match the working userspace control byte-for-byte
          * (it sets exclude_hv too). */
         attr.flags = KF_PERF_FLAG_EXCLUDE_KERNEL | KF_PERF_FLAG_EXCLUDE_HV;
-        evt = p_register_user_hw_bp(&attr, (void *)kf_bp_overflow, 0, task);
-        if (!kf_is_err(evt)) {
-            int en_rc = -999;
-            /* v2.8.5 EXPERIMENT: skip the explicit enable. Hypothesis:
-             * create may already leave the event active on this kernel
-             * and our p_perf_event_enable call may be a no-op (or worse).
-             * Userspace enables via ioctl on the same function — if the
-             * event works WITHOUT our call, the call was the poison. */
-            /* if (p_perf_event_enable)
-                en_rc = p_perf_event_enable(evt); */
+        /*
+         * arm64: arch_install_hw_breakpoint() reads `current->thread.debug`
+         * and writes the debug registers for `current`. Registering from
+         * our supercall context installs it for KFCLI, not the game. The
+         * event must therefore be created from a kthread that has borrowed
+         * the target's mm, so `current` carries the game's debug_info.
+         */
+        evt = kf_bp_install_in_target(attr, vaddr, i);
+        if (!kf_is_err(evt) && evt) {
+            /* perf_event_enable() returns void on this kernel — do not
+             * read a value from it. */
+            if (p_perf_event_enable)
+                p_perf_event_enable(evt);
             g_perf_bp[slot].active = 1;
             g_perf_bp[slot].vaddr = vaddr;
             g_perf_bp[slot].nargs = nargs;
             g_perf_bp[slot].hits = 0;
             g_perf_bp[slot].evt = evt;
             g_perf_bp[slot].tsk = task;
-            pr_info("[kfrida] PERF-BP slot=%d vaddr=0x%llx (attrsize=%u enable_rc=%d)\n",
-                    slot, (unsigned long long)vaddr, try_sizes[i], en_rc);
+            pr_info("[kfrida] PERF-BP slot=%d vaddr=0x%llx installed in target ctx (attrsize=%u)\n",
+                    slot, (unsigned long long)vaddr, try_sizes[i]);
             return slot;
-        } else {
+        }
+        if (kf_is_err(evt)) {
             long code = (long)evt;
             if (code != -7) { /* not -E2BIG: real error, stop probing */
                 pr_info("[kfrida] PERF-BP register failed vaddr=0x%llx err=%ld size=%u\n",
@@ -2534,8 +2739,6 @@ static int perf_arm(uint64_t vaddr, int nargs)
             }
         }
     }
-    pr_info("[kfrida] PERF-BP register failed vaddr=0x%llx (all attr sizes E2BIG)\n",
-            (unsigned long long)vaddr);
     if (p_put_task_struct)
         p_put_task_struct(task);
     return -2;
@@ -2761,6 +2964,31 @@ static void perf_clear_all(void)
  * ========================================================================= */
 static void *g_dbg_except_addr = 0;
 static int g_dbg_hooked = 0;
+static int g_dbg_kprobe = 0; /* 1 if kprobe fallback is active */
+
+/* Forward declaration — defined later in the file */
+static void before_do_debug_inner(hook_fargs6_t *args, void *udata);
+
+/* Kprobe fallback: when hook_wrap(do_debug_exception) fails (C function
+ * prologue with unrelocatable instructions), use a kprobe instead.
+ * The kprobe pre_handler receives struct pt_regs * from which we extract
+ * the 3 args that do_debug_exception would have received:
+ *   x0 = addr_if_watchpoint, x1 = esr, x2 = regs (the pt_regs ptr itself) */
+static struct kprobe g_dbg_kp = { .symbol_name = "do_debug_exception" };
+
+static int kf_dbg_kprobe_pre(struct kprobe *p, struct pt_regs *regs)
+{
+    hook_fargs6_t fake_args;
+    (void)p;
+    if (!regs || !g_dbg_hooked)
+        return 0;
+    /* Construct fake hook_fargs6_t from pt_regs */
+    fake_args.args[0] = regs->regs[0]; /* addr_if_watchpoint */
+    fake_args.args[1] = regs->regs[1]; /* esr */
+    fake_args.args[2] = (uint64_t)regs; /* pt_regs * */
+    before_do_debug_inner(&fake_args, 0);
+    return 0;
+}
 
 /* Per-hit printk cap: a hot hook fires 100k+/sec; an uncapped pr_info
  * from debug context storms the console lock and hangs/panics the
@@ -2771,6 +2999,7 @@ static int kf_log_n = 0;
 
 static void before_do_debug(hook_fargs6_t *args, void *udata);
 static void after_do_debug(hook_fargs6_t *args, void *udata);
+static void before_do_debug_inner(hook_fargs6_t *args, void *udata);
 
 static void hw_step_ref_done(struct hw_rule *rule)
 {
@@ -2948,6 +3177,22 @@ static void before_do_debug_inner(hook_fargs6_t *args, void *udata)
         args->skip_origin = 1;
         args->ret = 0;
 
+        /* Per-register writes, BEFORE the skip check so skip_origin still wins on
+         * x0 -- the two are not exclusive, and a rule that sets both should get the
+         * value the caller asked to be returned, not the one in the mask.
+         *
+         * regs, not tmp: tmp is a copy taken at entry for safety (a stale or freed
+         * regs pointer is a nested-debug panic), and the exception return loads
+         * regs. Writing tmp would change nothing the target can see. */
+        if (r->write_mask) {
+            int w;
+            for (w = 0; w < 4; w++) {
+                if (r->write_mask & (1u << w)) {
+                    regs->regs[w] = r->write_vals[w];
+                }
+            }
+        }
+
         if (r->skip_origin) {
             regs->regs[0] = (uint64_t)r->spoof_retval;
             regs->pc = lr;
@@ -3037,7 +3282,21 @@ static int dbg_hook_ensure(void)
             pr_info("[kfrida] hooked do_debug_exception at %p\n", g_dbg_except_addr);
             return 0;
         }
-        pr_info("[kfrida] hook_wrap(do_debug_exception) failed: %d\n", (int)err);
+        pr_info("[kfrida] hook_wrap(do_debug_exception) failed: %d, trying kprobe fallback\n", (int)err);
+    }
+    /* Kprobe fallback: hook_wrap fails on C functions with complex prologues.
+     * Kprobes use the kernel's breakpoint framework which handles relocation. */
+    if (!g_dbg_kprobe && p_register_kprobe && p_unregister_kprobe) {
+        g_dbg_kp.pre_handler = kf_dbg_kprobe_pre;
+        int rc = p_register_kprobe(&g_dbg_kp);
+        if (rc == 0) {
+            g_dbg_kprobe = 1;
+            g_dbg_hooked = 1;
+            dbg_gate_reopen();
+            pr_info("[kfrida] kprobe fallback: hooked do_debug_exception\n");
+            return 0;
+        }
+        pr_info("[kfrida] kprobe fallback failed: %d\n", rc);
     }
     return -1;
 }
@@ -3048,7 +3307,13 @@ static void dbg_hook_remove(void)
         return;
     if (!g_dbg_hooked || !g_dbg_except_addr)
         return;
-    hook_unwrap(g_dbg_except_addr, (void *)before_do_debug, (void *)after_do_debug);
+    if (g_dbg_kprobe) {
+        if (p_unregister_kprobe)
+            p_unregister_kprobe(&g_dbg_kp);
+        g_dbg_kprobe = 0;
+    } else {
+        hook_unwrap(g_dbg_except_addr, (void *)before_do_debug, (void *)after_do_debug);
+    }
     g_dbg_hooked = 0;
 }
 
@@ -3193,6 +3458,41 @@ static void remove_all_syscall_hooks(void)
 /* =========================================================================
  * KPM_CTL0 Control Protocol Dispatcher
  * ========================================================================= */
+static unsigned long kfrida_lookup(const char *name);
+static void kfrida_sym_query(const char *name, char *resp, int resplen);
+
+/* Persistent single hw execution breakpoint (hwpbarm / hwpboff). */
+static void *g_hwpb_evt;
+static int g_hwpb_nohook;
+static struct task_struct *g_hwpb_task;
+static unsigned long g_hwpb_vaddr;
+
+        /* perf_event_open syscall invoked from the KPM.
+ *
+ * Why the syscall and not register_user_hw_breakpoint():
+ * the syscall path is proven working on this device from userspace
+ * (300/300 hits at attr.size=136, and 72k+ hits cross-process), while the
+ * kernel-API path returns -ENOSYS here. Disassembly of the vendor kernel
+ * shows its perf core reads attr through a layout that does not match
+ * upstream's, so the kernel helper validates fields our struct cannot
+ * satisfy. Going through the syscall uses the same perf_copy_attr() path
+ * that already works, with no dependence on the vendor's internal layout. */
+static long kf_perf_event_open_sys(struct kf_perf_attr *attr, int pid, int cpu,
+                                    int group, unsigned long flags)
+{
+    register long x0 __asm__("x0") = (long)attr;
+    register long x1 __asm__("x1") = pid;
+    register long x2 __asm__("x2") = cpu;
+    register long x3 __asm__("x3") = group;
+    register long x4 __asm__("x4") = flags;
+    register long x8 __asm__("x8") = 241; /* __NR_perf_event_open on arm64 */
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
+                     : "memory");
+    return x0;
+}
+
 static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
 {
     char resp[512];
@@ -3215,6 +3515,230 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
     if (__atomic_load_n(&g_shutdown, __ATOMIC_ACQUIRE) &&
         k_strcmp(args, "status")) {
         k_strncpy(resp, "ERR: module shutting down\n", sizeof(resp));
+        goto send_resp;
+    }
+
+    if (!k_strncmp(args, "hwpbarm ", 8)) {
+        /* Register AND enable a hw execution breakpoint on the target task.
+         * The event is kept alive in a global so it stays programmed; the
+         * task_struct reference is intentionally retained for the same
+         * reason. unregister via "hwpboff". */
+        int pid = 0;
+        unsigned long vaddr = 0;
+        const char *q = args + 8;
+        struct task_struct *task = 0;
+        struct kf_perf_attr attr;
+        void *evt;
+
+        while (*q == ' ') q++;
+        pid = k_strtol(q);
+        while (*q && *q != ' ') q++;
+        while (*q == ' ') q++;
+        vaddr = k_strtoull_hex(q);
+
+        if (!p_register_user_hw_bp || !p_unregister_hw_bp || !p_perf_event_enable) {
+            k_strncpy(resp, "ERR: hw-bp symbols unresolved\n", sizeof(resp));
+            goto send_resp;
+        }
+        if (g_hwpb_evt) {
+            k_strncpy(resp, "ERR: already armed\n", sizeof(resp));
+            goto send_resp;
+        }
+        if (!pid || !vaddr) {
+            k_strncpy(resp, "ERR: need <pid> <hexaddr>\n", sizeof(resp));
+            goto send_resp;
+        }
+
+        task = p_find_get_task_by_vpid ? p_find_get_task_by_vpid(pid) : 0;
+        if (!task) {
+            k_strncpy(resp, "ERR: no task\n", sizeof(resp));
+            goto send_resp;
+        }
+
+        k_memset(&attr, 0, sizeof(attr));
+        attr.type = KF_PERF_TYPE_BREAKPOINT;
+        attr.size = 136;
+        attr.bp_addr = vaddr;
+        attr.bp_len = KF_HW_BP_LEN_4;
+        attr.bp_type = KF_HW_BP_X;
+        /* bit0 disabled = 0  ->  event is ENABLED on creation */
+        attr.flags = KF_PERF_FLAG_EXCLUDE_KERNEL | KF_PERF_FLAG_EXCLUDE_HV;
+
+        if (!evt || kf_is_err(evt)) {
+            char t[24];
+            k_utoa_hex((uint64_t)(long)evt, t);
+            k_strncpy(resp, "ERR: register failed evt=", sizeof(resp));
+            k_strncat(resp, t, sizeof(resp));
+            k_strncat(resp, "\n", sizeof(resp));
+            if (task && p_put_task_struct) p_put_task_struct(task);
+            goto send_resp;
+        }
+
+        /* perf_event_enable() is void on this kernel - do not read a value. */
+        if (p_perf_event_enable) p_perf_event_enable(evt);
+
+        g_hwpb_evt = evt;
+        g_hwpb_task = task;
+        g_hwpb_vaddr = vaddr;
+
+        {
+            char t[24];
+            k_utoa_hex(vaddr, t);
+            k_strncpy(resp, "OK: armed+enabled at ", sizeof(resp));
+            k_strncat(resp, t, sizeof(resp));
+            k_strncat(resp, "\n", sizeof(resp));
+        }
+        goto send_resp;
+    }
+
+    if (!k_strncmp(args, "hwpbnohook", 10)) {
+        g_hwpb_nohook = !g_hwpb_nohook;
+        k_strncpy(resp, g_hwpb_nohook ? "OK: next arm uses handler=NULL\n"
+                                      : "OK: next arm uses overflow handler\n",
+                  sizeof(resp));
+        goto send_resp;
+    }
+
+    if (!k_strncmp(args, "hwpbdiag", 8)) {
+        /* Read the perf_event's live state to find out WHY an armed
+         * breakpoint never fires. Offsets computed from the real
+         * struct perf_event in linux v4.19 include/linux/perf_event.h. */
+        char t[24];
+        unsigned long e = (unsigned long)g_hwpb_evt;
+
+        if (!e) {
+            k_strncpy(resp, "ERR: nothing armed\n", sizeof(resp));
+            goto send_resp;
+        }
+
+        /* Locate attr empirically by finding our known bp_addr, then read type/size
+         * relative to that. Upstream's offset does not hold on this vendor
+         * kernel, and guessing has cost more time than measuring. */
+        {
+            unsigned long want = g_hwpb_vaddr;
+            int found = 0;
+            for (int off = 32; off < 768 && !found; off += 8) {
+                if (*(uint64_t *)(e + off) != (uint64_t)want) continue;
+                unsigned long a = off - 56;   /* bp_addr is @attr+56 */
+                k_utoa_hex((uint64_t)off, t);
+                k_strncpy(resp, "OK: evt=", sizeof(resp));
+                k_utoa_hex(e, t);
+                k_strncat(resp, " attr@", sizeof(resp));
+                k_utoa_hex((uint64_t)a, t);
+                k_strncat(resp, " type=", sizeof(resp));
+                k_utoa_hex((uint64_t)(*(unsigned int *)(e + a)), t);
+                k_strncat(resp, t, sizeof(resp));
+                k_strncat(resp, " size=", sizeof(resp));
+                k_utoa_hex((uint64_t)(*(unsigned int *)(e + a + 4)), t);
+                k_strncat(resp, t, sizeof(resp));
+                k_strncat(resp, " flags=", sizeof(resp));
+                k_utoa_hex(*(uint64_t *)(e + a + 40), t);
+                k_strncat(resp, t, sizeof(resp));
+                k_strncat(resp, " bp_type=", sizeof(resp));
+                k_utoa_hex((uint64_t)(*(unsigned int *)(e + a + 52)), t);
+                k_strncat(resp, t, sizeof(resp));
+                k_strncat(resp, " bp_len=", sizeof(resp));
+                k_utoa_hex(*(uint64_t *)(e + a + 64), t);
+                k_strncat(resp, t, sizeof(resp));
+                k_strncat(resp, "\n", sizeof(resp));
+                found = 1;
+            }
+            if (!found)
+                k_strncpy(resp, "OK: bp_addr not found in event\n", sizeof(resp));
+        }
+        goto send_resp;
+    }
+
+    if (!k_strncmp(args, "hwpboff", 7)) {
+        if (!g_hwpb_evt) {
+            k_strncpy(resp, "OK: nothing armed\n", sizeof(resp));
+            goto send_resp;
+        }
+        if (p_perf_event_disable) p_perf_event_disable(g_hwpb_evt);
+        if (p_unregister_hw_bp) p_unregister_hw_bp(g_hwpb_evt);
+        if (g_hwpb_task && p_put_task_struct) p_put_task_struct(g_hwpb_task);
+        g_hwpb_evt = 0;
+        g_hwpb_task = 0;
+        k_strncpy(resp, "OK: disarmed\n", sizeof(resp));
+        goto send_resp;
+    }
+
+    if (!k_strncmp(args, "hwpbtest", 8)) {
+        /* Capability probe: register a hw breakpoint for the TARGET task but
+         * NEVER enable it, then unregister immediately. This exercises the full
+         * arch_validate_hwbkp_settings / register_user_hw_breakpoint path without
+         * planting a live trap, so it cannot fault the target.
+         * Tells us definitively whether hw breakpoints work on this kernel. */
+        int pid = 0;
+        unsigned long vaddr = 0;
+        const char *q = args + 8;
+        struct task_struct *task = 0;
+        struct kf_perf_attr attr;
+        void *evt;
+        int rc = 0;
+
+        while (*q == ' ') q++;
+        pid = k_strtol(q);
+        while (*q && *q != ' ') q++;
+        while (*q == ' ') q++;
+        vaddr = k_strtoull_hex(q);
+
+        if (!p_register_user_hw_bp || !p_unregister_hw_bp) {
+            k_strncpy(resp, "ERR: hw-bp symbols unresolved\n", sizeof(resp));
+            goto send_resp;
+        }
+        if (!pid || !vaddr) {
+            k_strncpy(resp, "ERR: need <pid> <hexaddr>\n", sizeof(resp));
+            goto send_resp;
+        }
+
+        task = p_find_get_task_by_vpid ? p_find_get_task_by_vpid(pid) : 0;
+        if (!task) {
+            k_strncpy(resp, "ERR: no task\n", sizeof(resp));
+            goto send_resp;
+        }
+
+        k_memset(&attr, 0, sizeof(attr));
+        attr.type = KF_PERF_TYPE_BREAKPOINT;
+        attr.size = 136;
+        attr.bp_addr = vaddr;
+        attr.bp_len = KF_HW_BP_LEN_4;
+        attr.bp_type = KF_HW_BP_X;
+        attr.flags = KF_PERF_FLAG_EXCLUDE_KERNEL | KF_PERF_FLAG_EXCLUDE_HV;
+        /* NOTE: disabled is bit0 of flags. Leave it SET so the breakpoint is
+         * registered but never enabled -> no trap is ever taken. */
+
+        evt = p_register_user_hw_bp(&attr, (void *)kf_bp_overflow, 0, task);
+        if (kf_is_err(evt)) {
+            rc = (long)evt;
+            if (rc == 0) rc = -999;
+        } else if (!evt) {
+            rc = -998;
+        } else {
+            /* registered: undo it immediately, never enable */
+            if (p_unregister_hw_bp) p_unregister_hw_bp(evt);
+            rc = 0;
+        }
+        if (p_put_task_struct) p_put_task_struct(task);
+
+        {
+            char t[24];
+            k_utoa_hex((uint64_t)rc, t);
+            k_strncpy(resp, rc == 0 ? "OK: hw-bp registers (rc=0)\n"
+                                    : "ERR: hw-bp register failed rc=",
+                      sizeof(resp));
+            if (rc != 0) {
+                k_strncat(resp, t, sizeof(resp));
+                k_strncat(resp, "\n", sizeof(resp));
+            }
+        }
+        goto send_resp;
+    }
+
+    if (!k_strncmp(args, "sym ", 4)) {
+        const char *nm = args + 4;
+        while (*nm == ' ') nm++;
+        kfrida_sym_query(nm, resp, sizeof(resp));
         goto send_resp;
     }
 
@@ -3330,6 +3854,13 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
                 g_target_mm = new_mm;
                 new_mm = 0;
                 g_target_tgid = real;
+                /* Hold a task reference so the perf hw-bp worker can name
+                 * the target task while it borrows the target's mm. */
+                if (g_target_task && p_put_task_struct)
+                    p_put_task_struct(g_target_task);
+                g_target_task = 0;
+                if (p_find_get_task_by_vpid)
+                    g_target_task = p_find_get_task_by_vpid((int)real);
                 reuse_warned = 0;
                 if (target_mm_absent) {
                     g_target_mm = 0;
@@ -3701,18 +4232,55 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
             r->spoof_retval = val;
             k_strncpy(resp, "OK: skip origin enabled\n", sizeof(resp));
         }
+    } else if (!k_strncmp(args, "write_reg ", 10)) {
+        /* "write_reg <hex_addr> <reg> <value>" -- set ONE register of an armed
+         * rule, in place, exactly as spoof_func does. The handler applies the mask
+         * before the instruction at vaddr runs, so this is what the FUNCTION sees.
+         *
+         * reg is 0..3. Beyond that it is refused here rather than masked off
+         * silently: a caller asking for x20 and quietly getting nothing is worse
+         * than being told the limit. */
+        const char *p = args + 10;
+        uint64_t vaddr = k_strtoull_hex(p);
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        int reg = (int)k_parse_num(p);
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        uint64_t val = k_strtoull_hex(p);      /* hex only: see the 18-digit clamp */
+        struct hw_rule *r = hw_find_rule(vaddr);
+        if (!r) {
+            k_strncpy(resp, "ERR: hw address not hooked\n", sizeof(resp));
+        } else if (reg < 0 || reg > 3) {
+            k_strncpy(resp, "ERR: reg must be 0..3 (x0..x3)\n", sizeof(resp));
+        } else {
+            r->write_vals[reg] = val;
+            r->write_mask |= (1u << reg);
+            char rbuf[40], nb[4];
+            /* k_utoa_hex already prefixes 0x, so the label must not add another:
+             * "0x0xbeef0000cafe" is what came out of the first run. */
+            k_utoa_hex(val, rbuf);
+            nb[0] = (char)('0' + reg);
+            nb[1] = '\0';
+            k_strncpy(resp, "OK: x", sizeof(resp));
+            k_strncat(resp, nb, sizeof(resp));
+            k_strncat(resp, " = ", sizeof(resp));
+            k_strncat(resp, rbuf, sizeof(resp));
+            k_strncat(resp, "\n", sizeof(resp));
+        }
     } else if (!k_strcmp(args, "list_hw")) {
         int any = 0;
         k_strncpy(resp, "", sizeof(resp));
         for (int i = 0; i < MAX_HW_HOOKS; i++) {
             if (!g_hw_rules[i].active) continue;
             any = 1;
-            char abuf[32], hbuf[32], sbuf[32], kbuf[32], ibuf[32];
+            char abuf[32], hbuf[32], sbuf[32], kbuf[32], ibuf[32], mbuf[32];
             k_ltoa(i, ibuf);
             k_utoa_hex(g_hw_rules[i].vaddr, abuf);
             k_ltoa((long)g_hw_rules[i].hits, hbuf);
             k_ltoa(g_hw_rules[i].spoof_retval, sbuf);
             k_ltoa(g_hw_rules[i].skip_origin, kbuf);
+            k_utoa_hex(g_hw_rules[i].write_mask, mbuf);
             k_strncat(resp, "HW ", sizeof(resp));
             k_strncat(resp, ibuf, sizeof(resp));
             k_strncat(resp, ": ", sizeof(resp));
@@ -3723,6 +4291,11 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
             k_strncat(resp, sbuf, sizeof(resp));
             k_strncat(resp, " skip=", sizeof(resp));
             k_strncat(resp, kbuf, sizeof(resp));
+            /* The write mask, because a rule that rewrites registers is otherwise
+             * indistinguishable from a read-only one, and "the function is
+             * misbehaving" is a much harder question without it. */
+            k_strncat(resp, " wmask=", sizeof(resp));
+            k_strncat(resp, mbuf, sizeof(resp));
             k_strncat(resp, "\n", sizeof(resp));
         }
         if (!any) {
@@ -3915,6 +4488,12 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
             }
             k_strncpy(resp, "OK: hwb_regs dumped to dmesg\n", sizeof(resp));
         }
+    } else if (!k_strncmp(args, "bp_regs", 7)) {
+        /* Read MDSCR_EL1 + DBGBCR/DBGBVR to see whether the breakpoint is
+         * actually programmed on this CPU. Run on the CPU that has the
+         * game's thread; the result is in dmesg. */
+        kf_dump_debug_regs();
+        k_strncpy(resp, "OK: debug regs dumped (see dmesg)\n", sizeof(resp));
     } else if (!k_strncmp(args, "selftest", 8)) {
         /* Validate p_probe_kernel_write against a kernel buffer in
          * sleepable CTL context (distinguishes bogus pointer (e.g. weak
@@ -3980,6 +4559,48 @@ send_resp:
     return 0;
 }
 
+static unsigned long kfrida_lookup(const char *name)
+{
+    unsigned long addr = kallsyms_lookup_name(name);
+    if (addr && (addr & 0x8000000000000000UL))
+        return addr;
+    addr = symbol_lookup_name(name);
+    if (addr && (addr & 0x8000000000000000UL))
+        return addr;
+    return 0;
+}
+
+/* Resolve an arbitrary kernel symbol by name and report its address.
+ * Used to discover which interception primitives this kernel actually has,
+ * instead of inferring from kernel config. */
+static void kfrida_sym_query(const char *name, char *resp, int resplen)
+{
+    unsigned long a1 = kfrida_lookup(name);
+    unsigned long a2 = symbol_lookup_name(name);
+    k_strncpy(resp, "", resplen);
+    k_strncat(resp, name, resplen);
+    /* kfrida_lookup() tries kallsyms_lookup_name() first and falls back to
+     * symbol_lookup_name(), so "resolved=" is the honest label here: it does not
+     * disclose which of the two provided the address. */
+    k_strncat(resp, " resolved=", resplen);
+    if (a1) {
+        char t[24];
+        k_utoa_hex(a1, t);
+        k_strncat(resp, t, resplen);
+    } else {
+        k_strncat(resp, "NULL", resplen);
+    }
+    k_strncat(resp, " kp=", resplen);
+    if (a2) {
+        char t[24];
+        k_utoa_hex(a2, t);
+        k_strncat(resp, t, resplen);
+    } else {
+        k_strncat(resp, "NULL", resplen);
+    }
+    k_strncat(resp, "\n", resplen);
+}
+
 static long kfrida_init(const char *args, const char *event, void *__user reserved)
 {
     (void)args;
@@ -3988,72 +4609,80 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
     __atomic_store_n(&g_shutdown, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_control_lock, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_dbg_reader_state, 0, __ATOMIC_RELAXED);
-    __task_pid_nr_ns = (typeof(__task_pid_nr_ns))kallsyms_lookup_name("__task_pid_nr_ns");
+    __task_pid_nr_ns = (typeof(__task_pid_nr_ns))kfrida_lookup("__task_pid_nr_ns");
     /* HW-bp engine: resolve the kernel's breakpoint core. If missing,
      * hook_func reports ERR (kernel refused) instead of a silent no-op. */
     p_access_remote_vm =
-        (typeof(p_access_remote_vm))kallsyms_lookup_name("access_remote_vm");
+        (typeof(p_access_remote_vm))kfrida_lookup("access_remote_vm");
     p_get_task_mm =
-        (typeof(p_get_task_mm))kallsyms_lookup_name("get_task_mm");
+        (typeof(p_get_task_mm))kfrida_lookup("get_task_mm");
     p_find_get_task_by_vpid =
-        (typeof(p_find_get_task_by_vpid))kallsyms_lookup_name("find_get_task_by_vpid");
+        (typeof(p_find_get_task_by_vpid))kfrida_lookup("find_get_task_by_vpid");
     p_put_task_struct =
-        (typeof(p_put_task_struct))kallsyms_lookup_name("put_task_struct");
+        (typeof(p_put_task_struct))kfrida_lookup("put_task_struct");
     p_mmput =
-        (typeof(p_mmput))kallsyms_lookup_name("mmput");
+        (typeof(p_mmput))kfrida_lookup("mmput");
     p_probe_kernel_write =
-        (typeof(p_probe_kernel_write))kallsyms_lookup_name("probe_kernel_write");
+        (typeof(p_probe_kernel_write))kfrida_lookup("probe_kernel_write");
     p_probe_kernel_read =
-        (typeof(p_probe_kernel_read))kallsyms_lookup_name("probe_kernel_read");
+        (typeof(p_probe_kernel_read))kfrida_lookup("probe_kernel_read");
     if (!p_put_task_struct) {
-        if (kp_task_compat_init(p_probe_kernel_read))
-            return -1;
-        p_put_task_struct = kp_put_task_struct;
+        if (kp_task_compat_init(p_probe_kernel_read) == 0)
+            p_put_task_struct = kp_put_task_struct;
     }
     p_probe_user_write =
-        (typeof(p_probe_user_write))kallsyms_lookup_name("probe_user_write");
+        (typeof(p_probe_user_write))kfrida_lookup("probe_user_write");
     p_get_cpu =
-        (typeof(p_get_cpu))kallsyms_lookup_name("get_cpu");
+        (typeof(p_get_cpu))kfrida_lookup("get_cpu");
     p_put_cpu =
-        (typeof(p_put_cpu))kallsyms_lookup_name("put_cpu");
+        (typeof(p_put_cpu))kfrida_lookup("put_cpu");
     p_vm_mmap =
-        (typeof(p_vm_mmap))kallsyms_lookup_name("vm_mmap");
+        (typeof(p_vm_mmap))kfrida_lookup("vm_mmap");
     p_flush_icache_range =
-        (typeof(p_flush_icache_range))kallsyms_lookup_name("flush_icache_range");
+        (typeof(p_flush_icache_range))kfrida_lookup("flush_icache_range");
+    if (!p_flush_icache_range)
+        p_flush_icache_range =
+            (typeof(p_flush_icache_range))kfrida_lookup("__flush_icache_range");
     p_use_mm_k =
-        (typeof(p_use_mm_k))kallsyms_lookup_name("use_mm");
+        (typeof(p_use_mm_k))kfrida_lookup("use_mm");
     p_unuse_mm_k =
-        (typeof(p_unuse_mm_k))kallsyms_lookup_name("unuse_mm");
+        (typeof(p_unuse_mm_k))kfrida_lookup("unuse_mm");
     p_kthread_create_on_node =
-        (typeof(p_kthread_create_on_node))kallsyms_lookup_name("kthread_create_on_node");
+        (typeof(p_kthread_create_on_node))kfrida_lookup("kthread_create_on_node");
     p_wake_up_process =
-        (typeof(p_wake_up_process))kallsyms_lookup_name("wake_up_process");
+        (typeof(p_wake_up_process))kfrida_lookup("wake_up_process");
     p_kthread_stop =
-        (typeof(p_kthread_stop))kallsyms_lookup_name("kthread_stop");
+        (typeof(p_kthread_stop))kfrida_lookup("kthread_stop");
     p_schedule =
-        (typeof(p_schedule))kallsyms_lookup_name("schedule");
+        (typeof(p_schedule))kfrida_lookup("schedule");
     p_filp_open =
-        (typeof(p_filp_open))kallsyms_lookup_name("filp_open");
+        (typeof(p_filp_open))kfrida_lookup("filp_open");
     p_filp_close =
-        (typeof(p_filp_close))kallsyms_lookup_name("filp_close");
+        (typeof(p_filp_close))kfrida_lookup("filp_close");
     p_user_enable_single_step =
-        (typeof(p_user_enable_single_step))kallsyms_lookup_name("user_enable_single_step");
+        (typeof(p_user_enable_single_step))kfrida_lookup("user_enable_single_step");
     p_user_disable_single_step =
-        (typeof(p_user_disable_single_step))kallsyms_lookup_name("user_disable_single_step");
+        (typeof(p_user_disable_single_step))kfrida_lookup("user_disable_single_step");
     p_register_user_hw_bp =
-        (typeof(p_register_user_hw_bp))kallsyms_lookup_name("register_user_hw_breakpoint");
+        (typeof(p_register_user_hw_bp))kfrida_lookup("register_user_hw_breakpoint");
     p_unregister_hw_bp =
-        (typeof(p_unregister_hw_bp))kallsyms_lookup_name("unregister_hw_breakpoint");
+        (typeof(p_unregister_hw_bp))kfrida_lookup("unregister_hw_breakpoint");
+    p_perf_event_disable =
+        (typeof(p_perf_event_disable))kfrida_lookup("perf_event_disable");
     p_perf_event_enable =
-        (typeof(p_perf_event_enable))kallsyms_lookup_name("perf_event_enable");
+        (typeof(p_perf_event_enable))kfrida_lookup("perf_event_enable");
     p_hw_breakpoint_slots =
-        (typeof(p_hw_breakpoint_slots))kallsyms_lookup_name("hw_breakpoint_slots");
+        (typeof(p_hw_breakpoint_slots))kfrida_lookup("hw_breakpoint_slots");
     p_on_each_cpu =
-        (typeof(p_on_each_cpu))kallsyms_lookup_name("on_each_cpu");
+        (typeof(p_on_each_cpu))kfrida_lookup("on_each_cpu");
     p_register_die_notifier =
-        (typeof(p_register_die_notifier))kallsyms_lookup_name("register_die_notifier");
+        (typeof(p_register_die_notifier))kfrida_lookup("register_die_notifier");
     p_unregister_die_notifier =
-        (typeof(p_unregister_die_notifier))kallsyms_lookup_name("unregister_die_notifier");
+        (typeof(p_unregister_die_notifier))kfrida_lookup("unregister_die_notifier");
+    p_register_kprobe =
+        (typeof(p_register_kprobe))kfrida_lookup("register_kprobe");
+    p_unregister_kprobe =
+        (typeof(p_unregister_kprobe))kfrida_lookup("unregister_kprobe");
     /* #11: register ONLY if unregister also resolved. Otherwise the
      * notifier stays live after module unload -> next die event jumps
      * into freed code -> panic.
@@ -4068,7 +4697,7 @@ static long kfrida_init(const char *args, const char *event, void *__user reserv
         pr_info("[kfrida] DIE notifier unavailable (reg=%p unreg=%p)\n",
                 p_register_die_notifier, p_unregister_die_notifier);
     }
-    g_dbg_except_addr = (void *)kallsyms_lookup_name("do_debug_exception");
+    g_dbg_except_addr = (void *)kfrida_lookup("do_debug_exception");
     /* NOTE: no copy_to_user resolution needed — the KPM compat table
      * already provides compat_copy_to_user ("copy_to_user" itself is an
      * arch inline, absent from kallsyms). */

@@ -198,6 +198,21 @@ class Kpm:
         """
         return f"{value:#x}" if isinstance(value, int) else str(value)
 
+    def write(self, addr: int, reg: int, value: int) -> str:
+        """Write ONE general-purpose register at the rule's entry. x0..x3.
+
+        Unlike `skip`, the FUNCTION RUNS. The handler applies the mask before the
+        instruction at `addr` executes, so this is what the function sees -- a
+        different argument, not a different return.
+
+        The value goes out hex and MUST stay hex: the module reads it with
+        k_strtoull_hex, which has no digit clamp, while the decimal path used by
+        skip_func stops at 18 and truncates 0x1337cafe0000beef to 0x1ebfab300001317.
+        """
+        if not 0 <= reg <= 3:
+            raise ValueError(f"reg={reg}: the KPM carries x0..x3")
+        return self.send(f"write_reg {addr:#x} {reg} {self._val(value)}")
+
     def spoof(self, addr: int, value: int) -> str:
         """Record a return value for the rule at `addr`.
 

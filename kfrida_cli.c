@@ -859,6 +859,9 @@ static void print_usage(const char *prog)
     printf("                             Spoof function return value (sends spoof_func)\n");
     printf("  skip-func <hex_addr> <retval>\n");
     printf("                             Skip function body, return value (sends skip_func)\n");
+    printf("  write-reg <hex_addr> <reg 0-3> <hex_value>\n");
+    printf("                             Write one GPR at the hook's entry (sends write_reg)\n");
+    printf("                             Value is HEX: the decimal path truncates at 18 digits\n");
     printf("  list-func                  List active function/hw hooks (sends list_hw)\n");
     printf("  spoof-ret <nr> <retval>    Spoof syscall return value (e.g. anti-debug bypass)\n");
     printf("  skip-call <nr> <retval>    Skip origin syscall execution and return value\n");
@@ -1110,6 +1113,17 @@ int main(int argc, char **argv)
         }
         snprintf(ctl_cmd, sizeof(ctl_cmd), "skip_func %s %s",
                  argv[arg_offset + 1], argv[arg_offset + 2]);
+    } else if (!strcmp(cmd, "write-reg") || !strcmp(cmd, "write_reg")) {
+        /* The value is sent through unaltered. The module parses it with
+         * k_strtoull_hex, which has NO digit clamp, while the decimal path used
+         * by skip-func stops at 18 digits and silently truncates a 64-bit value
+         * to 0x1ebfab300001317. So this takes hex only, and says so. */
+        if (arg_offset + 3 >= argc) {
+            fprintf(stderr, "[-] Error: 'write-reg' requires <hex_addr> <reg 0-3> <hex_value>\n");
+            return 1;
+        }
+        snprintf(ctl_cmd, sizeof(ctl_cmd), "write_reg %s %s %s",
+                 argv[arg_offset + 1], argv[arg_offset + 2], argv[arg_offset + 3]);
     } else if (!strcmp(cmd, "list-func") || !strcmp(cmd, "list_func")) {
         snprintf(ctl_cmd, sizeof(ctl_cmd), "list_hw");
     } else if (!strcmp(cmd, "spoof-ret") || !strcmp(cmd, "spoof_ret")) {

@@ -2275,35 +2275,60 @@ def test_values_go_out_as_hex_because_the_module_clamps_decimal():
     assert "skip_func 0x7f0000001000 0x1337cafe0000beef" in k.device.cmds[-1]
 
 
-def test_write_reg_is_skip_not_spoof_because_spoof_does_not_write():
+def test_spoof_does_not_write_which_is_why_write_reg_exists():
     """Measured: with spoof_func set, oneshot still returned &g_shape unchanged.
     The KPM's spoof path records the value and leaves regs untouched
     (kfrida.c:3165); only skip_origin does regs->regs[0] = spoof_retval.
 
     Both answer 'OK', so a caller that trusted the response would believe a write
-    happened that did not.
+    happened that did not. write_reg is the command that actually writes, and it
+    does not set skip_origin.
     """
     from hooker import Hook
     h = Hook.__new__(Hook)
-    k = _kpm({"skip_func": "OK: skip origin enabled"})
+    k = _kpm({"write_reg": "OK: x0 = 0x1337cafe0000beef"})
     h._kpm = k
-    h.write_reg(0x7F0000001000, 0x1337CAFE0000BEEF)
-    assert "skip_func" in k.device.cmds[-1]
+    h.write_reg(0x7F0000001000, 0x1337CAFE0000BEEF, reg=0)
+    assert "write_reg" in k.device.cmds[-1]
+    assert "skip_func" not in k.device.cmds[-1]
     assert "spoof_func" not in k.device.cmds[-1]
 
 
-def test_write_reg_refuses_a_register_the_kpm_cannot_reach():
-    """x0 only. Saying so beats sending a command the kernel would reject."""
+def test_write_reg_covers_x0_to_x3_and_refuses_beyond():
+    """x0..x3 is what the KPM carries: write_mask is a u32 and write_vals is 4
+    entries. Every real arm64 call signature lives there. Saying so beats sending
+    a command the kernel would reject, and the message must also say why floats
+    are out -- that is a different reason, not a smaller mask."""
     from hooker import Hook
     h = Hook.__new__(Hook)
-    h._kpm = _kpm({})
-    for reg in (1, 2, 3, 30):
+    k = _kpm({"write_reg": "OK: x1 = 0xbeef0000cafe"})
+    h._kpm = k
+    for reg in (0, 1, 2, 3):
+        h.write_reg(0x7F0000001000, 0xBEEF0000CAFE, reg=reg)
+        assert "write_reg 0x7f0000001000 %d 0xbeef0000cafe" % reg in k.device.cmds[-1]
+    for reg in (4, 5, 30):
         try:
             h.write_reg(0x7F0000001000, 1, reg=reg)
             assert False, "reg=%d must be refused" % reg
         except ValueError as e:
-            assert "x0 only" in str(e)
+            assert "x0..x3" in str(e)
             assert "pt_regs" in str(e), "the reason must include why floats are out"
+
+
+def test_write_reg_is_not_skip_reg_zero_must_not_bypass_the_body():
+    """write_reg(addr, v, reg=0) leaves the FUNCTION RUNNING. Only skip_func
+    redirects pc to the caller, and conflating the two would mean an argument
+    write silently became a return-value replacement.
+
+    Measured on btshape: arm second_arg, write_reg x1, and the function ran and
+    returned the written value -- skip=0 in the module's own list_hw."""
+    from hooker import Hook
+    h = Hook.__new__(Hook)
+    k = _kpm({"write_reg": "OK: x1 = 0xbeef0000cafe"})
+    h._kpm = k
+    h.write_reg(0x7F0000001000, 0xBEEF0000CAFE, reg=1)
+    assert "write_reg" in k.device.cmds[-1]
+    assert "skip_func" not in k.device.cmds[-1]
 
 
 def test_write_reg_returns_the_response_text_rather_than_a_bool():
@@ -2311,6 +2336,6 @@ def test_write_reg_returns_the_response_text_rather_than_a_bool():
     'the module refused' and 'the write landed' indistinguishable."""
     from hooker import Hook
     h = Hook.__new__(Hook)
-    h._kpm = _kpm({"skip_func": "ERR: hw address not hooked"})
-    r = h.write_reg(0x7F0000001000, 1)
+    h._kpm = _kpm({"write_reg": "ERR: hw address not hooked"})
+    r = h.write_reg(0x7F0000001000, 1, reg=1)
     assert isinstance(r, str) and r.startswith("ERR:")
