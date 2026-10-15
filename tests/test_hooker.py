@@ -4209,3 +4209,68 @@ def test_the_response_strings_match_hook_func_so_the_commands_cannot_drift():
     assert "if (slot < 0) {" not in wr, \
         "a single negative test collapses five distinct failures into one message"
     assert "KF_ARM_BUSY" in wr, "busy needs its own arm"
+
+
+# ---------------------------------------------------------------------------
+# Interceptor.attach: the leave arm must wait for the first call, in BOTH forms
+# ---------------------------------------------------------------------------
+# The return address is captured when the function is ENTERED, so a leave armed before
+# any call always fails with "function not entered yet". The wait that avoids that was
+# keyed on the CALLBACKS, not on the leave -- so the simplest documented form,
+# `attach(addr, leave_value=X)`, skipped the wait and then failed every single time.
+# A refusal that looks like a device problem and is entirely a bug here.
+
+def test_leave_value_alone_triggers_the_wait():
+    """The bug: the guard was `on_enter is not None or on_leave is not None`, which
+    is False when only leave_value is given, so _first_hit never ran and the leave
+    armed against a function that had not been called."""
+    from hooker.intercept import Interceptor
+    ic = Interceptor.__new__(Interceptor)
+    ic.hook = _FakeHookForInterceptor()
+    ic._attached = {}
+    calls = []
+    ic._first_hit = lambda addr, on_enter, regs, wait: (
+        calls.append("wait"), {"x0": 1})[1]
+    ic.attach(0x1000, leave_value=0xCAFE)
+    assert calls == ["wait"], \
+        "leave_value alone must wait for the first call before arming the return"
+
+
+def test_an_on_enter_callback_also_triggers_the_wait():
+    from hooker.intercept import Interceptor
+    ic = Interceptor.__new__(Interceptor)
+    ic.hook = _FakeHookForInterceptor()
+    ic._attached = {}
+    calls = []
+    ic._first_hit = lambda addr, on_enter, regs, wait: (
+        calls.append("wait"), {"x0": 1})[1]
+    ic.attach(0x1000, on_enter=lambda inv: None)
+    assert calls == ["wait"]
+
+
+def test_no_leave_and_no_callback_does_not_wait():
+    """Plain observe costs nothing: nothing is armed at the return, so waiting for
+    a call that may never come would just be a slow no-op."""
+    from hooker.intercept import Interceptor
+    ic = Interceptor.__new__(Interceptor)
+    ic.hook = _FakeHookForInterceptor()
+    ic._attached = {}
+    calls = []
+    ic._first_hit = lambda addr, on_enter, regs, wait: (
+        calls.append("wait"), {"x0": 1})[1]
+    ic.attach(0x1000)
+    assert calls == [], "a read-only attach must not wait"
+
+
+def test_detach_releases_the_return_rule_not_just_the_entry_one():
+    """The return rule's address is derived by the module from captured_lr; nothing
+    on the Python side ever held it, so `unarm` cannot reach it. The pool is 8 and
+    each attach+leave pair costs two, so leaving it behind is a pool leak that
+    presents four runs later as 'remote patch failed'."""
+    import inspect
+    from hooker.intercept import Interceptor
+    src = inspect.getsource(Interceptor.detach)
+    assert "detach()" in src, "detach must use the full detach to reach the return rule"
+    assert "unarm(" not in src, "detach must not call unarm: it only reaches the entry rule"
+    assert "kpm().detach()" in src, "detach must delegate to the module's full detach"
+    assert "pool" in src.lower(), "and the doc must name the limit it runs into"

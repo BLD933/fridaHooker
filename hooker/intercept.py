@@ -133,12 +133,23 @@ class Interceptor:
         inv = Invocation(addr, {}, self.hook, self.hook.kpm(), regs)
         self._attached[addr] = inv
 
-        if on_enter is not None or on_leave is not None:
+        # The wait runs whenever a LEAVE was asked for -- not only when a callback
+        # was. The return address is captured at the function's ENTRY, so a leave
+        # armed before the first call always fails, and the guard used to be keyed
+        # on the callbacks rather than on the leave. That made the simplest form,
+        # attach(addr, leave_value=X), skip the wait entirely and then fail with
+        # "function not entered yet" every single time -- a refusal that looks
+        # like a device problem and is entirely a bug here.
+        if on_enter is not None or self._wants_leave(on_leave, leave_value):
             inv.args = self._first_hit(addr, on_enter, regs, wait_first)
 
-        if on_leave is not None or leave_value is not None:
+        if self._wants_leave(on_leave, leave_value):
             self._arm_leave(addr, on_leave, leave_value)
         return inv
+
+    @staticmethod
+    def _wants_leave(on_leave, leave_value) -> bool:
+        return on_leave is not None or leave_value is not None
 
     def _first_hit(self, addr, on_enter, regs, wait) -> dict:
         """Wait for the function to be called once, and hand the args to on_enter.
@@ -179,10 +190,20 @@ class Interceptor:
                 f"value as it happens, hook.exit_at(addr) does that through perf.")
 
     def detach(self, addr: int) -> str:
-        """Remove the rule. The return hook is removed with it -- the module clears
-        captured_lr, and the leave rule is a separate entry in list_hw."""
+        """Remove the ENTRY rule and anything armed for the return.
+
+        The return rule is a separate entry in the module's list_hw and this does NOT
+        know its address -- the module derived it from captured_lr, and nothing on
+        this side ever held it. So the only way to release it is a full detach, which
+        is why this is a `detach` and not an `unarm`.
+
+        Leaving it behind is a POOL LEAK: the pool is 8, and each attach+leave pair
+        costs two, so the fourth pair cannot arm and the module reports "remote patch
+        failed" -- naming neither the pool nor the leak. That is why `unarm` is not
+        used here even though it would be the more precise call.
+        """
         self._attached.pop(addr, None)
-        return self.hook.kpm().unarm(addr)
+        return self.hook.kpm().detach()
 
     def detach_all(self) -> list:
         return [self.detach(a) for a in self.attached()]
