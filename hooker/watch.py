@@ -166,10 +166,32 @@ class WatchResult:
     #
     # Live results never set it. Only the recorder does.
     replay: bool = False
+    # Records the kernel reported as PERF_RECORD_LOST, and the byte range a lapped ring
+    # overwrote before we read it. Both are zero on a complete run and BOTH mean the
+    # same thing to a reader: `traps` is a lower bound rather than a count. In the
+    # default non-overwritable mode a dropped record leaves no other trace, so a run
+    # that lost 40k of 41k samples is otherwise identical to one that saw a quiet
+    # target. That is why they are fields and not something buried in `raw`.
+    lost: int = 0
+    lapped: int = 0
+    # Does this device binary report losses at all? False means an older binary, which
+    # is NOT the same as "nothing was lost" -- it means the question is unanswerable.
+    reports_losses: bool = False
 
     @property
     def fired(self) -> bool:
         return self.traps > 0
+
+    @property
+    def complete(self) -> bool:
+        """Is the sample set known to be whole?
+
+        The property to branch on before treating `traps` as a count. A False here
+        means the number is a floor, and a rate computed from it is a floor too --
+        which is the direction that produces a confident wrong answer, because a
+        truncated sample set looks like a slower function.
+        """
+        return self.lost == 0 and self.lapped == 0
 
     def __bool__(self):
         return self.fired
@@ -244,6 +266,20 @@ class WatchResult:
 
         if not self.frames and self.fired:
             bad.append("traps were counted but no frames came back")
+
+        # Incompleteness is a reason not to believe the COUNT, and it is listed with the
+        # rest rather than left for the caller to notice. A dropped record leaves no
+        # other trace, so this is the only place the loss can surface -- and a caller
+        # that never looks at `lost` would otherwise compute a rate from a lower bound,
+        # which reads as a slower function and is the direction that produces a
+        # confident wrong answer.
+        if self.lost:
+            bad.append(f"the kernel dropped {self.lost} record(s) (PERF_RECORD_LOST), so "
+                       f"traps={self.traps} is a lower bound rather than a count")
+        if self.lapped:
+            bad.append(f"the ring lapped: the producer overwrote {self.lapped} byte(s) "
+                       f"before this read, so records between the old tail and the new "
+                       f"head are gone and traps={self.traps} is a lower bound")
 
         return bad
 
@@ -580,6 +616,33 @@ class Watch:
                 res.traps = int(out.split("traps=")[1].split()[0])
             except (IndexError, ValueError):
                 res.traps = -1
+
+        # lost= / lapped= are how the device says its sample set is INCOMPLETE.
+        #
+        # The device counts PERF_RECORD_LOST and the range a lapped ring overwrote,
+        # because in the default non-overwritable mode a dropped record leaves no
+        # other trace: the run that lost 40k of 41k samples is otherwise identical to
+        # one that saw a quiet target. That makes `traps` a lower bound rather than a
+        # count, and a caller that reads traps without this has no way to know.
+        #
+        # Defaults are 0, not None, and that is the point: 0 means "nothing was lost",
+        # which is the ordinary case and needs no interpretation. A device that does
+        # not report the field at all also reads 0, which is a small lie in the
+        # other direction -- an older binary, not a lossy one. `reports_losses`
+        # distinguishes them, and `complete` is the one a caller should branch on.
+        res.lost = 0
+        res.lapped = 0
+        res.reports_losses = False
+        if "lost=" in out:
+            m = re.search(r"\blost=(\d+)", out)
+            if m:
+                res.lost = int(m.group(1))
+                res.reports_losses = True
+        if "lapped=" in out:
+            m = re.search(r"\blapped=(\d+)", out)
+            if m:
+                res.lapped = int(m.group(1))
+                res.reports_losses = True
 
         for line in out.splitlines():
             if "ip=" not in line:

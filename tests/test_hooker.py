@@ -3452,3 +3452,110 @@ def test_the_two_map_fixtures_do_not_collide():
     assert "MAPS" in g
     assert "IS_MAPPED_MAPS" in g
     assert "ENGINE_MAPS" in g
+
+
+# ---------------------------------------------------------------------------
+# A count that is quietly a lower bound
+# ---------------------------------------------------------------------------
+# The kernel drops records when userspace falls behind, and in the default
+# non-overwritable mode it drops them SILENTLY. A ring that lapped loses its unread
+# range the same way. Neither leaves any other trace, so a run that lost 40k of 41k
+# samples is otherwise identical to one that saw a quiet target -- and the hit count is
+# the number this project decides questions with.
+#
+# So the device counts both, prints them, and they are parsed into fields. This is the
+# test of that last step: without it the fix exists in C and stops at the boundary.
+
+def _lossy(out):
+    from hooker import Watch
+    from tests.test_hooker import _dev_w
+    return _dev_w(out)
+
+
+def test_lost_and_lapped_are_parsed_from_the_summary_line():
+    from hooker import Watch
+    out = ("tid=1 addr=0x500 slots=1 (mask=0x1)\n"
+           "slot order: x0\n"
+           "  ip=0x500 x0=0x11\n"
+           "traps=1 shown=1 head=64 tail=0 lost=40000 lapped=128\n")
+    d = FakeDevice()
+    d.sh_out = out
+    r = Watch(d).trap(1, 0x500, regs=["x0"], secs=2)
+    assert r.lost == 40000
+    assert r.lapped == 128
+    assert r.reports_losses is True
+
+
+def test_complete_is_false_when_anything_was_lost():
+    from hooker import Watch
+    out = ("tid=1 addr=0x500 slots=1 (mask=0x1)\n"
+           "slot order: x0\n"
+           "  ip=0x500 x0=0x11\n"
+           "traps=1 shown=1 head=64 tail=0 lost=7 lapped=0\n")
+    d = FakeDevice()
+    d.sh_out = out
+    r = Watch(d).trap(1, 0x500, regs=["x0"], secs=2)
+    assert r.complete is False, "a lossy run must not read as complete"
+
+
+def test_a_clean_run_is_complete():
+    from hooker import Watch
+    out = ("tid=1 addr=0x500 slots=1 (mask=0x1)\n"
+           "slot order: x0\n"
+           "  ip=0x500 x0=0x11\n"
+           "traps=1 shown=1 head=64 tail=0 lost=0 lapped=0\n")
+    d = FakeDevice()
+    d.sh_out = out
+    r = Watch(d).trap(1, 0x500, regs=["x0"], secs=2)
+    assert r.complete is True
+    assert r.lost == 0 and r.lapped == 0
+
+
+def test_loss_is_reported_by_valid_not_left_for_the_caller_to_notice():
+    """valid() is where every other "do not believe this" lives. A caller already
+    calls it, so a lossy run is caught by the same call that catches a bad frame."""
+    from hooker import Watch
+    out = ("tid=1 addr=0x500 slots=1 (mask=0x1)\n"
+           "slot order: x0\n"
+           "  ip=0x500 x0=0x11\n"
+           "traps=1 shown=1 head=64 tail=0 lost=40000 lapped=0\n")
+    d = FakeDevice()
+    d.sh_out = out
+    r = Watch(d).trap(1, 0x500, regs=["x0"], secs=2)
+    bad = r.valid()
+    assert any("PERF_RECORD_LOST" in b for b in bad), bad
+    assert any("lower bound" in b for b in bad), bad
+
+
+def test_a_lapped_ring_is_reported_separately_from_a_dropped_record():
+    """Different mechanism, different evidence. A reader needs to know which
+    happened: one means userspace fell behind, the other means it fell behind by
+    more than the whole ring."""
+    from hooker import Watch
+    out = ("tid=1 addr=0x500 slots=1 (mask=0x1)\n"
+           "slot order: x0\n"
+           "  ip=0x500 x0=0x11\n"
+           "traps=1 shown=1 head=64 tail=0 lost=0 lapped=32768\n")
+    d = FakeDevice()
+    d.sh_out = out
+    r = Watch(d).trap(1, 0x500, regs=["x0"], secs=2)
+    bad = r.valid()
+    assert any("lapped" in b for b in bad), bad
+    assert not any("PERF_RECORD_LOST" in b for b in bad)
+
+
+def test_an_older_binary_that_reports_nothing_is_not_read_as_lossless():
+    """No `lost=` in the output means the QUESTION is unanswerable, not that the
+    answer is zero. reports_losses distinguishes those, and is False for the older
+    binary so a caller can decide what an absent field means to it."""
+    from hooker import Watch
+    out = ("tid=1 addr=0x500 slots=1 (mask=0x1)\n"
+           "slot order: x0\n"
+           "  ip=0x500 x0=0x11\n"
+           "traps=1 shown=1 head=64 tail=0\n")
+    d = FakeDevice()
+    d.sh_out = out
+    r = Watch(d).trap(1, 0x500, regs=["x0"], secs=2)
+    assert r.lost == 0 and r.lapped == 0
+    assert r.reports_losses is False, "absent is not the same as zero"
+    assert r.complete is True, "complete means no loss, which an old binary cannot refute"
