@@ -1641,6 +1641,11 @@ static void hw_rule_init(int i, uint64_t paddr, uint64_t qaddr, int nargs,
      * existing slot when the same address is armed again, so without this a second
      * hook of one function would inherit the first one's register writes. */
     r->write_mask = 0;
+    /* The values too, not just the mask. A slot is REUSED, and the CTL0 path sets the
+     * value before the mask, so a stale value is harmless until the moment a new
+     * write_reg sets that mask bit -- and then it is briefly the previous rule's
+     * number. Zeroing here means a reused slot starts with nothing to leak. */
+    for (int i = 0; i < 4; i++) r->write_vals[i] = 0;
 }
 
 /* Publish: the single transition reserved -> live. */
@@ -4244,18 +4249,28 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
         uint64_t vaddr = k_strtoull_hex(p);
         while (*p && *p != ' ') p++;
         if (*p == ' ') p++;
-        int reg = (int)k_parse_num(p);
+        /* Parse into a LONG and range-check BEFORE narrowing. `(int)k_parse_num(...)`
+         * truncated first, so `write_reg <addr> 4294967296 <val>` -- 2^32 -- became
+         * reg 0 and wrote x0, which is the register a caller was trying NOT to touch.
+         * A register index that is out of range has to be refused, not aliased onto a
+         * valid one. */
+        long regl = k_parse_num(p);
         while (*p && *p != ' ') p++;
         if (*p == ' ') p++;
         uint64_t val = k_strtoull_hex(p);      /* hex only: see the 18-digit clamp */
         struct hw_rule *r = hw_find_rule(vaddr);
         if (!r) {
             k_strncpy(resp, "ERR: hw address not hooked\n", sizeof(resp));
-        } else if (reg < 0 || reg > 3) {
+        } else if (regl < 0 || regl > 3) {
             k_strncpy(resp, "ERR: reg must be 0..3 (x0..x3)\n", sizeof(resp));
         } else {
+            int reg = (int)regl;
+            /* VALUE FIRST, THEN MASK. The hit path tests the mask bit and only then
+             * reads the value, so setting the mask first would leave a window where
+             * the bit is set and the value is still the previous rule's -- a slot is
+             * reused, so that value belongs to a different function. */
             r->write_vals[reg] = val;
-            r->write_mask |= (1u << reg);
+            __atomic_or_fetch(&r->write_mask, 1u << reg, __ATOMIC_RELEASE);
             char rbuf[40], nb[4];
             /* k_utoa_hex already prefixes 0x, so the label must not add another:
              * "0x0xbeef0000cafe" is what came out of the first run. */

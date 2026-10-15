@@ -733,10 +733,22 @@ static void arm_and_read_exit(int memfd, uint64_t fp, uint64_t lr, int skip,
 		for (off = rtail; off < rhead; ) {
 			unsigned rt, rs;
 
+			/* The record HEADER needs 8 bytes and the widest body read below is
+			 * the LOST record's 24. `off < rhead` is not enough: rhead is
+			 * clamped to dsize above, so a record starting a few bytes before
+			 * the end of the ring passes that test and the body read runs
+			 * past the ring into whatever follows the mapping.
+			 *
+			 * A record that does not fit whole is not a record -- the kernel
+			 * will not have written one there -- so stopping is correct, and
+			 * stopping is also the only thing that is safe. */
+			if (off + 24 > dsize) break;
+
 			memcpy(&rt, em + doff + off, 4);
 			memcpy(&rs, em + doff + off + 6, 2);
 			rs &= 0xffff;
 			if (rs < 24 || rs > 4096) break;
+			if (off + rs > dsize) break;      /* the record runs off the end */
 			if (rt == REC_LOST) {
 				/* The kernel dropped records and said so. Counted here
 				 * because in the default mode it is the ONLY signal that
@@ -1004,9 +1016,28 @@ int main(int argc, char **argv)
 		rmb();
 		tail = H(m, OFF_TAIL);
 		if (head == tail) { printf("."); fflush(stdout); continue; }
-		if (head - tail > dsize) {
-			g_lapped += head - tail - dsize;
-			tail = head - dsize;   /* the rest is gone; counted above */
+		/* head < tail is NORMAL after a wrap: data_head counts up forever and
+		 * data_tail is where the consumer got to, so the consumer can be behind
+		 * across the wrap point. `head - tail` on unsigned values is then a huge
+		 * number, which would make both the lap count nonsense and
+		 * `tail = head - dsize` put the tail outside the ring entirely. The span
+		 * is computed with the wrap already accounted for, and the head is taken
+		 * modulo the ring size because the data area is a ring, not a line. */
+		{
+			uint64_t span = (head > tail) ? (head - tail)
+			                              : (head + dsize - tail);
+			if (span > dsize) {
+				g_lapped += span - dsize;
+				tail = (head > dsize) ? (head - dsize) : 0;
+			}
+			head %= dsize;
+			if (tail > head) {
+				/* Live range straddles the wrap; the single-pass loop below cannot
+				 * express that, so the gap is reported rather than read from the
+				 * wrong place. */
+				g_lapped += (dsize - tail) + head;
+				tail = head;
+			}
 		}
 
 		p = (unsigned long)(doff + tail);
