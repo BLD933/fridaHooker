@@ -272,6 +272,12 @@ class Kpm:
 
         Value goes out hex, for the same reason as `write`: the module's decimal path
         clamps at 18 digits and truncates a 64-bit value while still answering OK.
+
+        THIS TOUCHES THE TARGET'S .text TWICE, not once: once to plant the entry BRK
+        and once for the return BRK it arms here. The perf path -- what every READ
+        does -- does not, because it programs the debug registers. Reading is
+        stealthy; writing is not, and a caller reasoning about an integrity scanner
+        needs to know which one it is doing.
         """
         return self.send(f"write_ret {addr:#x} {self._val(value)}")
 
@@ -281,6 +287,13 @@ class Kpm:
         Unlike `skip`, the FUNCTION RUNS. The handler applies the mask before the
         instruction at `addr` executes, so this is what the function sees -- a
         different argument, not a different return.
+
+        THIS TOUCHES THE TARGET'S .text. The KPM's BRK+XOL engine plants a 4-byte
+        BRK at the patch site with access_remote_vm(FOLL_WRITE|FOLL_FORCE) and
+        restores it on unhook, read back and verified each time. The perf path --
+        what every READ here uses -- does not, because it programs the debug
+        registers. So reading is stealthy and writing is not, and a caller reasoning
+        about an integrity scanner needs to know which one it is doing.
 
         The value goes out hex and MUST stay hex: the module reads it with
         k_strtoull_hex, which has no digit clamp, while the decimal path used by

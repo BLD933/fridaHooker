@@ -1,8 +1,28 @@
-# onEnter / onLeave without writing .text
+# onEnter / onLeave
 
-Frida's shape, over arm64 hardware breakpoints. Everything here is a BRK planted by the
-KPM through the XOL mechanism, which makes it invisible to an integrity scan — nothing
-else is written to the target's code.
+Frida's shape, over arm64 hardware breakpoints. Both halves are here; read the table
+above first for which of them touches the target's code.
+
+**Read the `.text` note first — it is the one thing here that is not what it looks
+like.**
+
+| mechanism | writes the target's `.text`? | used by |
+|---|---|---|
+| perf breakpoint (`rdwatch`, `rdbt`, `hook_hw`) | **no** — programs the arm64 debug registers | reading, on both sides |
+| BRK + XOL (`hook_func`, `write_reg`, `write_ret`, `skip_func`) | **yes** — plants a 4-byte `BRK` with `access_remote_vm(KF_FOLL_WRITE\|KF_FOLL_FORCE)` | every WRITE |
+
+So the writes here are not free of the integrity surface the perf path avoids. The BRK
+is restored on the unhook path and every write is read back and verified, but a scanner
+that reads the code at that instant sees a `BRK`, not the original instruction. Nothing
+in this file claims otherwise, and neither should a caller: `write_ret` is a
+**kernel-side** write, and the honest description of the whole write surface is "needs
+root, needs a kernel module, and briefly replaces four bytes of code".
+
+If the target is checked hard enough to notice, use the perf path and accept that
+writing is then impossible — `struct pt_regs` is the only handle, and userspace perf has
+no way to write through it.
+
+## The surface
 
 | | read | write |
 |---|---|---|

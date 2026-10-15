@@ -1,20 +1,33 @@
 """Frida's Interceptor shape, on hardware breakpoints.
 
-    hook.interceptor.attach(oneshot, on_enter=on_e, on_leave=on_l)
+    hook.interceptor.attach(oneshot, on_enter=on_e, leave_value=0xCAFE)
     hook.interceptor.detach(oneshot)
 
-is the shape people reach for, and the parts map onto mechanisms that already exist:
+READING never touches the target's code: `perf_event_open` with a breakpoint programs
+the arm64 debug registers, so nothing is written to `.text` and no signal reaches
+userspace. That is the whole reason rdwatch gets 1.3M hits inside a game that kills
+processes for a BRK in its code.
+
+WRITING does. Every write here goes through the KPM's BRK+XOL engine, which plants a
+4-byte BRK at the patch site with access_remote_vm(FOLL_WRITE|FOLL_FORCE) and restores
+it on unhook, read back and verified each time. That is not invisible to an integrity
+scanner the way a debug register is -- it is invisible only while the hook is not
+planted. If the target is checked hard enough to notice, writing is not available at
+all: `struct pt_regs` is the only handle on a target's registers, and userspace perf
+has no path that writes through it.
+
+So the honest summary is: read freely and stealthily; write with root and a kernel
+module, accepting four bytes of code are briefly not the original.
 
     onEnter(args)    a BRK at the entry, BEFORE the first instruction. x0-x3 are the
-                     arguments; `this.args` reads them, `this.retval` assigned in
-                     onLeave is the return value. Writing a register HERE
-                     (`this.set_arg(1, ptr)`) changes what the function sees.
+                     arguments. Writing a register HERE (`set_arg`) changes what the
+                     function sees.
 
     onLeave(retval)  a SECOND BRK at the address the caller resumes at, which the
                      module stamps as `captured_lr` on every hit. The function body
                      runs to completion first; the trap fires as control returns to
                      the caller, and whatever x0 holds at that moment is the return
-                     value.
+                     value. `set_retval` arms it with a constant.
 
 WHAT IS ACTUALLY AVAILABLE, because the shape invites assumptions the hardware does
 not support:

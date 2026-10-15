@@ -4027,3 +4027,59 @@ def test_the_documented_limits_are_still_the_documented_limits():
     assert "pt_regs" in doc, "the float-register limit must be stated"
     assert "not stop" in doc or "does not stop" in doc, \
         "the callback-is-not-synchronous fact must be stated"
+
+
+# ---------------------------------------------------------------------------
+# Reading does not touch .text. WRITING DOES. The docs must not blur that.
+# ---------------------------------------------------------------------------
+# The zero-.text property belongs to the PERF path: perf_event_open with
+# PERF_TYPE_BREAKPOINT programs the arm64 debug registers, so nothing is written to
+# code. rdwatch gets 1.3M hits inside a game that kills processes for a BRK in its
+# code, which is the evidence.
+#
+# Every WRITE goes through the KPM's BRK+XOL engine, which plants a 4-byte BRK at the
+# patch site with access_remote_vm(KF_FOLL_WRITE|KF_FOLL_FORCE) and restores it on
+# unhook, read back and verified each time. That is invisible to an integrity scanner
+# only while the hook is not planted.
+#
+# A doc that says "write registers without touching .text" is the failure this pins.
+
+def test_the_module_writes_brk_into_the_target():
+    """The fact the whole distinction rests on, checked against the source rather
+    than against a comment about the source."""
+    import os
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "kfrida.c")
+    src = open(path).read()
+    # The plant writes the patch site with FOLL_WRITE|FOLL_FORCE.
+    assert "KF_FOLL_FORCE" in src, "the BRK plant is expected to force a write"
+    assert "FOLL_WRITE" in src
+    # and it targets a vaddr, which is the hook site in the target's code
+    assert "w->vaddr" in src, "the plant writes at the hook address"
+
+
+def test_the_docs_do_not_claim_writes_avoid_text():
+    """The claim under test. If someone writes "no .text writes" next to a WRITE
+    method again, this fails."""
+    import inspect
+    from hooker import intercept
+    doc = inspect.getdoc(intercept)
+    assert "WRITING does" in doc, "the interceptor doc must say writing touches .text"
+    assert "perf" in doc.lower(), "and must say which path does not"
+    # The false claim, if it ever comes back.
+    assert "without touching" not in doc.lower() or "reading never touches" in doc.lower()
+
+
+def test_reading_and_writing_are_documented_as_different_mechanisms():
+    import os
+    md = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "ONLEAVE.md")).read()
+    assert "writes the target" in md.lower(), "the table must carry the distinction"
+    assert "perf" in md.lower()
+    # And the two WRITE methods must each say they touch .text, by name. A reader who
+    # lands on Kpm.write's docstring has no other way to learn it.
+    from hooker.kpm import Kpm
+    for name in ("write", "write_ret"):
+        d = (getattr(Kpm, name).__doc__ or "").lower()
+        assert ".text" in d, f"Kpm.{name} must say whether it touches .text"
+        assert "brk" in d, f"Kpm.{name} must name the mechanism that does"
