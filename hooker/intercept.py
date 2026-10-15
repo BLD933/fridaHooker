@@ -123,6 +123,18 @@ class Interceptor:
         The return hook is armed AFTER the first call is observed, because the return
         address does not exist until the function has been entered. That is a real
         ordering constraint and it is why `wait_first` is not zero.
+
+        !!!! ATTACH BLOCKS ON A GATED TARGET. The wait for the first call is correct
+        for a function that is already running and a DEADLOCK for one that is
+        parked behind a gate: the call can only happen after the release, and the
+        release is waiting for attach() to return. The symptom is
+        `ERR: function not entered yet`, which names neither the deadlock nor the
+        gate, and the obvious response -- a longer wait_first -- does not help.
+
+        So: if the target is gated (btshape, or anything behind a FIFO or a
+        breakpoint of its own), release it FIRST and call attach() from another
+        thread, or the target from a thread that does not wait for the call. See
+        onleave_check.py for the working shape.
         """
         spec = self.hook._spec(addr)
         r = self.hook.arm_kpm(addr)

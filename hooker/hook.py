@@ -457,8 +457,41 @@ class Hook:
         Address resolution is the CLI's job: it reads /proc/<pid>/maps for the base
         and walks the on-device ELF for the symbol, so `addr` may be a plain integer
         or one of the CLI's own spec forms via `spec=` below.
+
+        IT ATTACHES FIRST, and that is the part that is not optional. The module
+        cannot arm anything until it has been told which process: hw_arm_at returns
+        -2 at the top when g_target_tgid is 0, and the module reports that as
+
+            ERR: kernel refused hw breakpoint (remote patch failed)
+
+        which is a HARDWARE sentence for "you never told me what to hook". Every
+        script that worked called kpm.attach() by hand before arming; anything that
+        did not got this, on a pool with six free slots. Attaching here rather
+        than leaving it to the caller is the fix, because the requirement is
+        unconditional -- it is not a special case of Interceptor.
+
+        It arms on self.tid when set, else self.pid. `pid` is a package lookup
+        (`pidof <package>`), so a Hook pointed at something that is not an
+        installed package -- btshape, any test target -- resolves to nothing.
+        `tid` is what every read path here already requires, so this makes the
+        write path agree with the read path.
         """
-        return self.kpm().arm(int(self.pid), self._spec(addr), nargs)
+        target = self.tid if self.tid else self.pid
+        if not target:
+            raise RuntimeError(
+                "arm_kpm needs a target: set hook.tid, or construct the Hook for a "
+                "running package so hook.pid resolves.")
+
+        # The module must be told WHICH PROCESS before it can arm anything: hw_arm_at
+        # returns -2 at the top when g_target_tgid is 0, and the module reports that
+        # as "kernel refused hw breakpoint (remote patch failed)" -- a hardware
+        # sentence for "you never told me what to hook". Attaching here rather than
+        # leaving it to the caller is the fix: every script that worked called
+        # kpm.attach() by hand first, and anything that did not got the same opaque
+        # refusal.
+        kpm = self.kpm()
+        kpm.attach(int(target))
+        return kpm.arm(int(target), self._spec(addr), nargs)
 
     def _spec(self, addr) -> str:
         """An address as the CLI wants it: `0x...` for an int, verbatim for a spec."""

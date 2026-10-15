@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -109,6 +110,11 @@ print("  " + kpm.list_hooks().strip().replace("\n", "\n  "))
 # ---------------------------------------------------------------- and again
 print("\n=== a second call: the body runs, the caller gets our value ===")
 # oneshot is one-shot, so restart and let it be called again under the leave rule.
+# cleanup() BEFORE the kill, not after: the rules belong to the module and outlive the
+# process they were armed on, so a bare pkill leaves two of them live. Three phases do
+# that and the fourth attach then fails with "remote patch failed" -- which names
+# neither the pool nor the leak, and reads as a hardware problem.
+cleanup()
 sh("pkill -9 -f btshape")
 time.sleep(1)
 pid2, shape2, entry2 = start()
@@ -128,6 +134,7 @@ check("write_ret arms once the address is known", kpm.ok(r), r.strip())
 # Second call: run_exit has parked, so re-enter through another process is needed.
 # btshape's oneshot is called once, so use the Interceptor path instead, which
 # waits for the call and arms in the right order.
+cleanup()   # same reason as above: rules outlive the process they were armed on
 sh("pkill -9 -f btshape")
 time.sleep(1)
 pid3, shape3, entry3 = start()
@@ -141,9 +148,31 @@ def on_enter(inv):
 
 
 print("\n=== Interceptor.attach, the Frida shape ===")
-inv = ic.attach(entry3, on_enter=on_enter, leave_value=SENTINEL)
+# Release the gate BEFORE attaching, and attach in a thread.
+#
+# attach() waits for the function to be called once, because the return address is
+# captured at its entry -- that wait is correct for a live target and a DEADLOCK for
+# a gated one, where the call can only happen after the release that is itself waiting
+# on attach() to return. Read the other way round the wait sees nothing and the
+# refusal is "function not entered yet", which names neither the deadlock nor the gate.
+box = {}
+
+
+def _attach():
+    try:
+        box["inv"] = ic.attach(entry3, on_enter=on_enter, leave_value=SENTINEL)
+    except Exception as e:
+        box["err"] = e
+
+
+t = threading.Thread(target=_attach)
+t.start()
 time.sleep(1.0)
-sh(f"echo go > {FIFO}")
+sh(f"echo go > {FIFO}")          # now the call can happen
+t.join(90)
+if "err" in box:
+    raise SystemExit(f"\nattach failed: {box['err']}\n")
+inv = box["inv"]
 time.sleep(3.0)
 
 out = sh("cat /data/local/tmp/bte.out")
