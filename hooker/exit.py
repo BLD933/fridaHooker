@@ -54,7 +54,7 @@ class ExitHook:
         self.regions = regions
 
     def capture(self, tid, entry, regs=None, secs=12, n_want=1, depth=8,
-                struct=None, delay=0.35, skip=0, want_exit=True) -> dict:
+                struct=None, delay=0.0, skip=0, want_exit=True) -> dict:
         """onEnter and onLeave in one call.
 
         Returns a dict with:
@@ -68,6 +68,12 @@ class ExitHook:
         `delay` applies only to the HOST path. With want_exit=True (the default) the
         second arming happens device-side, inside the trap window, and `delay` is
         ignored -- there is no host round trip left to delay.
+
+        It defaults to 0.0 rather than 0.35 because the window it competes with is
+        about 1.5 ms on a 700 Hz function. Any delay worth having is a rounding error
+        against that, and a default of 0.35 guaranteed a miss on every hot function --
+        which reads as "this mechanism does not work" rather than "this default is
+        wrong". Zero at least gives the host path a chance on a slow caller.
         """
         out = {"enter": {}, "ret": None, "exit_addr": 0, "missed": False,
                "why": "", "decoded": None, "frames": [], "skipped": skip}

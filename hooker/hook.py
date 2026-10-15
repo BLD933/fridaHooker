@@ -439,7 +439,7 @@ class Hook:
         return f"{addr:#x}" if isinstance(addr, int) else str(addr)
 
     def exit_at(self, addr: int, regs=None, secs: int = 12, depth: int = 8,
-                struct=None, delay: float = 0.35, regions=None,
+                struct=None, delay: float = 0.0, regions=None,
                 skip: int = 0, want_exit: bool = True) -> dict:
         """Capture a function's entry AND its return value, in one call.
 
