@@ -126,21 +126,74 @@ class Memory:
     def write_pair(self, addr: int, a: float, b: float, pid=None) -> None:
         self.write_struct(addr, "<dd", a, b, pid=pid)
 
-    def read_pointer_array(self, array: int, limit: int = 64, pid=None) -> list:
-        """Walk an array of 8-byte pointers until one leaves the heap or `limit` is hit.
+    def read_pointer_array(self, array: int, limit: int = 64, stride: int = 8,
+                           pid=None) -> list:
+        """Walk an array of pointers until one leaves the heap or `limit` is hit.
 
-        The array is 8 bytes per slot. Reading a whole struct's worth of bytes and
-        unpacking every qword instead -- which is what an early version did -- walks 48
-        slots to find 16 balls and discards the rest only because they fail the caller's
-        validator, so the count became a side effect of the filter rather than a fact.
+        The array is 8 bytes per slot: the game's ball fetch is `ldr x26, [x8, x27, lsl #3]`,
+        so each slot holds ONE pointer and the array is NOT BALL_SIZE long. Reading a
+        whole struct's worth of bytes and unpacking every qword instead -- which is what
+        an early version did -- walks 48 slots to find 16 balls and discards the rest only
+        because they fail the caller's validator, so the count became a side effect of the
+        filter rather than a fact.
+
+        stride defaults to 8 and exists so an array of something other than pointers is
+        expressible without a second walk. It does not change the stop condition: the walk
+        ends at the first slot that is not a plausible pointer, which is what an
+        unknown-length array needs.
+
+        Stops on the first unreadable slot, so a hole ends the array rather than being
+        stepped over -- the caller wants a contiguous run, and silently skipping gaps
+        would produce pointers that were never adjacent.
         """
         out = []
         for i in range(limit):
-            p = self.read_ptr(array + i * 8, pid)
+            p = self.read_ptr(array + i * stride, pid)
             if p is None:
                 break
             out.append(p)
         return out
+
+    def read_float64_array(self, addr: int, n: int, pid=None) -> list:
+        """n consecutive doubles at `addr`. For a struct's position/velocity block.
+
+        ONE read for the whole span, not n reads. Every read is an adb round trip costing
+        ~150 ms here, so the loop version of this costs n times that; the ball struct's
+        position and velocity are four doubles and would pay four round trips to read
+        eight bytes.
+
+        Returns exactly n elements. A short or missing read yields None for every slot
+        rather than a short list, so the caller can index by field offset and get None for
+        the fields it does not have instead of an IndexError on the first gap.
+        """
+        return self._typed_array(addr, n, 8, "<d", pid)
+
+    def read_int32_array(self, addr: int, n: int, pid=None) -> list:
+        """n consecutive int32s at `addr`. For a struct's state/id tail.
+
+        One read for the whole span, and exactly n elements back, with None for anything
+        unreadable. Same contract as read_float64_array.
+        """
+        return self._typed_array(addr, n, 4, "<i", pid)
+
+    def _typed_array(self, addr: int, n: int, width: int, fmt: str, pid=None) -> list:
+        """Read n fixed-width values in ONE call, unpacking locally.
+
+        The single read is the entire point. Unpacking happens here rather than on the
+        device because the round trip, not the decode, is the cost: n reads for n values
+        is n round trips, and these are called inside loops over 16 balls.
+
+        Returns a list of exactly n elements, None where the span could not be read in
+        full. A PARTIAL span is treated as no span: reading 16 of 32 bytes and reporting
+        the first 16 values would hand back a struct that looks complete and is not.
+        """
+        if n <= 0:
+            return []
+        blob = self.read(addr, n * width, pid)
+        if blob is None or len(blob) < n * width:
+            return [None] * n
+        one = struct.calcsize(fmt)
+        return [struct.unpack_from(fmt, blob, i * width)[0] for i in range(n)]
 
     def save(self, addrs, size: int, pid=None) -> dict:
         """Snapshot raw bytes at each address, for restore."""

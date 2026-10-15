@@ -34,9 +34,10 @@ reimplemented here.
 """
 from .device import Device
 from .gate import Gate
-from .hook import Hook
+from .hook import Hook, StaleAddressError
 from .memory import Memory
 from .method import Method, Observation, Violation
+from .recorder import capture_live, replay, replay_multi
 from .watch import Watch, WatchResult, mask_for, POOL_SIZE
 from .symbols import SymbolTable
 from .modules import ModuleMap
@@ -47,8 +48,9 @@ from .kpm import Kpm, KpmError
 
 __all__ = [
     "Hook", "Device", "Memory", "Watch", "WatchResult", "Gate", "mask_for",
-    "Method", "Observation", "Violation", "POOL_SIZE", "SymbolTable", "ModuleMap",
-    "RegionMap", "save_capture", "load_capture",
+    "Method", "Observation", "Violation", "POOL_SIZE", "StaleAddressError",
+    "capture_live", "replay", "replay_multi",
+    "SymbolTable", "ModuleMap", "RegionMap", "save_capture", "load_capture",
     "Resolver", "LibSymbols", "resolver",
     "Kpm", "KpmError",
 ]

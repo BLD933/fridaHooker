@@ -273,6 +273,131 @@ class Device:
                 got[int(p[1], 16)] = int(p[3])
         return got
 
+    def is_mapped(self, pid, addr: int, need: str = "") -> bool:
+        """Is `addr` inside a current mapping of `pid`, optionally with given access?
+
+        The distinction this exists for: a breakpoint on an address outside every
+        mapping reads traps=0, exactly like a breakpoint on code that simply never ran.
+        Those are opposite findings, and reading the first as the second has produced
+        confident wrong conclusions about the game four times in this project. One
+        `cat /proc/<pid>/maps` settles which one happened.
+
+        need, when given, is a permission the mapping must carry -- "r", "w" or "x".
+        This is not a nicety. A stale address measured against the LIVE map lands inside
+        some region remarkably often: on this game an address 512 MB below the engine
+        base reports mapped, inside a `---p` guard region. Answering "mapped" for that
+        restores the very ambiguity the check exists to remove, and does so with
+        confidence. An execute breakpoint must therefore ask for "x", and a stale address
+        falling in a guard or data page then correctly reports unmapped -- which is the
+        answer that points at the real problem.
+
+        False also covers "the process is gone", which is the honest answer then: there
+        is no mapping table to consult and the caller needs a relaunch either way.
+        """
+        maps = self.sh(f"cat /proc/{pid}/maps")
+        if not maps:
+            return False
+        # The range is the FIRST FIELD, and it is glued to the permission flags with no
+        # space: "788ec8a000-7892f7c000 r-xp ...". Splitting on whitespace and taking
+        # field[0] is right, but splitting the range itself must use '-', and splitting
+        # the LINE on '-' first is wrong -- the path column can contain '-' too, and
+        # every other row (a deleted library mapping, say) ends in one.
+        for line in maps.splitlines():
+            parts = line.split()
+            if not parts or "-" not in parts[0]:
+                continue
+            lo, _, hi = parts[0].partition("-")
+            try:
+                lo_i, hi_i = int(lo, 16), int(hi, 16)
+            except ValueError:
+                continue
+            if lo_i <= addr < hi_i:
+                if need:
+                    perms = parts[1] if len(parts) > 1 else "---"
+                    if need not in perms:
+                        return False    # inside a region, but not one with that access
+                return True
+        return False
+
+    def nearest_mapping(self, pid, addr: int):
+        """The mapping whose range is closest to `addr`, as (lo, hi, perms) or None.
+
+        For the message a stale address deserves. "0x... is not mapped" leaves the reader
+        guessing how far off they are; naming the mapping they were probably aiming near
+        turns it into an actionable diff -- an address 4 KB below a real one is a stale
+        base, whereas one in a different library is a wrong library.
+        """
+        maps = self.sh(f"cat /proc/{pid}/maps")
+        best = None
+        for line in maps.splitlines():
+            parts = line.split()
+            if not parts or "-" not in parts[0]:
+                continue
+            lo_s, _, hi_s = parts[0].partition("-")
+            try:
+                lo_i, hi_i = int(lo_s, 16), int(hi_s, 16)
+            except ValueError:
+                continue
+            if lo_i <= addr < hi_i:
+                return (lo_i, hi_i, parts[1] if len(parts) > 1 else "?")
+            gap = lo_i - addr if lo_i > addr else addr - hi_i
+            if best is None or gap < best[0]:
+                best = (gap, (lo_i, hi_i, parts[1] if len(parts) > 1 else "?"))
+        return best[1] if best else None
+
+    def tasks(self, pid) -> list:
+        """Every tid in a process. One round trip; the answer is one `ls`."""
+        return self.sh(f"ls /proc/{pid}/task").split()
+
+    def tid_scan(self, pid, addr: int, tids=None, secs: int = 8) -> dict:
+        """Which of these threads reaches `addr`? {tid: hits}, in ONE round trip.
+
+        tids defaults to every thread in `pid` when it is None. An explicitly EMPTY list
+        means scan nothing and returns {} -- it does not fall back to enumerating. Those
+        are different requests: "every thread" and "no thread" both being answered by
+        "scan them all" means a caller who has already decided there is nothing to look
+        at would instead be handed a fresh ~290-thread scan.
+
+        This replaces a loop that read each thread's /proc/<tid>/comm one adb round trip
+        at a time. The game has ~290 threads, so that was ~290 round trips and 42
+        seconds -- during which an event being waited for has usually finished.
+
+        The point that makes it cheap: arm64 debug registers are PER THREAD, so one
+        breakpoint on each of 290 different threads is one comparator each. The six-site
+        ceiling that limits Watch.trap_multi is per thread and does not apply here at
+        all -- there is no contention to avoid.
+
+        Returns {} when nothing was armed, which is different from "armed, zero hits":
+        the first is a scan that could not run, the second is a fact about the code.
+        """
+        if tids is None:
+            tids = self.tasks(pid)
+        else:
+            tids = list(tids)
+        if not tids:
+            return {}
+        self.deploy("tidscan")
+        args = " ".join(str(t) for t in tids)
+        out = self.sh(f"timeout {secs + 5} /data/local/tmp/tidscan {addr:x} "
+                      f"{secs} {args} 2>&1", timeout=secs + 30)
+        got = {}
+        for line in out.splitlines():
+            p = line.split()
+            # TID <n> HITS <count>   |   TID <n> ERROR <why>
+            if len(p) == 4 and p[0] == "TID" and p[2] == "HITS":
+                got[int(p[1])] = int(p[3])
+        return got
+
+    def threads_reaching(self, pid, addr: int, secs: int = 8) -> list:
+        """The tids that actually hit `addr`, most active first.
+
+        Ties are broken by count rather than by name, because two threads in this game
+        are both called MCRenderer and only one of them ever reaches the physics -- and
+        which one changes between launches.
+        """
+        counts = self.tid_scan(pid, addr, secs=secs)
+        return [t for t, _ in sorted(counts.items(), key=lambda kv: -kv[1]) if _ > 0]
+
     def watch_changes(self, pid, addrs, watch_secs: int = 60,
                       rec_secs: int = 3) -> str:
         """Run shotwatch on the device and return its SNAP lines.

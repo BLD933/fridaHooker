@@ -209,15 +209,33 @@ def physics_tid(pid):
 
 
 def pick_physics_tid(pid, base, step):
-    """hbscan every candidate thread and keep the one that hits the step entry."""
-    for tid in physics_tid(pid):
-        out = sh(f"timeout 20 /data/local/tmp/hbscan {tid} {step:x} 1 2 2>&1", timeout=40)
-        for line in out.splitlines():
-            if "hits" in line:
-                hits = int(line.split("hits")[1].strip())
-                if hits > 0:
-                    return tid, hits
-    return None, 0
+    """The thread that reaches the step entry, found by hit count.
+
+    Every thread in the process is armed at once and counted, rather than being narrowed
+    by name and then probed one at a time. The name filter was never the answer -- two
+    threads here are both called MCRenderer and only one ever reaches the physics, and
+    which one changes between launches -- so it was paying a round trip per thread to
+    narrow a list whose wrong members had to be discarded anyway.
+
+    Measured on this game: ~290 threads, and the name-filtered version spent 42 s in
+    per-thread `cat /proc/<tid>/comm` before probing its 3 survivors. Scanning all of them
+    at once costs one round trip and is not limited by the six-comparator per-thread
+    ceiling, because one breakpoint on each of 290 DIFFERENT threads is one comparator
+    each -- that ceiling is per thread, not global.
+    """
+    # Imported here, not at module scope: hooker imports predict_shot, so a top-level
+    # `from hooker import Device` would be circular.
+    from hooker import Device
+    # This module carries its own ADB_DEV/SUKEY, and a default-constructed Device would
+    # re-derive them from the environment -- a second, possibly different, definition of
+    # "the device". Pass them in explicitly so a scan can never land on the wrong serial.
+    dev = Device(serial=ADB_DEV, sukey=SUKEY)
+    counts = dev.tid_scan(pid, step)
+    live = [(t, c) for t, c in counts.items() if c > 0]
+    if not live:
+        return None, 0
+    live.sort(key=lambda kv: -kv[1])
+    return live[0][0], live[0][1]
 
 
 def capture_array(pid, fetch_addr, secs, gesture):
@@ -314,21 +332,27 @@ def snapshot(pid, array):
     one pointer each -- and is NOT BALL_SIZE long. Reading BALL_SIZE bytes here read
     48 slots instead of the 16 balls, and the extras were only discarded because they
     failed the validator below. That made the ball count a side effect of the filter
-    rather than something known, so the slot count is now bounded by the scan: keep
-    walking pointers until one is not a plausible heap address, and cap at 16, which
-    is the game's ball count.
+    rather than something known, so the slot count is now bounded by the scan.
+
+    The walk itself is Memory.read_pointer_array, which stops at the first slot that is
+    not a plausible heap address. It used to be inlined here as `for slot in range(16)`
+    with the same test written out, which meant the array-reading rule existed twice --
+    and once is how it drifted into reading BALL_SIZE per slot in the first place.
 
     Validation is on values, not on count: tableHalfWidth reads 136.0 and the radius
-    3.800 for a real ball, which nothing else in the heap does by accident.
+    3.800 for a real ball, which nothing else in the heap does by accident. The walker
+    decides how far to go; the validator decides which of those are balls. Keeping them
+    separate is the point -- neither one tells you the ball count.
     """
+    # Imported here, not at module scope: hooker imports predict_shot, so a top-level
+    # import would be circular. Serial and key are passed explicitly -- this module has
+    # its own, and letting Memory re-derive them from the environment would give the
+    # process a second, possibly different, idea of which device it is on.
+    from hooker import Memory
+    from hooker.device import Device
+    mem = Memory(Device(serial=ADB_DEV, sukey=SUKEY))
     balls = []
-    for slot in range(16):
-        raw = read_mem(pid, array + slot * 8, 8)
-        if raw is None:
-            break
-        p = struct.unpack("<Q", raw)[0]
-        if not (MIN_POS <= p <= MAX_POS):
-            break
+    for p in mem.read_pointer_array(array, limit=16, pid=pid):
         blob = read_mem(pid, p, BALL_SIZE)
         if blob is None:            # in range but unmapped -- not a ball
             continue

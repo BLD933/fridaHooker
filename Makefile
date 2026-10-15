@@ -114,7 +114,14 @@ rdwatch_arm64: rdwatch.c
 rdwatch: rdwatch_arm64
 	cp $@ /data/local/tmp/rdwatch 2>/dev/null || true
 
-arm64_bins: procwrite_arm64 procread_arm64 rdwatch_arm64
+# The thread scanner: one breakpoint per thread, counted in the kernel. Same reasoning
+# as rdwatch above -- these drift if they are not in the build.
+tidscan_arm64: tidscan.c
+	${ANDROID_CC} -O2 -Wall -o $@ $<
+tidscan: tidscan_arm64
+	cp $@ /data/local/tmp/tidscan 2>/dev/null || true
+
+arm64_bins: procwrite_arm64 procread_arm64 rdwatch_arm64 tidscan_arm64
 else
 arm64_bins:
 	@echo "[!] NDK not found at $(NDK_BIN) — skipping arm64 userspace binaries"

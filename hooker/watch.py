@@ -103,6 +103,11 @@ class WatchResult:
     mem: int = 0
     ip: int = 0
     frames: list = field(default_factory=list)
+    # One chain per trap. `frames` is the first of these, kept as a separate field so the
+    # existing single-site API means what it always meant; this is what a multi-site run
+    # needs, where a site that fires N times produced N chains and the last one alone
+    # would be an arbitrary choice.
+    frame_chains: list = field(default_factory=list)
     # Whether the site was actually programmed into a debug register. A multi-site run
     # can come back with some sites refused for want of a comparator, and those must be
     # distinguishable from sites that armed and then never fired -- one is a resource
@@ -136,6 +141,31 @@ class WatchResult:
     # carries the validator's reason rather than the fields, because a struct that failed
     # validation is not a struct with some fields missing -- it is a wrong pointer.
     decoded: list = field(default_factory=list)
+    # Was the address inside an executable mapping of the target at the time of the
+    # probe? Tri-state by intent, and the middle state is the whole point:
+    #
+    #   None -> not asked, or the probe fired (a trap proves the address was executable)
+    #   True -> in an executable mapping, and it never fired: the code exists and did
+    #           not run. A finding about the code.
+    #   False-> not in an executable mapping: the address was never live here. Almost
+    #           always a stale base after a restart.
+    #
+    # Without this, traps=0 means both of the bad cases at once, and this project has
+    # read it as "this code never runs" when it meant "you are pointing at last
+    # launch's addresses" -- four separate times.
+    mapped: bool | None = None
+    # True when this was parsed from a recording rather than from a live device.
+    #
+    # A recording is the analysis code's input, not a measurement. It cannot say whether
+    # the code still runs: the gate may not have been held, the tid may have been wrong,
+    # the physics may not have been executing. Every conclusion in this project came from
+    # a LIVE control run in the same window as the target, and that is the discipline
+    # Method.observe() enforces by refusing to report when its control is silent. A
+    # recording has no control to be silent, so anything wrapping one must check this
+    # flag rather than reporting it as a result.
+    #
+    # Live results never set it. Only the recorder does.
+    replay: bool = False
 
     @property
     def fired(self) -> bool:
@@ -505,7 +535,30 @@ class Watch:
                 f"timeout {secs + 5} {RDWATCHD} {tid} {addr:x} {length} {mode} "
                 f"{mask_for(regs):#x} {secs} {n_want} 2>&1", timeout=secs + 25)
 
-        return self._parse(out, tid, addr)
+        # A silent probe is ambiguous on its own, so pay one round trip to say WHICH of
+        # the two reasons it was silent. Only on that path: a trap proves the address was
+        # executable, so a probe that fired needs no check.
+        return self._check_mapped(self._parse(out, tid, addr), addr)
+
+    def _check_mapped(self, res: WatchResult, addr: int, pid=None) -> WatchResult:
+        """Fill in res.mapped when a probe came back silent.
+
+        The pid comes from the tid when not given, because what matters is the PROCESS's
+        address space -- /proc/<pid>/maps. A stale address is unmapped in both, but the tid
+        form is not even guaranteed to exist for a thread that has already exited, and
+        /proc/<tid>/maps does exist, which makes it the more plausible-looking mistake.
+        """
+        if res.traps > 0 or res.mapped is not None:
+            return res
+        if pid is None:
+            pid = res.tid
+        try:
+            res.mapped = self.device.is_mapped(pid, addr, need="x")
+        except Exception:
+            # A failed check must not turn a silent probe into an error. "Unknown" is a
+            # legitimate answer and the caller still has traps=0 to reason about.
+            res.mapped = None
+        return res
 
     def _parse(self, out: str, tid, addr: int) -> WatchResult:
         """Turn raw tool output into a WatchResult.
@@ -549,10 +602,65 @@ class Watch:
             if sample:
                 res.regs.append(sample)
 
+        # Frame chains, by the same parse for both tools. rdbt prints them for one site and
+        # rdmulti prints them inside a multi-site block, but the lines are identical, so
+        # extracting them here rather than in each caller means a change to the frame
+        # format cannot be applied to one tool and forgotten for the other.
+        #
+        # Every chain found is kept, one per `ip=` line, so a site that traps more than once
+        # yields a chain per trap rather than only the last. Frames follow their own ip,
+        # so they append to the chain that line opened; an empty chain means the site
+        # trapped with a null frame pointer, which stays distinct from "never trapped".
+        cur = None
+        for line in out.splitlines():
+            s = line.strip()
+            if s.startswith("ip="):
+                cur = []
+                res.frame_chains.append(cur)
+                continue
+            # ret is (0x)?([0-9a-fA-F]+) rather than 0x[0-9a-fA-F]+ for two reasons, both real.
+            #
+            # ZERO: printf's %#lx prints 0 as "0", not "0x0" -- the alternate-form marker
+            # is only used for nonzero values. So the last frame of every chain, the one
+            # whose return address is null, is "ret=0" and a regex demanding 0x silently
+            # drops it. Every chain came back one frame short of what was walked, which
+            # made the reported depth a count of what parsed rather than what existed.
+            #
+            # UPPERCASE: the capture is matched case-insensitively so a hand-written
+            # fixture using 0xAAAA is not silently empty while the device's lowercase
+            # output works.
+            # The device prints the verdict BETWEEN the frame number and the fields:
+            #   frame 0: fp=0x... ret=0x...
+            #   frame 1: REJECTED fp=0x... ret=0x... (printable ASCII, not code)
+            # so the optional REJECTED has to be allowed in that exact position, and
+            # captured, not merely searched for later. A pattern that skips it fails to
+            # match the rejected line at all, which is the same as accepting it.
+            m = re.match(r"frame\s+\d+:\s+(?P<rej>REJECTED\s+)?"
+                         r"fp=(?:0x)?(?P<fp>[0-9a-fA-F]+)\s+"
+                         r"ret=(?:0x)?(?P<ret>[0-9a-fA-F]+)", s)
+            if m and cur is not None:
+                # A rejected frame carries the SAME fp=/ret= fields as a good one, so a
+                # parser that only looked for those filed it alongside real frames --
+                # which is how ret=0x3736353433323130 (the ASCII string "01234567") read
+                # as a return address through eight runs. Recorded as a rejection, kept
+                # out of `frames`, and kept at all so it can be inspected.
+                if m.group("rej"):
+                    reason = s.split(")", 1)[-1].strip() if ")" in s else ""
+                    res.rejected.append((int(m.group("fp"), 16),
+                                         int(m.group("ret"), 16), reason))
+                    continue
+                # Named groups: the optional "0x" prefix would otherwise shift the
+                # indices, and miscounting them silently pairs each frame's fp with
+                # another frame's return address.
+                cur.append((int(m.group("fp"), 16), int(m.group("ret"), 16)))
+        # `frames` is the first chain, so the single-site API keeps meaning what it always
+        # meant: the chain at the trap. frame_chains is the addition.
+        res.frames = res.frame_chains[0] if res.frame_chains else []
+
         return res
 
     def trap_multi(self, tid, addrs, regs=None, secs: int = 20,
-                   n_want: int = 8) -> dict:
+                   n_want: int = 8, depth: int = 0) -> dict:
         """Arm execute breakpoints at several addresses at once.
 
         Returns {addr: WatchResult} -- one entry per address asked for, whether or not it
@@ -567,6 +675,11 @@ class Watch:
         n_want is PER SITE, because that is what tracing a chain means: N samples from
         each link, not N samples in total landing wherever the loop happens to be. A site
         that never fires does not shorten the others.
+
+        depth>0 also walks the x29 frame chain at every trap, recovering each site's
+        callers from the target's own stack at that instant. x29 is added to the mask when
+        it is missing, because without a frame pointer there is nothing to walk and the
+        device would refuse -- which reads as a broken tool rather than a missing register.
         """
         addrs = list(addrs)
         if not addrs:
@@ -583,12 +696,43 @@ class Watch:
             check_watchpoint(a, "x", 8)
 
         regs = list(regs) if regs else list(DEFAULT_REGS)
+        if depth > 0 and "x29" not in regs:
+            regs.append("x29")
         addrs_x = " ".join(f"{a:x}" for a in addrs)
+        # depth is LAST and optional: the argument list before it is positional (the tids
+        # have no count, so they must be taken from the front), and appending to the end
+        # keeps every existing call shape working.
         out = self.device.sh(
             f"timeout {secs + 5} {RDMULTI} {tid} {len(addrs)} {addrs_x} "
-            f"{mask_for(regs):#x} {secs} {n_want} 2>&1", timeout=secs + 25)
+            f"{mask_for(regs):#x} {secs} {n_want} {depth} 2>&1", timeout=secs + 25)
 
-        return self._parse_multi(out, tid, addrs)
+        results = self._parse_multi(out, tid, addrs)
+        # Per site, and only for the silent ones. A multi-site run is exactly where this
+        # matters most: one address stale after a restart and another genuinely dead
+        # would otherwise come back as one undifferentiated set of zeros, which is the
+        # failure mode this check exists to prevent -- repeated once per site.
+        for a, r in results.items():
+            self._check_mapped(r, a)
+        return results
+
+    def backtrace_multi(self, tid, addrs, regs=None, secs: int = 20,
+                        n_want: int = 1, depth: int = 16) -> dict:
+        """Arm several addresses and walk the frame chain at each of them, in one pass.
+
+        Returns {addr: [(fp, ret), ...]} for the sites that fired, innermost frame first.
+
+        This is the combination that needed two passes before -- rdmulti could arm several
+        links but not walk frames, rdbt could walk frames but only at one address. The
+        reason they have to be together rather than merely sequential is that a second
+        pass is a second moment: the chain observed then is not necessarily the chain
+        observed now, and "who called this" is exactly the question where that matters.
+
+        Sites that did not fire are absent. Use trap_multi() when you need to tell a quiet
+        site from one that was refused for want of a comparator.
+        """
+        res = self.trap_multi(tid, addrs, regs=regs, secs=secs, n_want=n_want,
+                              depth=depth)
+        return {a: r.frames for a, r in res.items() if r.fired}
 
     def _parse_multi(self, out: str, tid, addrs) -> dict:
         """Split rdmulti's tagged blocks and run each through the single-site parser.
@@ -765,43 +909,24 @@ class Watch:
         out = self.device.sh(cmd + " 2>&1", timeout=secs + 25)
 
         res = self._parse(out, tid, addr)
-        if not res.fired:
-            return res
 
-        frames = []
-        for line in out.splitlines():
-            line = line.strip()
-            if not line.startswith("frame "):
-                continue
-            # A REJECTED frame carries the same fp=/ret= fields as a good one, so a
-            # parser that only looked for those would file it alongside real frames --
-            # which is precisely the failure this whole change exists to stop. It is
-            # recorded as a rejection instead, and excluded from `frames`.
-            #
-            # The rejected values are kept on the result so the failure can be inspected
-            # rather than merely counted.
-            if "REJECTED" in line:
-                try:
-                    rfp = int(line.split("fp=")[1].split()[0], 16)
-                    rret = int(line.split("ret=")[1].split()[0], 16)
-                except (IndexError, ValueError):
-                    rfp = rret = 0
-                reason = line.split(")", 1)[-1].strip() if ")" in line else ""
-                res.rejected.append((rfp, rret, reason))
-                continue
-            try:
-                fp = int(line.split("fp=")[1].split()[0], 16)
-                ret = int(line.split("ret=")[1].split()[0], 16)
-            except (IndexError, ValueError):
-                continue
-            frames.append((fp, ret))
-        res.frames = frames[:depth]
+        # _parse() already extracted the frame chains -- that is where they moved to so
+        # rdbt and rdmulti share one parser. The previous code walked the output a
+        # SECOND time here and overwrote res.frames, which meant the two parsers could
+        # disagree: the duplicate accepted "ret=0" while _parse required a 0x prefix,
+        # so the live path silently dropped the terminating frame that the duplicate
+        # kept. Two parsers for one format is how that happened. Taking theirs.
+        #
+        # Only the cap is applied here, because depth is a request about how much of
+        # the chain the caller wants, not a parsing concern.
+        if res.frames and len(res.frames) > depth:
+            res.frames = res.frames[:depth]
         res.exit = self._parse_exit(out)
         res.chase = self._parse_chase(out)
-        # Typed decoding of whatever was chased. The device already read the bytes inside
-        # the trap window, so this names them here rather than re-reading them -- a
-        # host-side read would race the thread and get the NEXT frame's values.
-        res.decoded = [self._decode_struct(c, as_) for c, as_ in zip(res.chase, as_specs)]
+        # Typed decoding of whatever was chased. The device already read the bytes
+        # inside the trap window, so this names them here rather than re-reading them
+        # -- a host-side read would race the thread and get the NEXT frame's values.
+        res.decoded = [self._decode_struct(c, a) for c, a in zip(res.chase, as_specs)]
         res.saved_to = self._maybe_save(res, save)
         return res
 
