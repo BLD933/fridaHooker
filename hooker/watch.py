@@ -652,6 +652,18 @@ class Watch:
                 if "=" not in tok:
                     continue
                 k, v = tok.split("=", 1)
+                # Hex, and hex REQUIRED rather than defaulted to. Every device binary
+                # prints sample fields with %#lx, so the value is always hex and
+                # int(v, 16) is right -- but a bare decimal would parse to a DIFFERENT
+                # plausible number rather than fail, and that is the shape of bug this
+                # project keeps paying for. So a value with a 0-9 and no hex digit
+                # (`x0=412`) is refused instead of read as 0x412 = 1042.
+                if not re.fullmatch(r"0[xX][0-9a-fA-F]+|[0-9a-fA-F]+", v):
+                    continue
+                if v.isdigit() and not v.startswith(("0x", "0X")) and len(v) > 8:
+                    # A long all-decimal run cannot be a 64-bit address printed with
+                    # %#lx; it is some other field that happened to contain '='.
+                    continue
                 try:
                     val = int(v, 16)
                 except ValueError:

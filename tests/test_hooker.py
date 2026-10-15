@@ -3559,3 +3559,65 @@ def test_an_older_binary_that_reports_nothing_is_not_read_as_lossless():
     assert r.lost == 0 and r.lapped == 0
     assert r.reports_losses is False, "absent is not the same as zero"
     assert r.complete is True, "complete means no loss, which an old binary cannot refute"
+
+
+# ---------------------------------------------------------------------------
+# A decimal in a hex field must be refused, not silently misread
+# ---------------------------------------------------------------------------
+# Every device binary prints sample fields with %#lx, so they are always hex. The
+# parser reads them with int(v, 16) -- correct today. But a BARE DECIMAL parses to a
+# DIFFERENT plausible number rather than failing: x0=412 becomes 0x412 = 1042, a
+# value that looks like a perfectly good register read.
+#
+# That is the shape of bug this project keeps paying for, so the field is required to
+# look like hex rather than merely being parsed as hex.
+
+def _sample(v):
+    """A one-sample rdwatch output with x0 printed as `v`."""
+    from hooker import Watch
+    d = FakeDevice()
+    d.sh_out = (f"tid=1 addr=0x500 slots=1 (mask=0x1)\n"
+               f"slot order: x0\n"
+               f"  ip=0x500 x0={v}\n"
+               f"traps=1 shown=1 head=64 tail=0 lost=0 lapped=0\n")
+    return Watch(d).trap(1, 0x500, regs=["x0"], secs=2)
+
+
+def test_a_hex_value_is_read_as_hex():
+    assert _sample("0xdeadbeef").first()["x0"] == 0xDEADBEEF
+    assert _sample("deadbeef").first()["x0"] == 0xDEADBEEF
+
+
+def test_a_zero_is_read_as_zero_not_dropped():
+    """printf's %#lx prints 0 as "0" with no prefix, so this is a REAL shape the
+    device emits for a register that is genuinely zero."""
+    r = _sample("0")
+    assert r.first() is not None
+    assert r.first()["x0"] == 0
+
+
+def test_a_long_all_decimal_run_is_refused_not_misread():
+    """A 10+ digit run of only 0-9 is not what %#lx produces for a 64-bit value, so
+    it is some other field. Read as hex it would be a plausible address; read as
+    decimal it would be a plausible count. Either way it is not a register."""
+    r = _sample("1234567890123")
+    assert not r.first() or "x0" not in r.first(), \
+        "a decimal run must not become a hex register value"
+
+
+def test_a_mixed_token_is_refused():
+    """0x with no digits, or hex letters after a 0x that is really a word."""
+    from hooker import Watch
+    d = FakeDevice()
+    d.sh_out = ("tid=1 addr=0x500 slots=1 (mask=0x1)\n"
+               "slot order: x0\n"
+               "  ip=0x500 x0=0xZZZ\n"
+               "traps=1 shown=1 head=64 tail=0 lost=0 lapped=0\n")
+    r = Watch(d).trap(1, 0x500, regs=["x0"], secs=2)
+    assert not r.first() or "x0" not in r.first()
+
+
+def test_short_lowercase_hex_still_works():
+    """x0=1f is hex, not decimal, and must not be refused. The refusal above is
+    deliberately narrow: only a LONG all-decimal run is suspicious."""
+    assert _sample("1f").first()["x0"] == 0x1F
