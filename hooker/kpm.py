@@ -234,6 +234,29 @@ class Kpm:
         argv = f"{self.cli_path} -m {self.module} hook-func {pid} '{spec}' {nargs}"
         return self._run(argv, f"hook-func {pid} {spec}")
 
+    def detach(self) -> str:
+        """Release every rule. The cleanup for a finished run.
+
+        NOT OPTIONAL HYGIENE, and the reason is a failure that costs a session.
+        `write_ret` arms a SECOND rule at the return address, so one exit-capture
+        leaves two behind -- one at the entry, one at the caller. A run that
+        attaches, captures and moves on leaves both. The pool is 8, so the fourth
+        such run cannot arm and reports
+
+            ERR: kernel refused hw breakpoint (remote patch failed)
+
+        which names neither the pool nor the leak. Observed exactly that: three
+        runs, two rules each, and the third refused with an error that reads as a
+        kernel fault.
+
+        The module's own `attach` clears the previous target's rules when the
+        target CHANGES. Two runs against the SAME pid do not count as a change --
+        and the kernel reuses pids freely, so restarting a target often lands on
+        the same number. `detach` before re-attaching is what makes repeat runs
+        work, and it is why every device script here ends with it.
+        """
+        return self.send("detach")
+
     def unarm(self, addr: int) -> str:
         return self.send(f"unhook_func {addr:#x}")
 

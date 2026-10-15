@@ -34,7 +34,26 @@ def nm(s):
     return int(next(l.split()[0] for l in o.splitlines() if l.split()[-1] == s), 16)
 
 
+def cleanup():
+    """Release the module's rules, tolerating a detach that does not answer.
+
+    The cleanup is what stops the pool leaking, so it runs first -- but it must not
+    be able to ABORT the test either. `detach` has no response on some states, and a
+    test that dies in its own setup measures nothing. So a failure here is reported
+    and stepped over, because the alternative is a run that proves less, not more.
+    """
+    try:
+        kpm.detach()
+    except Exception as e:
+        print(f"  (detach did not answer: {str(e).splitlines()[0][:70]})")
+
+
 def run(mode):
+    # Detach BEFORE killing: one exit-capture costs TWO rules (entry + caller), the
+    # pool is 8, and the module only clears on a target CHANGE -- a reused pid is not
+    # a change. Without this the fourth run reports "remote patch failed", which
+    # names neither the pool nor the leak.
+    cleanup()
     sh("pkill -9 -f btshape")
     time.sleep(1)
     sh(f"rm -f {FIFO}")
@@ -105,6 +124,7 @@ check("the body still ran (not a skip)", out.count("ONESHOT") >= 1,
       f"{out.count('ONESHOT')} ONESHOT line(s)")
 
 print("  " + kpm.list_hooks().strip().replace("\n", "\n  "))
+cleanup()
 sh("pkill -9 -f btshape")
 print(f"\n{'all pass' if not fails else str(fails) + ' FAILED'}")
 sys.exit(1 if fails else 0)

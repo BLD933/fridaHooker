@@ -22,7 +22,7 @@ FIFO = "/data/local/tmp/btg"
 SENTINEL = 0x0000FEED0000CAFE
 CLI = "/data/local/tmp/kfrida_cli"
 
-hook = Hook("btshape", serial="R9YRB07CKZH")
+hook = Hook("btshape", serial="10.98.201.88:5555")
 sh = hook.device.sh
 kpm = hook.kpm()
 
@@ -34,7 +34,21 @@ def nm_addr(sym):
                     if l.split()[-1] == sym), 16)
 
 
-def start(mode="oneshot"):
+def cleanup():
+    """Release the module's rules, tolerating a detach that does not answer.
+
+    The cleanup is what stops the pool leaking, so it runs first -- but it must not
+    be able to ABORT the test either. A test that dies in its own setup measures
+    nothing, so a failure here is reported and stepped over.
+    """
+    try:
+        kpm.detach()
+    except Exception as e:
+        print(f"  (detach did not answer: {str(e).splitlines()[0][:70]})")
+
+
+def start(mode="exit"):
+    cleanup()        # release rules too, or the pool leaks 2 per run
     sh("pkill -9 -f btshape")
     time.sleep(1)
     sh(f"rm -f {FIFO}")
@@ -64,6 +78,11 @@ def check(label, ok, detail=""):
 print("=== negatives: refused, not silently wrong ===")
 pid, shape, entry = start()
 kpm.attach(int(pid))
+# ARM IT. The negatives below are about write_ret's OWN refusals -- "not entered
+# yet" -- and that check is unreachable without a rule at the address. Without
+# this the section measured its own missing setup: every write_ret correctly
+# answered "not hooked" and the refusal under test never ran at all.
+print("arm:", kpm.arm(int(pid), f"0x{entry:x}"))
 print(f"  entry = {entry:#x}\n")
 
 r = kpm.write_ret(0xDEADBEEF, 1)
@@ -144,6 +163,10 @@ check("the caller received the written return value",
 
 print("  " + kpm.list_hooks().strip().replace("\n", "\n  "))
 ic.detach_all()
+# detach_all removes the ENTRY rules. write_ret armed a SECOND rule at the return
+# address and nothing else knows about it, so leaving that behind is the leak that
+# makes the fourth run of any script fail with "remote patch failed".
+cleanup()
 
 print(f"\n{'all pass' if not fails else str(fails) + ' FAILED'}")
 sys.exit(1 if fails else 0)
