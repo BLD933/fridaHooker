@@ -4334,8 +4334,17 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
         } else {
             uint64_t ret = r->captured_lr;
             int slot = hw_arm(ret, 1);
-            if (slot < 0) {
+            if (slot == -1) {
                 k_strncpy(resp, "ERR: hw slots full\n", sizeof(resp));
+            } else if (slot == -2) {
+                k_strncpy(resp, "ERR: kernel refused hw breakpoint (remote patch failed)\n", sizeof(resp));
+            } else if (slot == -3) {
+                k_strncpy(resp, "ERR: first instruction not XOL-safe (branch/pc-rel/PAC/atomic/SIMD?)\n", sizeof(resp));
+            } else if (slot == -4) {
+                k_strncpy(resp, "ERR: debug hook unavailable\n", sizeof(resp));
+            } else if (slot == KF_ARM_BUSY) {
+                k_strncpy(resp, "ERR: address held by a pending arm; not hooked\n",
+                          sizeof(resp));
             } else {
                 struct hw_rule *r2 = &g_hw_rules[slot];
                 /* Value before mask, same reason as write_reg. */
