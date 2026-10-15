@@ -62,11 +62,17 @@ def check(label, ok, detail=""):
 
 # Does a two-call mode exist? Without one the return hook can only ever be observed
 # on a call that already happened, which proves arming and nothing else.
-modes = sh("/data/local/tmp/btshape 2>&1 || true")
-has_two = "exit2" in (modes + sh("strings /data/local/tmp/btshape 2>/dev/null | head -40"))
-print(f"two-call mode present: {has_two}")
+#
+# Checked in the LOCAL binary, not on the device: running the device copy would open
+# the FIFO and block, and `strings` may not exist there. The local build is what gets
+# pushed, so it is also the right thing to ask.
+local = os.path.join(os.path.dirname(os.path.abspath(__file__)), "btshape")
+blob = open(local, "rb").read() if os.path.exists(local) else b""
+has_two = b"exit2" in blob
+print(f"two-call mode present in the local build: {has_two}")
 if not has_two:
-    print("  (the binary has no second-call mode; arming is proven, delivery is not)")
+    print("  (no second-call mode; arming is proven, DELIVERY IS NOT. Rebuild "
+          "btshape before running this.)")
     sys.exit(2)
 
 pid, shape, entry = run("exit2")
@@ -75,7 +81,7 @@ kpm.attach(int(pid))
 print("arm:", kpm.arm(int(pid), f"0x{entry:x}"))
 
 sh(f"echo go > {FIFO}")
-time.sleep(3.0)
+time.sleep(3.5)
 out = sh("cat /data/local/tmp/bte.out")
 rets = re.findall(r"RETADDR\s+(0x[0-9a-f]+)", out)
 print(f"  call 1 returned: {rets[0] if rets else '(none)'}")
@@ -86,7 +92,7 @@ r = hook.write_ret(entry, SENTINEL)
 check("write_ret arms after the first call", kpm.ok(r), r.strip())
 
 # Let the loop run again: run_exit's loop re-calls oneshot.
-time.sleep(4.0)
+time.sleep(5.0)
 out = sh("cat /data/local/tmp/bte.out")
 rets = re.findall(r"RETADDR\s+(0x[0-9a-f]+)", out)
 print(f"  all returns: {rets}")
