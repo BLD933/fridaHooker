@@ -126,11 +126,23 @@ class PhysicsGate(Gate):
         return min(on, key=lambda a: x[a])
 
     def objects(self) -> list:
-        """Every on-table ball that is not the cue, by id order."""
+        """Every on-table ball that is not the cue, in ARRAY order.
+
+        NOT by `id`, and that is a correction rather than a style choice. `id` is the
+        field at +0xA8, which nothing measures -- it came from a method-record index
+        and a review challenged it, so it is named `ball_id?` in the struct precisely
+        because it is unverified. Sorting by an unverified field means a wrong ball
+        order, which propagates into every shot predicted from it, and nothing in the
+        result would look wrong.
+
+        Array order is what the engine itself walks, so it is at least the engine's
+        order. If `ball_id?` is ever verified -- read across a rack and seen to run
+        0..N-1 -- sorting by it becomes defensible, and that change should be made with
+        the measurement in hand rather than in advance of it.
+        """
         cue = self.cue()
-        rest = [b for a, _, b in self.balls
+        return [b for a, _, b in self.balls
                 if b["state"] == STATE_ONTABLE and a != cue]
-        return sorted(rest, key=lambda b: b["id"])
 
     def __exit__(self, *exc):
         # Stop the holder FIRST. Restoring 16 balls is 16 adb round-trips -- several

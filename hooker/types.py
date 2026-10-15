@@ -139,7 +139,13 @@ def _ball_validator(got: dict) -> str or None:
     hw = got.get("halfwidth")
     if hw is None:
         return "halfwidth (+0x10) was not readable, so this is not a confirmed ball"
-    if abs(hw - 136.0) > 0.5:
+    # 0.05, not 0.5. 136.0 is exactly representable, so a stored value reads back
+    # bit-identical and the tolerance only has to absorb a build that computes the
+    # halfwidth rather than storing a literal. At 0.5 a halfwidth of 135.6 passed,
+    # and this field is the ONLY thing standing between a wrong pointer and a struct
+    # that decodes to plausible positions and velocities -- so a loose gate here
+    # makes every other field untrustworthy at once.
+    if abs(hw - 136.0) > 0.05:
         return (f"halfwidth reads {hw!r}, not ~136.0 -- this is not a ball struct. "
                 f"The pointer is wrong, or the layout does not match this build.")
     st = got.get("state")

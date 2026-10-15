@@ -3685,3 +3685,56 @@ def test_a_real_64_bit_frame_still_parses():
     r = Watch(d).bt_trap(1, 0x500, secs=2, depth=8)
     assert len(r.frames) == 2
     assert r.frames[0][1] == 0x7F0000000700
+
+
+# ---------------------------------------------------------------------------
+# Two findings from a static audit, both of the "wrong answer that looks right"
+# shape this project keeps paying for.
+# ---------------------------------------------------------------------------
+
+def test_the_halfwidth_gate_is_not_loose_enough_to_admit_a_wrong_struct():
+    """At epsilon 0.5 a halfwidth of 135.6 passed. This field is the ONLY thing
+    between a wrong pointer and a struct that decodes to plausible positions and
+    velocities -- so a loose gate makes every other field untrustworthy at once.
+
+    136.0 is exactly representable, so a stored value reads back bit-identical and
+    the tolerance only has to absorb a build that computes the halfwidth rather than
+    storing a literal."""
+    from hooker.types import _ball_validator
+    assert _ball_validator({"halfwidth": 136.0, "state": 1}) is None
+    # tight enough to absorb a computed halfwidth, far tighter than 0.5
+    assert _ball_validator({"halfwidth": 135.98, "state": 1}) is None
+    for wrong in (135.6, 135.5, 130.0, 100.0, 0.0):
+        assert _ball_validator({"halfwidth": wrong, "state": 1}) is not None, \
+            f"halfwidth {wrong} must not pass as a ball"
+
+
+def test_objects_does_not_sort_by_the_unverified_id():
+    """`id` comes from the offset at +0xA8, which nothing measures -- it came from a
+    method-record index and a review challenged it, which is why the struct names it
+    `ball_id?`.
+
+    Sorting by it propagates a wrong ball order into every shot predicted from it,
+    and nothing in the result would look wrong. Array order is the order the engine
+    itself walks, so it is at least the engine's order."""
+    import inspect
+    import hooker.targets.eightballpool as T
+    src = inspect.getsource(T.PhysicsGate.objects)
+    assert 'key=lambda b: b["id"]' not in src, \
+        "objects() must not sort by the unverified id field"
+    assert "ball_id?" in src, "the reason must be recorded where the choice is made"
+
+
+def test_the_two_ball_parsers_agree_about_which_fields_are_measured():
+    """There are TWO ball parsers: predict_shot.parse_ball (hand-rolled, key "id")
+    and hooker.types.BALL (a Struct, key "ball_id?"). They read the same bytes.
+
+    They must not disagree about which fields are TRUSTED, or a caller reading one
+    and a caller reading the other get different confidence from the same struct."""
+    import predict_shot as P
+    from hooker.types import BALL
+    struct_names = {f.name for f in BALL.fields}
+    assert "ball_id?" in struct_names, "the struct marks it unverified"
+    # and the hand-rolled one has no way to express that, which is exactly why
+    # nothing may be built on its value
+    assert P.BALL_ID == 0xA8, "same offset, different confidence"
