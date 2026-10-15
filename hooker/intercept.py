@@ -54,7 +54,6 @@ interceptor attaches, waits for that first call, and only then arms the return h
 automatically, and visibly, because the whole point of a `missed` report is that a
 return hook that never armed is not the same as one that fired.
 """
-import time
 
 # How long to wait for the first call after attaching, before arming the return hook.
 # The function has to be CALLED, and a probe that never sees one should say so rather
@@ -209,11 +208,11 @@ class Interceptor:
             # no userspace code is entered. Say so rather than accept the callback and
             # never call it.
             raise NotImplementedError(
-                f"on_leave as a CALLBACK is not available: the leave trap is consumed "
-                f"in the kernel and the target never returns to userspace, so there is "
-                f"no moment to run Python in. Use leave_value=<int>, which arms the "
-                f"same trap with a constant and needs no callback. To read the return "
-                f"value as it happens, hook.exit_at(addr) does that through perf.")
+                "on_leave as a CALLBACK is not available: the leave trap is consumed "
+                "in the kernel and the target never returns to userspace, so there is "
+                "no moment to run Python in. Use leave_value=<int>, which arms the "
+                "same trap with a constant and needs no callback. To read the return "
+                "value as it happens, hook.exit_at(addr) does that through perf.")
 
     def detach(self, addr: int) -> str:
         """Remove the ENTRY rule and anything armed for the return.
