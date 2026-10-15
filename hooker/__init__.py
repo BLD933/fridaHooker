@@ -43,10 +43,12 @@ from .modules import ModuleMap
 from .regions import RegionMap
 from .capture import save_capture, load_capture
 from .resolver import Resolver, LibSymbols, resolver
+from .kpm import Kpm, KpmError
 
 __all__ = [
     "Hook", "Device", "Memory", "Watch", "WatchResult", "Gate", "mask_for",
     "Method", "Observation", "Violation", "POOL_SIZE", "SymbolTable", "ModuleMap",
     "RegionMap", "save_capture", "load_capture",
     "Resolver", "LibSymbols", "resolver",
+    "Kpm", "KpmError",
 ]

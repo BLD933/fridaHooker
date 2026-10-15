@@ -311,6 +311,73 @@ class Hook:
         res = self._watcher.trap(self.tid, addr, regs, secs, n_want)
         return res.first() or {}
 
+    # ------------------------------------------------------------- writing
+
+    def kpm(self):
+        """The KPM bridge for this hook's device. Built once and kept.
+
+        Reached through a property rather than a constructor argument so that a Hook
+        built for the read path does not require kfrida_cli to be present -- most
+        callers never write anything, and making them deploy a binary they do not use
+        would make the read path depend on the write path.
+        """
+        if getattr(self, "_kpm", None) is None:
+            from .kpm import Kpm
+            self._kpm = Kpm(device=self.device)
+        return self._kpm
+
+    def write_reg(self, addr: int, value: int, reg: int = 0) -> str:
+        """Write a register of the function at `addr`, at its entry. Returns the
+        module's own response text.
+
+        THE ONLY REGISTER IS x0, and that is a property of the KPM, not of this
+        method. There is no per-register command, so `reg=1` raises rather than
+        sending something the kernel would refuse.
+
+        x0 is worth having on its own. It is the return value the caller receives,
+        and it is argument 0 when the function is not skipped -- which on this target
+        is the shot object, since IntegrateBall takes the ball in x1.
+
+        THIS SKIPS THE FUNCTION BODY. That is not a side effect to apologise for, it
+        is what the write IS: the handler sets skip_origin and then does
+        `regs->regs[0] = value` before returning to the caller, so the function never
+        runs. If you wanted the function to run AND see a different argument 0, that
+        is not available -- the KPM's spoof-only path records the value and
+        deliberately leaves regs untouched (kfrida.c:3165), so nothing in the target
+        observes it. Measured: spoof_func left oneshot returning &g_shape unchanged.
+
+        RETURNS TEXT, NOT A BOOLEAN. `ERR: hw address not hooked` is the answer when
+        no rule is armed at `addr`, and it is a finding about the address that the
+        caller usually needs to see. A False would collapse "the module refused" and
+        "the write landed" into one value, and the second is a much stronger claim.
+
+        The rule must already be armed; this does not arm it. `arm_kpm()` does, and
+        which order you want is the caller's decision -- arming on every write would
+        re-plant a breakpoint each time and the re-arm is not free.
+        """
+        if reg != 0:
+            raise ValueError(
+                f"reg={reg} is not reachable. The KPM writes x0 only: skip_func sets "
+                f"skip_origin and the BRK handler does regs->regs[0] = spoof_retval. "
+                f"There is no per-register command, and one is not being added. Float "
+                f"and SIMD registers are a different matter again -- struct pt_regs has "
+                f"no d0/s0 at all, so they are unreachable through this mechanism. For "
+                f"a position or velocity, write memory instead.")
+        return self.kpm().skip(addr, value)
+
+    def arm_kpm(self, addr: int, nargs: int = 4) -> str:
+        """Arm the KPM's function hook at `addr`, which write_reg then modifies.
+
+        Address resolution is the CLI's job: it reads /proc/<pid>/maps for the base
+        and walks the on-device ELF for the symbol, so `addr` may be a plain integer
+        or one of the CLI's own spec forms via `spec=` below.
+        """
+        return self.kpm().arm(int(self.pid), self._spec(addr), nargs)
+
+    def _spec(self, addr) -> str:
+        """An address as the CLI wants it: `0x...` for an int, verbatim for a spec."""
+        return f"{addr:#x}" if isinstance(addr, int) else str(addr)
+
     def exit_at(self, addr: int, regs=None, secs: int = 12, depth: int = 8,
                 struct=None, delay: float = 0.35, regions=None,
                 skip: int = 0, want_exit: bool = True) -> dict:

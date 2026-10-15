@@ -2199,3 +2199,118 @@ def test_no_frames_means_nowhere_to_return_to():
                             delay=0.1, want_exit=False)
     assert r["ret"] is None
     assert "frame chain" in r["why"]
+
+
+# ---------------------------------------------------------------------------
+# The KPM bridge: the first Python-to-KPM path in the project
+# ---------------------------------------------------------------------------
+# Measured on device against kFrida v2.8.6. Two of these tests encode bugs that
+# were found by running them, not by reading the source -- see _val and the
+# spoof-vs-skip test.
+
+class FakeKpmDevice:
+    """A Device whose shell replays canned responses."""
+
+    def __init__(self, responses=None):
+        self.sukey = "su"
+        self.responses = responses or {}
+        self.cmds = []
+
+    def sh(self, cmd, timeout=60):
+        self.cmds.append(cmd)
+        for needle, resp in self.responses.items():
+            if needle in cmd:
+                return "[*] Sending to 'kfrida' module\n[+] Response:\n" + resp
+        return "[*] Sending to 'kfrida' module\n[!] supercall returned -1"
+
+
+def _kpm(responses=None):
+    from hooker.kpm import Kpm
+    d = FakeKpmDevice(responses)
+    k = Kpm.__new__(Kpm)              # skip the PATH lookup; this is a fake device
+    k.device = d
+    k.remote = "/data/local/tmp/kfrida_cli"
+    k.module = "kfrida"
+    k.timeout = 30
+    k.cli_local = None
+    return k
+
+
+def test_the_cli_narrates_and_the_kernel_answers():
+    """Only the text after [+] Response: is the answer.
+
+    The line before it echoes the command, so a caller that searches the whole
+    output for a value finds its own query. That is why this is split here rather
+    than handed up whole.
+    """
+    k = _kpm({"status": "kFrida v2.8.6 (Online)\n  Target TGID: 0"})
+    assert k.status() == "kFrida v2.8.6 (Online)\n  Target TGID: 0"
+
+
+def test_a_module_refusal_comes_back_as_text_not_an_exception():
+    """ERR: is an ANSWER. Raising would lose the reason the caller needs."""
+    k = _kpm({"spoof_func": "ERR: hw address not hooked"})
+    r = k.spoof(0x7F0000001000, 1)
+    assert r == "ERR: hw address not hooked"
+    assert k.ok(r) is False
+
+
+def test_a_silent_module_raises_with_what_the_device_said():
+    from hooker.kpm import KpmError
+    k = _kpm({})                       # nothing matches: no response marker
+    try:
+        k.status()
+        assert False, "a module that never answered must raise"
+    except KpmError as e:
+        assert "no response" in str(e)
+
+
+def test_values_go_out_as_hex_because_the_module_clamps_decimal():
+    """k_parse_num stops at 18 decimal digits (kfrida.c:201). The hex branch does
+    not. A 64-bit value sent as decimal came back as 0x1ebfab300001317 -- low 32
+    bits intact, top 34 gone -- from a command that answered OK. A write that
+    silently truncates is worse than one that fails."""
+    k = _kpm({"skip_func": "OK: skip origin enabled"})
+    k.skip(0x7F0000001000, 0x1337CAFE0000BEEF)
+    assert "skip_func 0x7f0000001000 0x1337cafe0000beef" in k.device.cmds[-1]
+
+
+def test_write_reg_is_skip_not_spoof_because_spoof_does_not_write():
+    """Measured: with spoof_func set, oneshot still returned &g_shape unchanged.
+    The KPM's spoof path records the value and leaves regs untouched
+    (kfrida.c:3165); only skip_origin does regs->regs[0] = spoof_retval.
+
+    Both answer 'OK', so a caller that trusted the response would believe a write
+    happened that did not.
+    """
+    from hooker import Hook
+    h = Hook.__new__(Hook)
+    k = _kpm({"skip_func": "OK: skip origin enabled"})
+    h._kpm = k
+    h.write_reg(0x7F0000001000, 0x1337CAFE0000BEEF)
+    assert "skip_func" in k.device.cmds[-1]
+    assert "spoof_func" not in k.device.cmds[-1]
+
+
+def test_write_reg_refuses_a_register_the_kpm_cannot_reach():
+    """x0 only. Saying so beats sending a command the kernel would reject."""
+    from hooker import Hook
+    h = Hook.__new__(Hook)
+    h._kpm = _kpm({})
+    for reg in (1, 2, 3, 30):
+        try:
+            h.write_reg(0x7F0000001000, 1, reg=reg)
+            assert False, "reg=%d must be refused" % reg
+        except ValueError as e:
+            assert "x0 only" in str(e)
+            assert "pt_regs" in str(e), "the reason must include why floats are out"
+
+
+def test_write_reg_returns_the_response_text_rather_than_a_bool():
+    """ERR: and OK: are both single lines. Collapsing them into one value makes
+    'the module refused' and 'the write landed' indistinguishable."""
+    from hooker import Hook
+    h = Hook.__new__(Hook)
+    h._kpm = _kpm({"skip_func": "ERR: hw address not hooked"})
+    r = h.write_reg(0x7F0000001000, 1)
+    assert isinstance(r, str) and r.startswith("ERR:")
