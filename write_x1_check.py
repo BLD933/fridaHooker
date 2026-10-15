@@ -21,6 +21,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hooker import Hook
+from hooker.devcheck import start_target, shape_from, DeviceNotReady
 
 FIFO = "/data/local/tmp/btg"
 SENTINEL = 0x0000BEEF0000CAFE
@@ -39,21 +40,18 @@ def nm_addr(sym):
 
 
 def start(tag):
-    sh("pkill -9 -f btshape")
-    time.sleep(1)
-    sh(f"rm -f {FIFO}")
-    sh(f"mkfifo {FIFO}")
-    sh(f"SHAPE_ARG=1 nohup /data/local/tmp/btshape exit </dev/null > "
-       f"/data/local/tmp/bte.out 2>&1 &")
-    out = ""
-    for _ in range(40):
-        out = sh("cat /data/local/tmp/bte.out")
-        if "GATE" in out and "RETADDR" not in out:
-            break
-        time.sleep(0.5)
-    pid = sh("pidof btshape").split()[0]
-    shape = int(re.search(r"SHAPE\s+(0x[0-9a-f]+)", out).group(1), 16)
-    return pid, shape, base_of(shape)
+    # Named reasons, not `pidof ...split()[0]` -> IndexError. See
+    # hooker/devcheck.py: an unreachable phone, an unrooted phone and a target that
+    # did not start all produced the same subscript error. The one that actually bit
+    # was a phone swap, which reads as "the target is not running" and is not.
+    try:
+        pid, out = start_target(sh, "/data/local/tmp/btshape", ["exit"], FIFO,
+                                "/data/local/tmp/bte.out",
+                                wait_lines=("GATE",), present_absent=("RETADDR",),
+                                env="SHAPE_ARG=1 ")
+    except DeviceNotReady as e:
+        raise SystemExit(f"\n{e}\n")
+    return pid, shape_from(out), base_of(shape_from(out))
 
 
 def base_of(shape):

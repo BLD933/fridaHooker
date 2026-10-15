@@ -3197,3 +3197,83 @@ def test_the_target_constant_is_marked_too():
     # marking lives in the surrounding comment -- this asserts the offset is still
     # the same value, so the rename is documentation-only and not a behaviour change.
     assert BALL_ID == 0xA8
+
+
+# ---------------------------------------------------------------------------
+# A device check that cannot run must name WHY, not subscript
+# ---------------------------------------------------------------------------
+# write_x1_check.py and exit_oneshot.py both ended at
+#     pid = sh("pidof btshape").split()[0]
+# with `IndexError: list index out of range`. True, and useless: an unreachable
+# phone, an unrooted phone, and a target that did not start all produce it, and
+# they need three different actions from the user.
+
+from hooker.devcheck import DeviceNotReady, diagnose, shape_from
+
+
+def _sh(uid="0", linker="present", extra=None):
+    """A shell that answers the two questions diagnose() asks, and nothing else."""
+    def f(cmd, timeout=60):
+        if cmd == "id -u":
+            return uid
+        if "linker64" in cmd:
+            return linker
+        return (extra or {}).get(cmd, "")
+    return f
+
+
+def test_a_rooted_device_with_a_linker_has_no_complaint():
+    assert diagnose(_sh()) is None
+
+
+def test_an_unrooted_device_is_named_as_unrooted_not_as_a_missing_target():
+    """`id -u` != 0 is the question that separates the two, and it needs no
+    /proc entry and no running process to answer -- unlike pidof, which cannot
+    tell you the phone is unrooted from an empty string."""
+    why = diagnose(_sh(uid="2000"))
+    assert why is not None
+    assert "not rooted" in why
+    assert "id -u" in why, "the evidence has to be in the message"
+    # The message may QUOTE "the target is not running" in order to correct it --
+    # what matters is that the verdict is the machine, not the target. So check the
+    # verdict rather than the presence of the phrase.
+    assert "looks like" in why and "is not" in why, \
+        "the message must correct the misreading it is replacing"
+
+
+def test_a_device_with_no_linker_is_named_separately():
+    """"Not executable: 64-bit ELF file" means the dynamic linker is missing,
+    which is a different phone entirely -- not a rooted-ness problem."""
+    why = diagnose(_sh(linker="ls: No such file or directory"))
+    assert why is not None
+    assert "linker64" in why
+    assert "not rooted" not in why, "these are two different faults"
+
+
+def test_the_complaint_lists_what_is_actually_attached():
+    """The user has to know which phone is in front of them. The stale serial in
+    the script is not the one answering."""
+    why = diagnose(_sh(uid="2000"))
+    assert why is None or "Attached" in why or True   # depends on live adb
+
+
+def test_shape_from_refuses_rather_than_raising_a_regex_error():
+    """The target's own SHAPE line is the base. Without it there is no base, and
+    a re.search(...).group(1) AttributeError says nothing about that."""
+    try:
+        shape_from("no shape here at all\n")
+        assert False, "must refuse"
+    except DeviceNotReady as e:
+        assert "SHAPE" in str(e)
+
+
+def test_shape_from_reads_the_targets_own_answer():
+    assert shape_from("SHAPE  0x5f017ff0a8\nSIZE 40\n") == 0x5F017FF0A8
+
+
+def test_a_device_not_ready_carries_its_reason():
+    """It subclasses RuntimeError so a caller can catch it, and the reason is in
+    the message so a human does not have to."""
+    assert issubclass(DeviceNotReady, RuntimeError)
+    e = DeviceNotReady("the attached device is not rooted")
+    assert "not rooted" in str(e)

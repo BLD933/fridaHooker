@@ -12,6 +12,7 @@ either could be believed.
 import os, re, subprocess, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hooker import Hook, ModuleMap, RegionMap
+from hooker.devcheck import start_target, shape_from, DeviceNotReady
 
 MASK = ["x0", "x1", "x29", "x30"]
 FIFO = "/data/local/tmp/btg"
@@ -26,20 +27,18 @@ def nm_addr(symbol):
                     if l.split()[-1] == symbol), 16)
 
 
-sh("pkill -9 -f btshape")
-time.sleep(1)
-sh(f"rm -f {FIFO}")
-sh(f"mkfifo {FIFO}")
 sh("chmod 755 /data/local/tmp/btshape")
-sh("nohup /data/local/tmp/btshape exit </dev/null > /data/local/tmp/bte.out 2>&1 &")
-out = ""
-for _ in range(40):
-    out = sh("cat /data/local/tmp/bte.out")
-    if "GATE" in out and "ONESHOT" not in out:
-        break
-    time.sleep(0.5)
-pid = sh("pidof btshape").split()[0]
-shape = int(re.search(r"SHAPE\s+(0x[0-9a-f]+)", out).group(1), 16)
+# Named reasons, not `pidof ...split()[0]` -> IndexError. See hooker/devcheck.py:
+# an unreachable phone, an unrooted phone and a target that did not start all
+# produced the same subscript error, and the one that actually bit was a phone
+# swap rather than anything wrong with this script.
+try:
+    pid, out = start_target(sh, "/data/local/tmp/btshape", ["exit"], FIFO,
+                            "/data/local/tmp/bte.out",
+                            wait_lines=("GATE",), present_absent=("ONESHOT",))
+except DeviceNotReady as e:
+    raise SystemExit(f"\n{e}\n")
+shape = shape_from(out)
 base = shape - nm_addr("g_shape")
 entry = base + nm_addr("oneshot")
 
