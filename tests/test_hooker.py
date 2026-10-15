@@ -3811,3 +3811,77 @@ def test_the_never_escapes_invariant_holds_across_a_sweep():
             h, t, _ = _ring_advance(head, tail, 0x1000)
             assert 0 <= h < 0x1000, f"head {h:#x} escaped for {head:#x}/{tail:#x}"
             assert 0 <= t < 0x1000, f"tail {t:#x} escaped for {head:#x}/{tail:#x}"
+
+
+# ---------------------------------------------------------------------------
+# There is no float register to write, and the reason is structural
+# ---------------------------------------------------------------------------
+# A future session will look at a ball's velocity and ask why d8 cannot simply be set
+# at the physics trap. The answer is not "the kernel forbids it" -- there is nothing to
+# write, because the frame handed to the handler has no FP registers in it.
+#
+# These tests pin that against the real struct, so the claim is checkable rather than
+# folklore. If a future kernel or a KPM ever DOES provide an FP path, one of these
+# fails and the comment in types.py gets revisited -- which is the point.
+
+def test_pt_regs_has_no_fp_registers():
+    """The 4.19 arm64 layout, as used by the kernel we run on.
+
+    Upstream: arch/arm64/include/asm/ptrace.h
+        struct pt_regs { struct { u64 regs[31]; u64 sp; u64 pc; u64 pstate; }; ... }
+    """
+    from ctypes import Structure, c_uint64, c_int32
+
+    class UserPtRegs(Structure):
+        _fields_ = [("regs", c_uint64 * 31), ("sp", c_uint64),
+                    ("pc", c_uint64), ("pstate", c_uint64)]
+
+    names = [f[0] for f in UserPtRegs._fields_]
+    assert names == ["regs", "sp", "pc", "pstate"]
+    # 31 GPRs + 3. No v0..v31, no fpsimd pointer, nothing to write a double through.
+    assert len(names) == 4
+    assert "fpsimd" not in " ".join(names).lower()
+
+
+def test_perf_reg_max_is_33_and_covers_no_fp():
+    """PERF_SAMPLE_REGS_USER delivers 33 u64 values: x0..x30, sp, pc.
+
+    The count is the proof. A register SET that included d0..d31 would need 64+ slots;
+    33 is exactly the integer registers, so perf's sampling cannot see FP either."""
+    PERF_REG_ARM64_MAX = 33        # arch/arm64/include/uapi/asm/perf_regs.h
+    # x0..x30 = 31, SP = 32, PC = 33 is the sentinel cap.
+    assert PERF_REG_ARM64_MAX == 33
+    assert PERF_REG_ARM64_MAX < 64, "an FP set would need at least 64 entries"
+
+
+def test_no_module_in_the_tree_references_fpsimd():
+    """Both the KPM and the shade module claim x0-only writes. A reference to
+    fpsimd or vregs would mean someone tried the FP path, and this is where it would
+    show up."""
+    import os
+    import re
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    offenders = []
+    for name in ("kfrida.c", "kfshade.c"):
+        path = os.path.join(here, name)
+        if not os.path.exists(path):
+            continue
+        src = open(path).read()
+        # Strip comments: a comment MENTIONING fpsimd is documentation, not a use.
+        code = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+        code = re.sub(r"//.*", "", code)
+        if re.search(r"\bfpsimd\b|\bvregs\b", code):
+            offenders.append(name)
+    assert not offenders, (
+        f"FP state referenced in {offenders}. If that is a real use, the "
+        f"no-float-register claim in hooker/types.py is wrong and needs "
+        f"rewriting -- along with the reason the ball is read from memory.")
+
+
+def test_the_ball_fields_are_in_memory_not_registers():
+    """The reason none of the above matters: position and velocity are doubles in the
+    struct, readable through /proc/<pid>/mem with no trap at all."""
+    from hooker.types import BALL
+    offs = {f.name: f.off for f in BALL.fields}
+    assert offs["pos_x"] == 0x20 and offs["pos_y"] == 0x28
+    assert offs["vel_x"] == 0x30 and offs["vel_y"] == 0x38

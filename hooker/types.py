@@ -40,6 +40,36 @@ _FMT = {"f64": "<d", "f32": "<f", "u64": "<Q", "i64": "<q", "ptr": "<Q",
         "u32": "<I", "i32": "<i", "u8": "<B"}
 
 
+# WHY NO FLOAT REGISTERS
+# ---------------------
+# The obvious way to change a ball's velocity would be to write d8 in a register at the
+# physics trap. That is not available here, and it is worth recording WHY, because the
+# reason is not "the kernel forbids it" -- it is that there is nothing to write.
+#
+#   struct pt_regs is u64 regs[31]; u64 sp; u64 pc; u64 pstate;
+#   perf_reg_value() returns regs->regs[idx] and caps idx at PERF_REG_ARM64_MAX (33).
+#
+# There is no v0..v31 in that struct. perf's register SAMPLING has no FP path because
+# the registers are not in the frame it is handed. A write to regs->regs[n] lands in the
+# physical register; there is no equivalent store for d0.
+#
+# THE REACHABLE PATH, AND ITS TRAP. The live FP state is
+# current->thread.uw.fpsimd_state.vregs[], so writing THAT is possible. It is also a
+# trap, of the exact kind this file exists to warn about: unless the kernel knows the
+# hardware registers are stale, it will not reload vregs[] on return from the exception,
+# and the thread resumes with whatever was physically in d0. So an edit to vregs[] is a
+# correct-looking store into a struct nobody reads -- no error, no effect.
+# The state must be flushed first (TIF_FOREIGN_FPSTATE, or the equivalent save/restore).
+#
+# API NAMES DIFFER BY VERSION. 4.19 declares fpsimd_save_state/fpsimd_load_state.
+# fpsimd_restore_current_state and fpsimd_update_current_state are LATER additions, so a
+# 5.x recipe does not build here. That is a loud failure, which is the good kind.
+#
+# NONE OF THIS IS NEEDED. Position and velocity are doubles at ball+0x20 and ball+0x30,
+# in MEMORY, and Memory reads them. The register machinery is for corrupting a shot,
+# not observing one.
+
+
 def _device_type(t: str) -> str:
     """The chase type the DEVICE understands, for a struct field's type.
 
