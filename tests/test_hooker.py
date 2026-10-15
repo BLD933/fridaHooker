@@ -3277,3 +3277,178 @@ def test_a_device_not_ready_carries_its_reason():
     assert issubclass(DeviceNotReady, RuntimeError)
     e = DeviceNotReady("the attached device is not rooted")
     assert "not rooted" in str(e)
+
+
+# ---------------------------------------------------------------------------
+# A tgid where a tid is required: accepted, records nothing, no error
+# ---------------------------------------------------------------------------
+# `perf_event_open`'s pid field wants a TID. A single-threaded process has tgid == tid,
+# so passing the pid there is invisible and correct. The moment the target has a second
+# thread -- this game has ~280 -- the same mistake is accepted by the kernel and
+# records nothing. Zero traps, no error, and the same shape as "this code never runs".
+#
+# kh/ caught this in its own README and resolves the tid automatically. hooker/ did not,
+# so it is caught here at the one place every call goes through.
+
+class _TidDevice:
+    """A Device whose shell answers the two questions the guard asks."""
+
+    def __init__(self, tids):
+        self.tids = tids
+        self.commands = []
+
+    def sh(self, cmd, timeout=60):
+        self.commands.append(cmd)
+        import re as _r
+        # Only the GROUP LEADER has /proc/<tgid>/task listing every thread. A
+        # non-leader tid has no task directory of its own, which is what
+        # ls reports for it -- and counting that as zero is what makes it a tid.
+        m = _r.search(r"/proc/(\d+)/task", cmd)
+        pid = m.group(1) if m else None
+        is_leader = pid == self.tids[0]
+        if "wc -l" in cmd:
+            return str(len(self.tids)) if is_leader else "0"
+        if cmd.startswith("ls /proc"):
+            return " ".join(self.tids) if is_leader else ""
+        return ""
+
+
+def _tid_dev(tids):
+    from hooker.device import Device
+    d = Device.__new__(Device)
+    d.serial = ""
+    d.sukey = "su"
+    d._adb = ["adb"]
+    d.sh = _TidDevice(tids).sh
+    d._tids_probe = _TidDevice(tids)
+    return d
+
+
+def test_a_multi_threaded_pid_is_recognised_as_a_tgid():
+    d = _tid_dev(["1000", "1001", "1002", "1003"])
+    assert d.is_tgid(1000) is True
+
+
+def test_a_single_threaded_pid_is_its_own_tid():
+    """tgid == tid for a one-thread process, so the mistake is INVISIBLE there and
+    every result is correct. That is why it survives testing and then bites on the
+    real target."""
+    d = _tid_dev(["1000"])
+    assert d.is_tgid(1000) is False
+
+
+def test_require_tid_names_the_fault_and_the_fix():
+    d = _tid_dev(["1000", "1001", "1002"])
+    try:
+        d.require_tid(1000)
+        assert False, "a tgid must be refused where a tid is required"
+    except RuntimeError as e:
+        msg = str(e)
+        assert "thread group" in msg
+        assert "records nothing" in msg, "must say it fails SILENTLY, which is the trap"
+        assert "thread_reaching" in msg, "must name the way out"
+
+
+def test_require_tid_passes_a_real_tid_through_unchanged():
+    d = _tid_dev(["1000", "1001", "1002"])
+    assert d.require_tid(1001) == "1001"
+
+
+def test_the_guard_reaches_every_call_site_that_arms():
+    """Four methods arm through hook.tid. One guard in the wrong place leaves three
+    paths open, and the failure is a silent zero rather than a crash."""
+    import inspect
+    import hooker.hook as H
+    src = inspect.getsource(H.Hook)
+    for name in ("watch_here", "capture_at", "exit_at", "capture_multi"):
+        body = src.split(f"def {name}", 1)[1].split("\n    def ", 1)[0]
+        assert "require_tid" in body, f"{name} arms without checking tid vs tgid"
+
+
+# ---------------------------------------------------------------------------
+# The test file has module-level state, and a duplicate name is NOT scoped
+# ---------------------------------------------------------------------------
+# Three times now, a new test block defined a name that already existed at module
+# scope and every test after it failed in a way that looked like a code change had
+# broken something unrelated:
+#
+#   MAPS         -- shadowed the fixture eight ModuleMap tests parse
+#   IS_MAPPED_MAPS, the second MAPS, the same collision arriving from a merge
+#   _dev        -- shadowed the helper the ball-trap tests use
+#
+# A duplicate assignment in Python is not local. It rebinds the module attribute,
+# so every function that looks the name up afterwards -- including ones defined
+# textually ABOVE it -- sees the new value. It is the one Python feature that makes
+# "append a test to the end" unsafe in a file this size.
+#
+# So the names are checked. Cheap, and it turns a class of confusing failure into
+# an immediate one.
+
+import ast as _ast
+import os as _os
+import re as _re
+
+
+def _test_module_globals():
+    """Every name bound at module scope in tests/test_hooker.py, with its line."""
+    here = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+    path = _os.path.join(here, "tests", "test_hooker.py")
+    tree = _ast.parse(open(path).read())
+    bound = {}
+    for node in tree.body:
+        if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef,
+                             _ast.ClassDef)):
+            bound.setdefault(node.name, node.lineno)
+        elif isinstance(node, _ast.Assign):
+            for t in node.targets:
+                if isinstance(t, _ast.Name):
+                    bound.setdefault(t.id, node.lineno)
+    return bound
+
+
+def test_no_name_is_bound_twice_at_module_scope():
+    """The check that would have caught all three.
+
+    Deliberately structural rather than a list of known-bad names: a list only
+    catches the collisions someone remembered, and this has happened three times
+    from three different directions.
+    """
+    path = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))),
+                         "tests", "test_hooker.py")
+    tree = _ast.parse(open(path).read())
+    seen = {}
+    dupes = []
+    for node in tree.body:
+        names = []
+        if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef,
+                             _ast.ClassDef)):
+            names = [node.name]
+        elif isinstance(node, _ast.Assign):
+            names = [t.id for t in node.targets if isinstance(t, _ast.Name)]
+        for n in names:
+            if n in seen:
+                dupes.append(f"{n} (lines {seen[n]} and {node.lineno})")
+            else:
+                seen[n] = node.lineno
+    assert not dupes, (
+        "duplicate module-level names in the test file: "
+        + ", ".join(dupes)
+        + ". A Python rebind is not scoped -- every function that looks the name up "
+          "afterwards sees the new value, including ones defined textually above it. "
+          "That has broken three unrelated groups of tests here.")
+
+
+def test_the_two_device_fakes_do_not_collide():
+    """The two fakes answer different questions and must not share a name."""
+    g = _test_module_globals()
+    assert "_dev" in g, "the ball-trap helper"
+    assert "_tid_dev" in g, "the tgid helper"
+    assert "_dev_with_maps" in g, "the maps helper"
+    assert "_dev_w" in g, "the kpm helper"
+
+
+def test_the_two_map_fixtures_do_not_collide():
+    g = _test_module_globals()
+    assert "MAPS" in g
+    assert "IS_MAPPED_MAPS" in g
+    assert "ENGINE_MAPS" in g

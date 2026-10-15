@@ -21,7 +21,6 @@ Deliberately a plain function, not a fixture: these are runnable scripts, not te
 import os
 import re
 import subprocess
-import sys
 import time
 
 GATE_LINE = "GATE"
@@ -123,7 +122,7 @@ def shape_from(out: str) -> int:
     m = re.search(r"SHAPE\s+(0x[0-9a-fA-F]+)", out)
     if not m:
         raise DeviceNotReady(
-            f"the target printed no SHAPE line, so its base cannot be derived.\n"
-            f"    Output was:\n"
+            "the target printed no SHAPE line, so its base cannot be derived.\n"
+            "    Output was:\n"
             + "\n".join("      " + l for l in out.splitlines()[:8]))
     return int(m.group(1), 16)

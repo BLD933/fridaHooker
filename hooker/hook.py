@@ -348,6 +348,7 @@ class Hook:
         """Watch, using an already-known tid. Never spends the two-minute search."""
         if not self.tid:
             raise RuntimeError("hook.tid is unset; use watch() to find it first")
+        self.device.require_tid(self.tid)
         return self._watcher.watch(self.tid, func_addr, regs, secs)
 
     def capture_at(self, addr: int, regs, secs: int = 15, n_want: int = 1) -> dict:
@@ -366,6 +367,7 @@ class Hook:
         """
         if not self.tid:
             raise RuntimeError("hook.tid is unset; set it or use watch() to find it")
+        self.device.require_tid(self.tid)
         res = self._watcher.trap(self.tid, addr, regs, secs, n_want)
         return res.first() or {}
 
@@ -464,6 +466,7 @@ class Hook:
         """
         if not self.tid:
             raise RuntimeError("hook.tid is unset; set it or use watch() to find it")
+        self.device.require_tid(self.tid)
         from .exit import ExitHook
         return ExitHook(self._watcher, regions or self.regions).capture(
             self.tid, addr, regs=regs, secs=secs, depth=depth,
@@ -482,6 +485,7 @@ class Hook:
         """
         if not self.tid:
             raise RuntimeError("hook.tid is unset; set it or use watch() to find it")
+        self.device.require_tid(self.tid)
         res = self._watcher.trap_multi(self.tid, addrs, regs=regs, secs=secs,
                                        n_want=n_want)
         return {a: (r.first() or {}) for a, r in res.items()}
@@ -498,6 +502,7 @@ class Hook:
         """
         if not self.tid:
             raise RuntimeError("hook.tid is unset; set it or use watch() to find it")
+        self.device.require_tid(self.tid)
         res = self._watcher.trap_multi(self.tid, addrs, regs=regs, secs=secs,
                                        n_want=n_want, depth=depth)
         return {a: (r.frames if r.fired else None) for a, r in res.items()}

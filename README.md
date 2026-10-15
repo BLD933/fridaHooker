@@ -54,6 +54,31 @@ nonsense. This produced two confidently wrong answers.
 **A silent control invalidates a run.** If the control does not fire, the result is not
 evidence of absence.
 
+## If a probe reports zero hits
+
+`data_head` staying at 0 is a property of the **mmap ring**, not of breakpoints — the
+breakpoint fires, the kernel just has nowhere to put the record. Five causes, all of which
+present as the same silent zero:
+
+1. **`sample_period = 0`.** Counting-only; no record is ever written. Must be ≥ 1.
+2. **`sample_type` with no `PERF_SAMPLE_IP`.** Nothing to record, so nothing is written.
+3. **A pid that is really a tgid.** The `pid` field wants a **tid**. A tgid is accepted
+   and records nothing, silently.
+4. **An mmap too small to hold the ring.** `data_offset` is an offset *into* the mapping,
+   so mapping only the metadata page leaves the ring outside it and `data_head` reads 0
+   forever. Needs metadata + data pages in one mapping.
+5. **A uid-0 target.** The kernel declines to schedule it. Test harnesses must run as an
+   ordinary user.
+
+`rdwatch.c` / `rdsample.c` / `rdbt.c` all set `sample_period = 1`, `PERF_SAMPLE_IP`, and
+a 9-page mapping, so they do not hit 1, 2 or 4. `kh/` resolves the tid itself.
+
+The full list, with the `perf_event_mmap_page` field offsets, is in
+[`README-kh.md`](README-kh.md) under "Gotchas". **Read it before concluding that
+breakpoints do not work on this device** — that conclusion was reached once, from a
+control that never executed, and the document asserting it has been replaced by
+[`docs/HW-BREAKPOINTS-RETRACTED.md`](docs/HW-BREAKPOINTS-RETRACTED.md).
+
 ## Not working
 
 We cannot aim a shot. The angle and power are computed in code that is not part of this

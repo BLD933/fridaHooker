@@ -189,11 +189,21 @@ class Memory:
         """
         if n <= 0:
             return []
-        blob = self.read(addr, n * width, pid)
-        if blob is None or len(blob) < n * width:
+        # The stride is the STRUCT's size, not the width the caller asked for. They
+        # agree for every current caller ("<d" is 8, "<i" is 4) so using `width`
+        # changes nothing today -- and that is exactly why it is worth pinning: a
+        # future caller passing a mismatched pair would get silently overlapping
+        # fields, each a plausible number, with nothing to say so.
+        stride = struct.calcsize(fmt)
+        if stride != width:
+            raise ValueError(
+                f"width {width} does not match {fmt!r}, which unpacks {stride} bytes. "
+                f"The stride is the struct size; passing the wrong one overlaps the "
+                f"values and returns numbers that look right.")
+        blob = self.read(addr, n * stride, pid)
+        if blob is None or len(blob) < n * stride:
             return [None] * n
-        one = struct.calcsize(fmt)
-        return [struct.unpack_from(fmt, blob, i * width)[0] for i in range(n)]
+        return [struct.unpack_from(fmt, blob, i * stride)[0] for i in range(n)]
 
     def save(self, addrs, size: int, pid=None) -> dict:
         """Snapshot raw bytes at each address, for restore."""
