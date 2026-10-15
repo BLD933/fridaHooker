@@ -168,7 +168,7 @@ class Interceptor:
         secs is a quarter of the remaining wait, not a fixed 2s. A capture_at is an
         adb round trip, so asking for 2s of trap inside a 6s budget burns a third of
         it per attempt and the loop manages two or three; on a function called once a
-        second that is a coin flip dressed up as a wait. */
+        second that is a coin flip dressed up as a wait.
         """
         budget = max(0.0, wait)
         attempt = 0
