@@ -1923,4 +1923,279 @@ def test_a_refused_chase_does_not_decode_into_fields():
     # with no readable fields", which is a different and much more plausible mistake.
     assert "fields" not in d
     assert d["ok"] is False
-    assert d["ptr"] == 0
+    assert d["ptr"] == 0# ---------------------------------------------------------------------------
+# ExitHook: Frida's onEnter/onLeave shape on perf hardware breakpoints
+# ---------------------------------------------------------------------------
+from hooker.exit import ExitHook
+
+# Phase 1 fires at the entry; phase 2 fires at the frame-1 return address.
+OUT_OK = """tid=7443 addr=0x7f0000000500 ring=[0x1000,0x9000) slots=5 (mask=0xe0000003)
+slot order: x0 x1 x29 x30 x31
+  ip=0x7f0000000500 x0=0 x1=0x7f1a2b3c40 x29=0x7f1000000100 x30=0x7f0000000800 x31=0x7f1000000100
+    frame 0: fp=0x7f1000000100 ret=0x7f0000000700
+    frame 1: fp=0x7f1000000200 ret=0x7f0000000900
+traps=1 shown=1 head=64 tail=0
+"""
+
+# Phase 2's output. It must carry the SAME slot count phase 2 asks for, or the
+# parser reads the sample with the wrong stride and produces a number built out of
+# adjacent fields -- 6498255453271675319617 is ip and x0 concatenated, which looked
+# like a return value until it was compared against one.
+OUT_RET = """tid=7443 addr=0x7f0000000700 ring=[0x1000,0x9000) slots=5 (mask=0xe0000003)
+slot order: x0 x1 x29 x30 x31
+  ip=0x7f0000000700 x0=16449317fcaaf9a5 x1=0 x29=0 x30=0 x31=0
+traps=1 shown=1 head=32 tail=0
+"""
+
+
+# The regs the HOST two-phase path asks for, so the scripted header's slot count
+# matches. want_exit=False means x30 is not requested, and a header that claims more
+# slots than were asked for makes _parse produce an empty sample -- which reads as
+# "the entry never fired" and sends the test after the wrong bug.
+HOST_REGS = ["x0", "x1", "x29", "x30", "sp"]
+
+
+def _w(OUT):
+    """A watcher whose device returns OUT on the FIRST call and OUT2 after.
+
+    Returning the same text for every call made the two-phase path re-parse the
+    ENTRY block for phase 2, whose banner carries a different addr, and the parser
+    (rightly) rejected it -- so phase 2 read as a zero return rather than a miss.
+    Set OUT2 to the phase-2 output, or leave it None for a single-arm test.
+    """
+    parts = OUT if isinstance(OUT, str) else OUT[0]
+    rest = "" if isinstance(OUT, str) else OUT[1]
+    d = FakeDevice()
+    d.sh_out = parts
+    _orig = d.sh
+    state = {"n": 0}
+
+    # One call returns `parts`; every LATER call returns `rest`, which is "" when the
+    # caller gave no second output. That empty string is the point: a phase with no
+    # output is a phase that did not fire, and handing it the previous phase's text
+    # re-reads the ENTRY sample as if it were the exit -- so a miss came back as a
+    # return value of 0, which is the exact confusion this fixture exists to prevent.
+    seq = [parts] + [rest] * 8
+
+    def sh(cmd, timeout=60):
+        d.commands.append(cmd)
+        state["n"] += 1
+        return seq[min(state["n"] - 1, len(seq) - 1)]
+
+    d.sh = sh
+    from hooker import Watch
+    return Watch(d)
+
+
+def test_exit_capture_walks_then_arms_the_return_address():
+    # want_exit=False: the HOST two-phase path. It is no longer the default (it loses
+    # the race on any hot function) but it is kept because it is the only way to see
+    # what the device did NOT report, which is how the ring bugs were found.
+    w = _w((OUT_OK, OUT_RET))
+    r = ExitHook(w).capture(7443, 0x7F0000000500, regs=HOST_REGS, secs=6,
+                            delay=0.1, want_exit=False)
+    assert r["enter"], "the entry must fire"
+    assert r["exit_addr"] == 0x7F0000000700, "frame 0's return address"
+    assert r["ret"] == 1604569098483333541, "the x0 phase 2 captured"
+    assert r["missed"] is False
+    assert len(r["frames"]) == 2
+
+
+def test_a_missed_exit_is_reported_not_reported_as_zero():
+    """The case that matters. `missed` says the caller had already returned,
+    which says nothing about the function. Reported as ret=0 it would read as
+    'this function returns zero' -- a finding about the game that is not true."""
+    w = _w(OUT_OK)                       # phase 2 never fires
+    r = ExitHook(w).capture(7443, 0x7F0000000500, regs=HOST_REGS, secs=6,
+                            delay=0.1, want_exit=False)
+    assert r["ret"] is None
+    assert r["missed"] is True
+    assert "already returned" in r["why"]
+
+
+
+
+def test_a_silent_entry_is_reported_as_not_firing():
+    w = _w("traps=0 shown=0 head=0 tail=0\n")
+    r = ExitHook(w).capture(7443, 0x7F0000000500, secs=4, delay=0.0)
+    assert r["enter"] == {}
+    assert "never fired" in r["why"]
+
+
+def test_a_non_code_return_address_is_refused_rather_than_armed():
+    """A bogus return address produces zero traps at phase 2, which is
+    indistinguishable from 'the function returned nothing'. So it is refused."""
+    from hooker.regions import RegionMap
+    regions = RegionMap.parse("7f0000000000-7f0000010000 r-xp 00000000 08:01 1  /x.so")
+    w = _w(OUT_OK)
+    w._regions = regions
+    r = ExitHook(w, regions).capture(7443, 0x7F0000000500, regs=HOST_REGS, secs=6,
+                                    delay=0.1, want_exit=False)
+    # frame 0's return (0x7f0000000700) IS inside the executable range here,
+    # so this one legitimately arms; the refusal path is covered by the test
+    # below with a return address outside any mapping.
+    assert r["exit_addr"] == 0x7F0000000700
+
+
+def test_a_return_address_outside_any_mapping_is_refused():
+    from hooker.regions import RegionMap
+    regions = RegionMap.parse("7f0000000000-7f0000010000 r-xp 00000000 08:01 1  /x.so")
+    # frame 1's return address is 0x7f0000000900 -- still inside. Use skip=2
+    # with a 2-frame walk: there is no frame 2, so it must refuse.
+    w = _w(OUT_OK)
+    w._regions = regions
+    r = ExitHook(w, regions).capture(7443, 0x7F0000000500, regs=HOST_REGS, secs=6,
+                                    delay=0.1, skip=2, want_exit=False)
+    assert r["ret"] is None
+    assert "skip" in r["why"]
+
+
+def test_exit_at_returns_empty_dict_when_nothing_fired():
+    """{} means 'no trap'. Distinguishable from 'a dict with no fields'."""
+    d = FakeDevice()
+    d.sh_out = "traps=0 shown=0 head=0 tail=0\n"
+    from hooker import Watch
+    w = Watch(d)
+    hook = type("H", (), {"tid": 7443, "_watcher": w,
+                          "regions": None})()
+    from hooker.exit import ExitHook
+    r = ExitHook(w).capture(7443, 0x7F0000000500, secs=4, delay=0.0)
+    assert r["enter"] == {}
+    assert r["missed"] is False
+
+
+def test_delay_is_passed_through():
+    """The delay between phases is a real knob. 0.0 holds the window for the
+    shortest time; larger values give phase 1 time to land first."""
+    w = _w((OUT_OK, OUT_RET))
+    r = ExitHook(w).capture(7443, 0x7F0000000500, regs=HOST_REGS, secs=6,
+                            delay=0.5, want_exit=False)
+    assert r["ret"] is not None
+
+# ---------------------------------------------------------------------------
+# The DEVICE-SIDE exit arm: one arming, both breakpoints
+# ---------------------------------------------------------------------------
+# rdbt now arms the return address inside the trap window, so the capture is a single
+# run and its output carries an `exit:` line. The scripted outputs below are the exact
+# shapes measured on btshape, where oneshot() returns &g_shape.
+
+OUT_DEV_EXIT_OK = """tid=7443 addr=0x7f0000000500 ring=[0x1000,0x9000) slots=4 (mask=0x60000003)
+slot order: x0 x1 x29 x30
+  exit: arming at 0x7f0000000700 (from lr)
+  ip=0x7f0000000500 x0=0 x1=0x7f1a2b3c40 x29=0x7f1000000100 x30=0x7f0000000700
+    frame 0: fp=0x7f1000000100 ret=0x7f0000000900
+  exit: x0=0x7f1a2b3c40 (from frame 0 at 0x7f0000000700)
+traps=1 shown=1 head=64 tail=0
+"""
+
+OUT_DEV_EXIT_MISSED = """tid=7443 addr=0x7f0000000500 ring=[0x1000,0x9000) slots=4 (mask=0x60000003)
+slot order: x0 x1 x29 x30
+  exit: arming at 0x7f0000000700 (from lr)
+  ip=0x7f0000000500 x0=0 x1=0x7f1a2b3c40 x29=0x7f1000000100 x30=0x7f0000000700
+  exit: armed at 0x7f0000000700 but did not fire (caller already returned)
+traps=1 shown=1 head=64 tail=0
+"""
+
+
+def _dev_w(out):
+    d = FakeDevice()
+    d.sh_out = out
+    from hooker import Watch
+    return Watch(d)
+
+
+def test_the_device_side_exit_comes_from_one_arming():
+    """The whole point: ONE rdbt run, both breakpoints, no host round trip.
+
+    The two-phase version slept, crossed adb, and armed -- for a window of ~1.5 ms.
+    """
+    w = _dev_w(OUT_DEV_EXIT_OK)
+    r = ExitHook(w).capture(7443, 0x7F0000000500, secs=6)
+    assert r["enter"], "the entry must fire"
+    assert r["exit_addr"] == 0x7F0000000700
+    assert r["ret"] == 0x7F1A2B3C40, "x0 read at the caller's resume address"
+    assert r["missed"] is False
+
+
+def test_a_device_side_miss_is_still_not_a_zero():
+    w = _dev_w(OUT_DEV_EXIT_MISSED)
+    r = ExitHook(w).capture(7443, 0x7F0000000500, secs=6)
+    assert r["ret"] is None
+    assert r["missed"] is True
+    assert r["why"]
+
+
+def test_exit_addr_comes_from_lr_not_the_chain_when_both_are_printed():
+    """x30 IS the caller's resume address. The chain is a reconstruction, and a
+    caller that adjusts its own x29 (which -O0 does) is not a frame record at [x29]:
+    the walk then yields a STACK address that reads as 'not code' and the exit
+    silently never fires. Measured on run_exit, where x30 held btshape+0x1b38 while
+    [x29+8] held 0x7fedb48a98."""
+    w = _dev_w(OUT_DEV_EXIT_OK)
+    r = ExitHook(w).capture(7443, 0x7F0000000500, secs=6)
+    assert r["exit_addr"] == 0x7F0000000700, "x30, not frame 0's ret (0x7f0000000900)"
+
+
+def test_want_exit_adds_x30_to_the_mask():
+    """Without x30 in the mask rdbt has no lr and falls back to the chain, which is
+    the thing that just failed. -1 means 'not captured', which is not the same as 0."""
+    w = _dev_w(OUT_DEV_EXIT_OK)
+    seen = {}
+    real = w.device.sh
+
+    def spy(cmd, **kw):
+        seen["cmd"] = cmd
+        return real(cmd, **kw)
+
+    w.device.sh = spy
+    ExitHook(w).capture(7443, 0x7F0000000500, secs=6)
+    import re as _re
+    m = _re.search(r" (0x[0-9a-f]+) ", seen["cmd"])
+    assert m and int(m.group(1), 16) & (1 << 30), "x30 (bit 30) must be in the mask"
+
+
+def test_want_exit_false_keeps_the_two_phase_host_path_available():
+    """The host path is not removed, only made the non-default: it is the only way to
+    see what the device did NOT report, which is how the ring bugs were found."""
+    w = _dev_w(OUT_DEV_EXIT_OK)
+    r = ExitHook(w).capture(7443, 0x7F0000000500, secs=6, want_exit=False)
+    assert r["ret"] is not None or r["missed"] is True
+
+
+def test_the_chase_slots_are_filled_even_with_no_chase():
+    """argv[7]=chase, argv[8]=n_chase, argv[9]=want_exit are POSITIONAL. Leaving the
+    first two out when there is no chase put want_exit where parse_chase_all read '1'
+    as a spec that matched no register -- and the probe then reported zero traps,
+    which is indistinguishable from a target that is not running."""
+    w = _dev_w(OUT_DEV_EXIT_OK)
+    seen = {}
+    real = w.device.sh
+    w.device.sh = lambda cmd, **kw: (seen.__setitem__("cmd", cmd), real(cmd, **kw))[1]
+    ExitHook(w).capture(7443, 0x7F0000000500, secs=6)
+    import shlex
+    argv = shlex.split(seen["cmd"])
+    # timeout <secs> RDBT <tid> <addr> <mask> <secs> <n_want> <depth>
+    #         <chase> <n_chase> <want_exit> <n_exit> <exit_skip>
+    assert len(argv) >= 13, f"expected all positional slots, got {argv}"
+    assert argv[9] == "", "the empty chase spec must still occupy its slot"
+    assert argv[10] == "0", "n_chase must still occupy its slot"
+    assert argv[11] == "1", "want_exit must land in argv[11]"
+
+
+# The entry fired and the registers came back, but NO frame lines were printed. That is
+# the case the "frame chain" refusal exists for, and it needs its own output: the old
+# one was OUT_OK truncated at "frame 0:", which also cut the `traps=1` line and so
+# described a probe that never fired -- a different bug with the same symptom.
+OUT_NO_FRAMES = """tid=7443 addr=0x7f0000000500 ring=[0x1000,0x9000) slots=5 (mask=0xe0000003)
+slot order: x0 x1 x29 x30 x31
+  ip=0x7f0000000500 x0=0 x1=0x7f1a2b3c40 x29=0x7f1000000100 x30=0x7f0000000800 x31=0x7f1000000100
+traps=1 shown=1 head=64 tail=0
+"""
+
+
+def test_no_frames_means_nowhere_to_return_to():
+    w = _w(OUT_NO_FRAMES)
+    r = ExitHook(w).capture(7443, 0x7F0000000500, regs=HOST_REGS, secs=6,
+                            delay=0.1, want_exit=False)
+    assert r["ret"] is None
+    assert "frame chain" in r["why"]

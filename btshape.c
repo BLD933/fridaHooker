@@ -24,6 +24,7 @@ Read-only apart from its own memory.
 #include <fcntl.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 #include <unistd.h>
 
 struct shape {
@@ -53,8 +54,70 @@ __attribute__((noinline, used)) static void spin(void)
 	}
 }
 
-int main(void)
+/* THE FUNCTION THE EXIT TEST ACTUALLY NEEDS: one that RETURNS.
+ *
+ * spin() does not return -- it is an infinite loop -- so an exit capture armed at its
+ * return address has nothing to capture. The arm reached the address correctly and
+ * reported "did not fire", which is indistinguishable from a broken arm; the difference
+ * is that this one returns, so the caller really does resume at an address the probe
+ * can trap on.
+ *
+ * The return value is &g_shape, an address main printed at startup, so the captured x0
+ * has something to be checked against rather than merely being non-zero.
+ *
+ * noinline so the entry is a real breakpoint site, and the call goes through a POINTER
+ * so main's own frame is the one on the stack -- a direct call from main gets routed
+ * through __libc_start_main, which puts libc's return address in frame 0 instead.
+ */
+__attribute__((noinline, used)) static struct shape *oneshot(void)
 {
+	printf("ONESHOT %p\n", (void *)oneshot);
+	fflush(stdout);
+	/* Return only after the probe's arming has had time to land. A breakpoint is
+	 * armed asynchronously relative to the return it is meant to catch, and a
+	 * function that returns instantly gives the arm no window at all. So the
+	 * return is DELIBERATELY delayed -- not to make the test pass, but because
+	 * "did not fire" from a zero-width window says nothing about the mechanism.
+	 * The honest test of the arm is a function whose return is far enough away to
+	 * be observable at all. */
+	usleep(400000);
+	return &g_shape;
+}
+
+/* The exit-capture path: gate, call oneshot(), print what came back.
+ *
+ * Separate from main() because main() never returns on the gated path -- it calls spin()
+ * and falls off the end, so there is no return address in btshape for a caller to resume
+ * at. oneshot() gives the test a call with a real caller and a real return.
+ */
+__attribute__((noinline, used)) static int run_exit(void)
+{
+	struct shape *(*fn)(void) = oneshot;
+	struct shape *got;
+
+	got = fn();
+	printf("RETADDR %p\n", (void *)got);
+	fflush(stdout);
+
+	/* PARK, and this is load-bearing rather than tidiness.
+	 *
+	 * Without it main returns, the process exits, and the whole address space goes
+	 * with it. rdbt then preads the trap's x29 and gets ENOENT -- not because the
+	 * frame walk is wrong but because there is no longer a process to read. That is
+	 * indistinguishable from a broken probe, which is the failure this project keeps
+	 * paying for: a zero trap, an empty frame chain, and no stated reason.
+	 *
+	 * Parking keeps the stack -- and therefore the frame the exit was taken from --
+	 * alive long enough to be read.
+	 */
+	for (;;)
+		usleep(200000);
+}
+
+int main(int argc, char **argv)
+{
+	const char *mode = argc > 1 ? argv[1] : "spin";
+
 	printf("SHAPE  %p\n", (void *)&g_shape);
 	printf("SIZE   %zu\n", sizeof(struct shape));
 	/* PRINT THE OFFSETS. The compiler pads `ratio` from 4 to 8 to align the
@@ -125,6 +188,8 @@ int main(void)
 	 */
 	{
 		void (*fn)(void) = spin;
+		if (!strcmp(mode, "exit"))
+			return run_exit();
 		fn();
 	}
 	return 0;

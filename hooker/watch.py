@@ -118,6 +118,15 @@ class WatchResult:
     # Where this capture was written, when `save=` was passed. None otherwise -- a
     # capture that is not persisted has to say so rather than appear merely forgotten.
     saved_to: str | None = None
+    # Set by the exit-hook path so a caller can tell "captured the return value" from
+    # "the caller had already returned". Collapsing those is how a function returning
+    # 412.5 ends up reported as one returning 0.
+    exit_of: str = ""
+    exit_missed: bool = False
+    # The device-side exit capture, as {ret, addr, frame, missed, why}. Populated only
+    # when `want_exit=` asked for it; otherwise every key is at its empty default and
+    # `ret` is None, which is NOT the same as a function that returned zero.
+    exit: dict = field(default_factory=dict)
     # One entry per trap that chased: (reg, pointer_value, [(off, type, value, via)]).
     # Several entries means several samples, which is how a caller tells a stable value
     # from a single reading of something that moves every frame.
@@ -650,7 +659,8 @@ class Watch:
 
     def bt_trap(self, tid, addr: int, regs=None, secs: int = 20,
                 n_want: int = 1, depth: int = 16,
-                chase=None, n_chase: int = 1, save=None, as_=None) -> WatchResult:
+                chase=None, n_chase: int = 1, save=None, as_=None,
+                want_exit: int = 0, n_exit: int = 1, exit_skip: int = 0) -> WatchResult:
         """Arm a breakpoint and walk the x29 frame chain at each trap.
 
         rdbt, not rdwatch: it reads [fp] and [fp+8] for each frame INSIDE the trap
@@ -679,6 +689,12 @@ class Watch:
         regs = list(regs) if regs else list(DEFAULT_REGS)
         if "x29" not in regs:
             regs = regs + ["x29"]
+        # x30 only matters for want_exit, where it is the caller's resume address and
+        # is preferred over the frame chain -- a caller that adjusts its own x29 is not
+        # a frame record, and the chain then yields a stack address instead of code.
+        # Adding it unconditionally costs one comparator, and rdbt's pool has room.
+        if want_exit and "x30" not in regs:
+            regs = regs + ["x30"]
         # `as_` is how a chased pointer becomes NAMED fields rather than a bare address.
         # An ArgSpec carries both halves -- the register holding the pointer and the
         # struct it points at -- so `chase=ball_at("x1")` is the whole ordinary case.
@@ -729,6 +745,23 @@ class Watch:
             # reported "1 spec, first 0 traps" and carried on. A chase that silently
             # chases nothing while looking successful is worse than no chase at all.
             cmd += f" '{chase_spec(chase)}' {n_chase}"
+        elif want_exit:
+            # The slots are POSITIONAL on the device (argv[7]=chase, argv[8]=n_chase,
+            # argv[9]=want_exit), so with no chase they must still be filled. Skipping
+            # them put want_exit in argv[7] where parse_chase_all read "1" as a spec
+            # that matched no register -- and the probe reported zero traps, which is
+            # indistinguishable from a target that is not running.
+            cmd += " '' 0"
+        if want_exit:
+            # The exit arm has to be a DEVICE-side thing, and the reason is structural
+            # rather than a matter of tuning. A hardware breakpoint does not stop the
+            # thread: the kernel consumes the exception and the caller resumes ~1.5 ms
+            # later. Arming the second breakpoint from here means sleeping, an adb round
+            # trip, and an ioctl -- all longer than the window. So rdbt walks the chain
+            # and arms the return address inside the trap window, before the thread runs
+            # on. `exit_skip` chooses which frame's [x29+8] to use, for the same reason
+            # ExitHook.skip exists: a C main() is reached through __libc_start_main.
+            cmd += f" {int(want_exit)} {int(n_exit)} {int(exit_skip)}"
         out = self.device.sh(cmd + " 2>&1", timeout=secs + 25)
 
         res = self._parse(out, tid, addr)
@@ -763,6 +796,7 @@ class Watch:
                 continue
             frames.append((fp, ret))
         res.frames = frames[:depth]
+        res.exit = self._parse_exit(out)
         res.chase = self._parse_chase(out)
         # Typed decoding of whatever was chased. The device already read the bytes inside
         # the trap window, so this names them here rather than re-reading them -- a
@@ -826,6 +860,43 @@ class Watch:
         out["ok"] = True
         out["fields"] = got
         return out
+
+    @staticmethod
+    def _parse_exit(out: str) -> dict:
+        """Read the device-side exit line into {ret, addr, frame, why}.
+
+        rdbt arms the return address INSIDE the trap window, so this is the value the
+        function actually returned -- not the value it was going to return, and not a
+        guess from the entry sample.
+
+        MISSED IS DISTINCT FROM ZERO. rdbt prints `exit: armed at ... but did not fire`
+        when the caller had already returned. That says nothing about the function, and
+        reporting it as ret=0 would read as "this function returns zero" -- the exact
+        failure this project keeps paying for. So a miss leaves `ret` None and fills
+        `why`, and a caller cannot mistake it for a reading.
+        """
+        r = {"ret": None, "addr": 0, "frame": None, "missed": False, "why": ""}
+        for line in out.splitlines():
+            line = line.strip()
+            if not line.startswith("exit:"):
+                continue
+            if "did not fire" in line:
+                r["missed"] = True
+                r["why"] = ("armed at the return address but it did not fire: the caller "
+                            "had already returned. This says nothing about the function's "
+                            "return value.")
+                continue
+            if "no return address" in line:
+                r["why"] = f"the walk found no return address at {line}"
+                continue
+            m = re.search(r"x0=(0x[0-9a-fA-F]+)", line)
+            if m:
+                r["ret"] = int(m.group(1), 16)
+            m = re.search(r"frame (\d+) at (0x[0-9a-fA-F]+)", line)
+            if m:
+                r["frame"] = int(m.group(1))
+                r["addr"] = int(m.group(2), 16)
+        return r
 
     @staticmethod
     def _parse_chase(out: str) -> list:

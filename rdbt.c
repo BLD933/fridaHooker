@@ -165,29 +165,621 @@ static int slot_of(uint64_t mask, int bit)
 	return (mask & (1ULL << bit)) ? slot : -1;
 }
 
+/* Is this 64-bit value eight printable ASCII bytes?
+ *
+ * The bug this exists to catch, concretely: a trap on this device produced
+ * ret=0x3736353433323130, which is the ASCII text "01234567" -- a thread-name buffer
+ * whose contents were read as a return address. It was well-formed, monotonically
+ * plausible, and plainly wrong, and nothing in the walk could object to it.
+ *
+ * Independent of the maps check on purpose: if a bogus address happens to land INSIDE a
+ * mapped executable region, is_code() passes and only this catches it.
+ */
+static int looks_like_text(uint64_t v)
+{
+	int i, b;
+
+	if (!v) return 0;
+	for (i = 0; i < 8; i++) {
+		b = (int)((v >> (i * 8)) & 0xff);
+		if (b != 0 && (b < 0x20 || b > 0x7e)) return 0;
+	}
+	return 1;
+}
+
+/* Is `addr` inside one of the target's mapped EXECUTABLE ranges?
+ *
+ * Built once from /proc/<tgid>/maps. A return address is either code or it is nothing;
+ * an address in the heap, on the stack, or in no mapping at all is not a return
+ * address whatever else it looks like.
+ *
+ * The list is small -- a few dozen executable mappings on this target -- so a linear
+ * scan is fine and avoids a dependency on a sorted structure for what is one lookup per
+ * frame inside a trap window.
+ */
+struct execmap {
+	uint64_t lo, hi;
+	char path[128];
+};
+
+#define MAXEXEC 64
+static struct execmap g_exec[MAXEXEC];
+static int g_nexec = 0;
+
+/* Every mapping, not just the executable ones.
+ *
+ * Needed because a CHASE asks the opposite question: not "is this code" but "does this
+ * point at anything the process owns". A register value that lands in a mapped rw range
+ * is a plausible pointer; one that lands in nothing is not, and dereferencing it would
+ * be a wild read inside a trap window on a render thread.
+ *
+ * Sized for the real target, which has ~4000 mappings. An entry is 16 bytes, so the
+ * table is ~64 KB of static data -- cheap, and it avoids both a dynamic allocation and
+ * a sort inside the window.
+ */
+#define MAXMAP 4096
+static struct { uint64_t lo, hi; } g_all[MAXMAP];
+static int g_nall = 0;
+
+static int is_mapped(uint64_t addr)
+{
+	int i;
+	for (i = 0; i < g_nall; i++)
+		if (addr >= g_all[i].lo && addr < g_all[i].hi) return 1;
+	return 0;
+}
+
+static void load_execmap(int tgid)
+{
+	char path[64], line[512];
+	FILE *f;
+
+	g_nexec = 0;
+	g_nall = 0;
+	snprintf(path, sizeof path, "/proc/%d/maps", tgid);
+	f = fopen(path, "r");
+	if (!f) return;
+
+	while (fgets(line, sizeof line, f)) {
+		unsigned long long lo, hi;
+		char perms[8], p[128];
+		int n;
+
+		/* lo-hi perms ... path */
+		p[0] = 0;
+		n = sscanf(line, "%llx-%llx %7s %*s %*s %*s %127[^\n]",
+			   &lo, &hi, perms, p);
+		if (n < 3) continue;
+
+		if (g_nall < MAXMAP) {
+			g_all[g_nall].lo = (uint64_t)lo;
+			g_all[g_nall].hi = (uint64_t)hi;
+			g_nall++;
+		}
+		if (perms[2] != 'x') continue;          /* r-x: the execute bit */
+		if (g_nexec >= MAXEXEC) continue;
+
+		g_exec[g_nexec].lo = (uint64_t)lo;
+		g_exec[g_nexec].hi = (uint64_t)hi;
+		if (n >= 4) {
+			size_t k;
+			for (k = 0; k < sizeof g_exec[0].path - 1 && p[k]; k++)
+				g_exec[g_nexec].path[k] = p[k];
+			g_exec[g_nexec].path[k] = 0;
+		} else {
+			g_exec[g_nexec].path[0] = 0;
+		}
+		g_nexec++;
+	}
+	fclose(f);
+}
+
+static int is_exec(uint64_t addr)
+{
+	int i;
+	for (i = 0; i < g_nexec; i++)
+		if (addr >= g_exec[i].lo && addr < g_exec[i].hi) return 1;
+	return 0;
+}
+
+/* ------------------------------------------------------------------ ptr chase
+ *
+ * WHY THIS IS DEVICE-SIDE AND NOT A HOST LOOP. A hardware breakpoint does not stop the
+ * thread -- the kernel eats the exception and execution continues. rdbt already proved
+ * that the walk has to happen inside the window, and the same argument applies with more
+ * force here: x1 pointed at a ball struct at the instant of the trap, and by the time a
+ * host-side reader dereferenced it the struct belonged to the NEXT frame. Doing this
+ * host-side costs one adb round trip per read and reads the wrong thing; doing it here
+ * costs a pread.
+ *
+ * WHY IT IS BOUNDED, WHICH IS THE PART THAT MATTERS. This runs on a thread that is also
+ * the game's render thread, inside a trap, on every sample. An unbounded chase is how a
+ * read-only probe becomes a stall, and a stall there is what killed the process in an
+ * earlier GL-mutex teardown. Three limits, all fixed at compile time:
+ *
+ *     MAXCHASE   specs per trap          MAXFIELDS  fields per spec
+ *     MAXBYTES   bytes read per trap     n_chase    traps that chase at all
+ *
+ * n_chase defaults to 1: one snapshot of the pointed-at data is usually the question,
+ * and a chase on every one of ~700 traps per second would cost more than it is worth.
+ *
+ * A register is only chased if its value is MAPPED. That single test is what keeps this
+ * a read of the process's own data rather than a wild read of arbitrary memory.
+ *
+ * usage: chase=<reg>:<off>=<type>[,<off>=<type>...][@via=<off>]
+ *   type: u8 u32 u64 f32 f64
+ *   @via=<off>  follow the pointer stored at <off> and read the same offsets from it
+ *
+ * e.g.  chase=x1:0x10=f64,0x20=f64,0x30=f64,0x38=f64      the ball struct
+ *       chase=x19:0x0=u64@via=0x8                           a pointer field, then its target
+ */
+#define MAXCHASE 8
+#define MAXFIELDS 16
+#define MAXBYTES 512
+
+enum { T_U8, T_U32, T_U64, T_F32, T_F64 };
+
+struct chasefield {
+	uint64_t off;
+	int type;
+};
+
+struct chasedef {
+	int reg;            /* the register NUMBER, as written in the spec */
+	int slot;           /* where that register sits in got[], or -1 if not captured */
+	int nfields;
+	struct chasefield f[MAXFIELDS];
+	int via_off;        /* -1 when there is no second level */
+};
+
+static struct chasedef g_chase[MAXCHASE];
+static int g_nchase = 0;
+
+static int type_of(const char *s)
+{
+	if (!strcmp(s, "u8"))  return T_U8;
+	if (!strcmp(s, "u32")) return T_U32;
+	if (!strcmp(s, "u64")) return T_U64;
+	if (!strcmp(s, "f32")) return T_F32;
+	if (!strcmp(s, "f64")) return T_F64;
+	return -1;
+}
+
+/* Parse one "reg:off=type,off=type[@via=off]" spec. Returns 0 on success. */
+static int parse_chase(const char *spec, struct chasedef *out)
+{
+	char buf[512], *p, *save;
+	int reg;
+
+	memset(out, 0, sizeof *out);
+	out->via_off = -1;
+	out->slot = -1;          /* resolved once the mask is known, in bind_chase_slots */
+	if (strlen(spec) >= sizeof buf) return -1;
+	strcpy(buf, spec);
+
+	p = strtok_r(buf, ":", &save);
+	if (!p || p[0] != 'x') return -1;
+	reg = atoi(p + 1);
+	if (reg < 0 || reg > 30) return -1;
+	out->reg = reg;
+
+	p = strtok_r(NULL, "", &save);
+	if (!p) return -1;
+
+	{
+		char *tok, *tsave;
+		for (tok = strtok_r(p, ",", &tsave); tok;
+		     tok = strtok_r(NULL, ",", &tsave)) {
+			char *eq, *at;
+			int t;
+
+			if (out->nfields >= MAXFIELDS) return -1;
+
+			/* the optional @via=<off> rides on the last field */
+			at = strstr(tok, "@via=");
+			if (at) {
+				out->via_off = (int)strtoul(at + 5, NULL, 0);
+				*at = 0;
+			}
+			eq = strchr(tok, '=');
+			if (!eq) return -1;
+			*eq = 0;
+			t = type_of(eq + 1);
+			if (t < 0) return -1;
+			out->f[out->nfields].off = strtoul(tok, NULL, 0);
+			out->f[out->nfields].type = t;
+			out->nfields++;
+		}
+	}
+	return out->nfields > 0 ? 0 : -1;
+}
+
+static int parse_chase_all(const char *spec)
+{
+	char buf[512], *p, *save;
+
+	g_nchase = 0;
+	if (strlen(spec) >= sizeof buf) return -1;
+	strcpy(buf, spec);
+
+	/* SPACE is the separator, and it is not a stylistic choice.
+	 *
+	 * This program is reached through `adb shell`, so the spec arrives as part of a
+	 * shell command line. ';' is a COMMAND SEPARATOR there: a two-spec chase joined with
+	 * ';' was split by the shell before rdbt ever saw it, rdbt parsed one spec, and the
+	 * second register was silently never chased. Nothing errored -- the run reported a
+	 * successful chase of the wrong thing, which is the worst outcome available.
+	 *
+	 * A space cannot occur inside a spec (reg, offsets, types and @via are all
+	 * space-free), so splitting on it is unambiguous. ';' is still accepted below, for
+	 * anyone invoking this directly rather than through a shell.
+	 */
+	for (p = strtok_r(buf, " ", &save); p; p = strtok_r(NULL, " ", &save)) {
+		if (g_nchase >= MAXCHASE) break;
+		{
+			char *semi = strchr(p, ';');
+			if (semi) {
+				/* Direct invocation with ';' -- take them one at a time. */
+				*semi = 0;
+				if (parse_chase(p, &g_chase[g_nchase]) == 0) g_nchase++;
+				if (parse_chase(semi + 1, &g_chase[g_nchase]) == 0) g_nchase++;
+				continue;
+			}
+		}
+		if (parse_chase(p, &g_chase[g_nchase]) == 0)
+			g_nchase++;
+		else
+			fprintf(stderr, "chase: ignoring unparsable spec \"%s\"\n", p);
+	}
+	return g_nchase > 0 ? 0 : -1;
+}
+
+/* Resolve each spec's register number to a SLOT in got[], using the same mask the
+ * samples were decoded with.
+ *
+ * Called once, after the mask is parsed. Doing it per trap would be correct but silly --
+ * the mask does not change during a run -- and doing it in parse_chase would mean
+ * parse_chase needs the mask, which it is called before.
+ */
+static void bind_chase_slots(uint64_t mask)
+{
+	int i;
+	for (i = 0; i < g_nchase; i++)
+		g_chase[i].slot = slot_of(mask, g_chase[i].reg);
+}
+
+/* Read and print one spec's fields. Returns bytes read, so the caller can enforce the
+ * per-trap cap rather than trusting the spec to be small. */
+static int do_chase_spec(int memfd, const struct chasedef *c, uint64_t got[])
+{
+	uint64_t base;
+	int i, spent = 0;
+
+	/* SLOT, NOT REGISTER NUMBER. got[] is filled positionally -- slot k is the k-th set
+	 * bit of the mask, in increasing bit order -- so got[8] is the NINTH captured
+	 * register, not x8. Indexing by register number silently reads the wrong slot, or
+	 * past the end, and the symptom is "the register is zero" for a register that is
+	 * demonstrably non-zero in the very same sample line. That is exactly what happened:
+	 * x8 read 0x561c651c68 next to the chase line saying it was zero.
+	 *
+	 * slot_of() computes the position from the same mask the samples were decoded with,
+	 * so the two cannot drift apart. */
+	base = (c->slot >= 0) ? got[c->slot] : 0;
+
+	/* A register that is zero, or that points outside everything the process owns, is
+	 * refused -- but it is SAYED so. Returning silently made a chase of a zero register
+	 * look identical to a chase that never ran, which is the same class of failure this
+	 * project keeps hitting: a plausible empty result read as "nothing there" rather
+	 * than "nothing was read". */
+	if (!base) {
+		printf("\n  chase x%d -- register is zero, nothing to follow", c->reg);
+		fflush(stdout);
+		return 0;
+	}
+
+	/* Only chase something the process actually owns. This is the check that makes the
+	 * rest of this safe to run on a render thread. */
+	if (!is_mapped(base)) {
+		printf("\n  chase x%d = %#lx -- not mapped, not followed",
+		       c->reg, (unsigned long)base);
+		fflush(stdout);
+		return 0;
+	}
+
+	printf("\n  chase x%d = %#lx", c->reg, (unsigned long)base);
+
+	for (i = 0; i < c->nfields; i++) {
+		uint64_t off = c->f[i].off, raw = 0;
+		int width = (c->f[i].type == T_F64 || c->f[i].type == T_U64) ? 8 :
+			    (c->f[i].type == T_F32 || c->f[i].type == T_U32) ? 4 : 1;
+
+		if (spent + width > MAXBYTES) {
+			printf("\n    (stopped: would exceed the %d byte per-trap cap)",
+			       MAXBYTES);
+			break;
+		}
+		if (pread(memfd, &raw, (size_t)width, (off_t)(base + off)) != width)
+			continue;
+		spent += width;
+
+		switch (c->f[i].type) {
+		case T_F64: {
+			double d;
+			memcpy(&d, &raw, 8);
+			printf("\n    +%#llx f64 %.6f", (unsigned long long)off, d);
+			break;
+		}
+		case T_F32: {
+			float f;
+			memcpy(&f, &raw, 4);
+			printf("\n    +%#llx f32 %.6f", (unsigned long long)off, f);
+			break;
+		}
+		case T_U32:
+			printf("\n    +%#llx u32 %lu", (unsigned long long)off,
+			       (unsigned long)(raw & 0xffffffff));
+			break;
+		case T_U8:
+			printf("\n    +%#llx u8  %lu", (unsigned long long)off,
+			       (unsigned long)(raw & 0xff));
+			break;
+		default:
+			printf("\n    +%#llx u64 %#lx", (unsigned long long)off,
+			       (unsigned long)raw);
+			break;
+		}
+	}
+
+	/* Second level: follow a pointer stored in the struct. Same mapped check, same
+	 * budget -- the cap is per trap, not per level, so a two-level chase cannot cost
+	 * more than one. */
+	if (c->via_off >= 0) {
+		uint64_t p = 0;
+		if (pread(memfd, &p, 8, (off_t)(base + c->via_off)) == 8 && p &&
+		    is_mapped(p)) {
+			printf("\n    via +%#x -> %#lx", c->via_off, (unsigned long)p);
+			for (i = 0; i < c->nfields; i++) {
+				uint64_t off = c->f[i].off, raw = 0;
+				int width = (c->f[i].type == T_F64 ||
+					     c->f[i].type == T_U64) ? 8 : 4;
+				if (spent + width > MAXBYTES) break;
+				if (pread(memfd, &raw, (size_t)width,
+					  (off_t)(p + off)) != width) continue;
+				spent += width;
+				printf("\n      +%#llx %#lx", (unsigned long long)off,
+				       (unsigned long)raw);
+			}
+		}
+	}
+	fflush(stdout);
+	return spent;
+}
+
+static void do_chase(int memfd, uint64_t got[])
+{
+	int i;
+	if (memfd < 0 || g_nchase == 0) return;
+	for (i = 0; i < g_nchase; i++)
+		do_chase_spec(memfd, &g_chase[i], got);
+}
+
+/* Arm the exit breakpoint, program it, and read x0 from it -- all inside the same
+ * trap window.
+ *
+ * This closes the race the Python-side ExitHook could never win. The Python version did
+ * phase 1, returned to the host, slept, then armed phase 2 -- a 10+ second round trip for
+ * a window that is ~1.5 ms. The caller had already returned by the time the second arming
+ * landed, so every capture on a hot loop reported missed=True.
+ *
+ * Here, phase 2 is armed immediately after the walk, in the same iteration. The second
+ * perf_event_open costs microseconds, not a round trip, so the exit breakpoint is
+ * programed before the caller can possibly have resumed.
+ *
+ * `skip` chooses which frame's return address to arm at. 0 is the DIRECT caller, whose
+ * [x29+8] is the instruction that caller resumes at -- where the hooked function's result
+ * lands. 1 steps past it -- needed for the main() -> __libc_start_main pattern, where
+ * main is entered via the C runtime and frame 0's return address belongs to libc.
+ *
+ * The exit event reads x0 (the return value) from the same ring layout as the entry event:
+ * ip(8) + tid(8) + regs_mask(8) + x0(8), because sample_regs_user = 0x3 captures just x0.
+ */
+/* Arm the exit at the caller's resume address and read x0 there.
+ *
+ * TWO SOURCES FOR ret_addr, and the direct one is tried first because it is exact:
+ *
+ *   lr  = the link register at the trap. The caller saved it, and it IS the address
+ *         execution resumes at when the function returns. No chain, no walking, and
+ *         no dependence on the callee having kept a standard frame.
+ *   fp  = the frame chain, used when lr was not captured. Correct for an ordinary
+ *         caller but it walks CALLER frames, and a caller that adjusts its own frame
+ *         pointer (`add x29, sp, #N`, which -O0 does) is not a frame record at [x29]:
+ *         the walk then returns a STACK address, which is rejected as "not code" and
+ *         the exit silently never fires.
+ *
+ * That is not hypothetical: run_exit adjusts x29 and the walk produced
+ * [x29+8] = 0x7fedb48a98 while x30 held btshape+0x1b2c, the real resume point. Same
+ * trap, same instant, one of them is the answer and only one of them is code.
+ *
+ * `skip` applies only to the chain path, where it exists because a C main() is reached
+ * through __libc_start_main and frame 0 then belongs to libc.
+ */
+static void arm_and_read_exit(int memfd, uint64_t fp, uint64_t lr, int skip,
+                              int tgid, int have_lr)
+{
+	struct attr a;
+	unsigned char *em;
+	int fd, i, frame = 0;
+	uint64_t ret_addr = 0;
+
+	if (have_lr && lr) {
+		ret_addr = lr;
+	} else {
+		/* Walk to frame `skip` and take its return address */
+		while (fp && frame <= skip) {
+			uint64_t next_fp = 0, ret = 0;
+			if (pread(memfd, &next_fp, 8, (off_t)fp) != 8) break;
+			if (pread(memfd, &ret, 8, (off_t)(fp + 8)) != 8) break;
+			if (frame == skip) { ret_addr = ret; break; }
+			if (next_fp <= fp) break;
+			fp = next_fp;
+			frame++;
+		}
+	}
+
+	if (!ret_addr) {
+		printf("\n  exit: no return address (lr=%#lx, chain frame %d)",
+		       (unsigned long)lr, skip);
+		return;
+	}
+	fprintf(stderr, "  exit: arming at %#lx%s\n", (unsigned long)ret_addr,
+	        have_lr ? " (from lr)" : " (from the frame chain)");
+
+	/* Arm at ret_addr and capture x0 */
+	memset(&a, 0, sizeof a);
+	a.type = PERF_TYPE_BREAKPOINT;
+	a.size = 136;
+	a.bp_addr = ret_addr;
+	a.bp_len = 8; a.bp_type = BP_X;
+	a.sample_period = 1;
+	a.sample_type = S_IP | S_TID | S_REGS_USER;
+	a.sample_regs_user = 0x3;          /* x0 only -- the return value */
+	a.flags = F_DISABLED | F_EXCL_KERNEL | F_EXCL_HV;
+
+	fd = (int)syscall(__NR_perf_event_open, &a, tgid, -1, -1, 0);
+	if (fd < 0) {
+		fprintf(stderr, "exit arm: perf_event_open: %s\n", strerror(errno));
+		return;
+	}
+
+	ioctl(fd, 0x2403, 0);
+	ioctl(fd, 0x2400, 0);
+
+	em = mmap(NULL, MAPLEN, PROT_READ, MAP_SHARED, fd, 0);
+	if (em == MAP_FAILED) {
+		ioctl(fd, 0x2401, 0);
+		close(fd);
+		fprintf(stderr, "exit arm: mmap: %s\n", strerror(errno));
+		return;
+	}
+
+	/* Poll for the exit to fire -- bounded so a missed exit cannot hang the probe.
+	 * The FIRST check is immediate: the whole point of arming here is that the caller
+	 * is about to resume, and on a 700 Hz function it resumes in ~1.5 ms. Sleeping
+	 * before the first check threw that window away and turned a working arm into a
+	 * guaranteed miss. After that the polls back off, because by then the return
+	 * either has happened or never will.
+	 *
+	 * WATCH THE RING'S OWN head, never a read() count. read(fd, &cnt, 8) CONSUMES the
+	 * records it counts: after one, head and tail are both back to 0 and the mmap
+	 * shows an empty ring. A probe that counted first and then tried to decode saw
+	 * count=1 followed by head=0 and concluded -- correctly, from the evidence it
+	 * had -- that the event had not fired. The main event in this same file polls
+	 * head/tail from the mmap for exactly this reason; the exit arm does the same. */
+	for (i = 0; i < 400; i++) {      /* immediate + 399 * 5ms ~= 2s ceiling */
+		uint64_t doff, dsize, rtail, rhead, off;
+
+		if (i) usleep(5000);
+		rhead = H(em, OFF_HEAD);
+		rtail = H(em, OFF_TAIL);
+		if (rhead <= rtail) continue;
+
+		doff  = H(em, OFF_OFF);
+		dsize = H(em, OFF_SZ);
+		if (!doff || !dsize || doff + dsize > MAPLEN) {
+			fprintf(stderr, "\n  exit: ring layout off=%#lx size=%#lx is unusable",
+			       (unsigned long)doff, (unsigned long)dsize);
+			break;
+		}
+		if (rhead > dsize) rhead = dsize;         /* wrapped; scan the live tail */
+
+		/* From the TAIL, not from 0: offset 0 is uninitialised space whose first
+		 * word fails the size check, and the scan then breaks having found nothing
+		 * -- indistinguishable from an event that never fired. */
+		for (off = rtail; off < rhead; ) {
+			unsigned rt, rs;
+
+			memcpy(&rt, em + doff + off, 4);
+			memcpy(&rs, em + doff + off + 6, 2);
+			rs &= 0xffff;
+			if (rs < 24 || rs > 4096) break;
+			if (rt == REC_SAMPLE) {
+				uint64_t x0 = 0;
+				/* Layout, from the record header at +0:
+				 *   +0  type(4) misc(2) size(2)
+				 *   +8  ip (8)
+				 *   +16 pid (4) + tid (4)          [PERF_SAMPLE_TID]
+				 *   +24 regs_mask (8)
+				 *   +32 the captured registers, x0 first
+				 * so x0 is at +32, matching the main decode in this file and its
+				 * bound check `p + 24 + 8*nslot`. Reading +24 returned regs_mask
+				 * instead, which came back as a small constant (0x2) that reads
+				 * exactly like a plausible return value -- which is how a wrong
+				 * offset passed as a finding. */
+				memcpy(&x0, em + doff + off + 32, 8);
+				printf("\n  exit: x0=%#lx (from frame %d at %#lx)",
+				       (unsigned long)x0, skip, (unsigned long)ret_addr);
+				fflush(stdout);
+				munmap(em, MAPLEN);
+				ioctl(fd, 0x2401, 0);
+				close(fd);
+				return;
+			}
+			off += rs;
+		}
+	}
+	munmap(em, MAPLEN);
+	ioctl(fd, 0x2401, 0);
+	close(fd);
+	printf("\n  exit: armed at %#lx but did not fire (caller already returned)",
+	       (unsigned long)ret_addr);
+}
+
 /* Walk the x29 frame chain.
  *
  * On arm64 each frame is:
  *     [x29]     = the caller's frame pointer
  *     [x29 + 8] = the caller's link register, i.e. the return address
  *
- * Three stops, each for a reason, because a broken chain must end the walk rather than
+ * FOUR stops, each for a reason, because a broken chain must end the walk rather than
  * run off reading arbitrary memory:
  *     - an unmapped frame (pread fails): the chain went past the stack
+ *     - a return address that is not code: it is not a return address. The frame is
+ *       printed as REJECTED rather than presented as data, because a plausible-looking
+ *       bogus frame is worse than no frame -- it is what let "01234567" through eight
+ *       runs without objection.
  *     - next_fp <= fp: a cycle, or a frame that grew downward is not how this chain
  *       goes. Either way following it would loop forever.
  *     - depth exhausted: there is no end to the stack in a thread this deep
  *
- * Prints "  frame N: fp=... ret=..." per frame, which the Python side parses.
+ * Prints "  frame N: fp=... ret=..." per frame, which the Python side parses. A
+ * rejected frame prints "  frame N: REJECTED ret=... (not code)" so the parser can
+ * tell a truncated chain from a validated one.
  */
-static void walk_frames(int memfd, uint64_t fp, int depth)
+static int walk_frames(int memfd, uint64_t fp, int depth)
 {
 	int frame = 0;
 	while (fp && frame < depth) {
 		uint64_t next_fp = 0, ret = 0;
 
-		if (pread(memfd, &next_fp, 8, (off_t)fp) != 8) break;
-		if (pread(memfd, &ret, 8, (off_t)(fp + 8)) != 8) break;
+		if (pread(memfd, &next_fp, 8, (off_t)fp) != 8) {
+			fprintf(stderr, "\n  frame %d: pread([fp] at %#lx) failed: %s",
+			        frame, (unsigned long)fp, strerror(errno));
+			break;
+		}
+		if (pread(memfd, &ret, 8, (off_t)(fp + 8)) != 8) {
+			fprintf(stderr, "\n  frame %d: pread([fp+8] at %#lx) failed: %s",
+			        frame, (unsigned long)(fp + 8), strerror(errno));
+			break;
+		}
+
+		if (looks_like_text(ret) || (g_nexec && !is_exec(ret))) {
+			printf("\n  frame %d: REJECTED fp=%#lx ret=%#lx (%s)", frame,
+			       (unsigned long)fp, (unsigned long)ret,
+			       looks_like_text(ret) ? "printable ASCII, not code"
+					                    : "not in a mapped executable range");
+			fflush(stdout);
+			break;            /* the chain is not trustworthy past here */
+		}
 
 		printf("\n  frame %d: fp=%#lx ret=%#lx", frame,
 		       (unsigned long)fp, (unsigned long)ret);
@@ -197,6 +789,7 @@ static void walk_frames(int memfd, uint64_t fp, int depth)
 		fp = next_fp;
 		frame++;
 	}
+	return frame;
 }
 
 int main(int argc, char **argv)
@@ -206,11 +799,29 @@ int main(int argc, char **argv)
 	uint64_t doff, dsize, dend, head, regs, tail;
 	uint64_t nslot;
 	int fd, memfd = -1, i, maxs = 20, nshown = 0, nwant = 8, depth = 16, fp_slot;
+	int lr_slot = -1;                 /* x30's slot, or -1 when not captured */
+		int n_chase = 1;                 /* traps that chase; 1 unless asked otherwise */
+	int want_exit = 0;               /* arm a second breakpoint at the caller's return */
+	int n_exit = 1;                  /* how many traps arm an exit */
+	int exit_skip = 0;               /* which frame's return address to use */
+	int tgid;                        /* tid -> tgid, for /proc/<tgid>/mem and the exit
+	                                 * arm. Hoisted out of the block below because the
+	                                 * exit breakpoint is armed from the trap loop, which
+	                                 * is outside that block. */
 
 	signal(SIGTRAP, SIG_IGN);
 	if (argc < 3) {
 		fprintf(stderr, "usage: rdbt <tid> <addr_hex> [regs_hex_mask] "
-		                "[max_secs] [n_want] [depth]\n");
+		                "[max_secs] [n_want] [depth] [chase_spec] [n_chase] "
+		                "[want_exit] [n_exit] [exit_skip]\n"
+		                "\n"
+		                "  chase_spec: space-separated, each <reg>:<off>=<type>[,...]\n"
+		                "     type: u8 u32 u64 f32 f64      @via=<off> follows a pointer\n"
+		                "     e.g. x1:0x10=f64,0x20=f64,0x30=f64,0x38=f64\n"
+		                "\n"
+		                "  want_exit=1 arms a second breakpoint at the caller's return\n"
+		                "  address and reads x0 there, all inside the same trap window.\n"
+		                "  n_exit caps how many traps do it; exit_skip picks the frame.\n");
 		return 2;
 	}
 	/* default x0,x1,x19,x29,x30,sp -- sp is bit 31, LR is bit 30 */
@@ -218,10 +829,40 @@ int main(int argc, char **argv)
 	if (argc > 4) maxs = atoi(argv[4]);
 	if (argc > 5) nwant = atoi(argv[5]);
 	if (argc > 6) depth = atoi(argv[6]);
+	if (argc > 7) {
+		if (parse_chase_all(argv[7]) != 0) {
+			fprintf(stderr, "chase: no usable spec in \"%s\"; "
+			        "continuing without one\n", argv[7]);
+		}
+		/* Now that the mask is known, map each spec's register NUMBER to the slot it
+		 * occupies in the decoded samples. Until this runs, slot is -1 and the chase
+		 * would read nothing -- reporting "register is zero" for a register the same
+		 * output line shows as populated. */
+		bind_chase_slots(regs);
+		for (i = 0; i < g_nchase; i++)
+			if (g_chase[i].slot < 0)
+				fprintf(stderr, "chase: x%d is not in the register mask "
+				        "%#llx, so it cannot be chased\n",
+				        g_chase[i].reg, (unsigned long long)regs);
+	}
+		if (argc > 8) n_chase = atoi(argv[8]);
+	if (argc > 9) { want_exit = atoi(argv[9]); n_exit = 1; exit_skip = 0; }
+	if (argc > 10) n_exit = atoi(argv[10]);
+	if (argc > 11) exit_skip = atoi(argv[11]);
+	if (n_exit < 0) n_exit = 0;
+	/* n_exit counts TRAPS that arm an exit; it is a different thing from n_chase,
+	 * which counts traps that chase a struct. Clamping one to the other made an
+	 * exit-only run -- chase slots filled with '' and 0 -- silently arm nothing,
+	 * and zero traps is indistinguishable from a target that is not running.
+	 * The real ceiling is nwant: you cannot take more exits than samples. */
+	if (n_exit > nwant) n_exit = nwant;
+	if (exit_skip < 0) exit_skip = 0;
 	if (nwant > 8) nwant = 8;              /* the ring walk below stops at 8 anyway */
 	if (maxs < 1) maxs = 1;
 	if (depth < 1) depth = 1;
 	if (depth > 64) depth = 64;
+	if (n_chase < 0) n_chase = 0;
+	if (n_chase > nwant) n_chase = nwant;
 	nslot = (uint64_t)popcnt(regs);
 
 	/* x29 is required. Without it there is nothing to walk, and saying so here beats
@@ -232,6 +873,10 @@ int main(int argc, char **argv)
 		        "there is no frame pointer to walk\n", (unsigned long long)regs);
 		return 2;
 	}
+	/* x30 is OPTIONAL and, when present, preferred: it is the caller's resume address
+	 * exactly, where the chain is a reconstruction. -1 means "not captured", which is
+	 * not the same as 0 -- a captured lr of 0 is a real (if useless) value. */
+	lr_slot = slot_of(regs, 30);
 
 	memset(&a, 0, sizeof a);
 	a.type = PERF_TYPE_BREAKPOINT;
@@ -273,8 +918,8 @@ int main(int argc, char **argv)
 	/* Open the target's memory for the frame walk. After ENABLE and before the first
 	 * trap -- the thread is already running, and every frame step is a pread. */
 	{
-		int tgid = tgid_of(atoi(argv[1]));
 		char path[64];
+		tgid = tgid_of(atoi(argv[1]));
 		if (tgid > 0) {
 			snprintf(path, sizeof path, "/proc/%d/mem", tgid);
 			memfd = open(path, O_RDONLY);
@@ -283,8 +928,21 @@ int main(int argc, char **argv)
 			fprintf(stderr, "note: cannot open /proc/%d/mem (%s); registers will be "
 			        "captured but no frame chain\n", tgid > 0 ? tgid : 0,
 			        strerror(errno));
-		else
-			fprintf(stderr, "frame walk: pid %d\n", tgid);
+		else {
+			/* The executable map, for the frame validity check. Read HERE rather
+			 * than at startup so it describes the process as it is when the thread
+			 * is already running -- a library can be mapped between the two. */
+			load_execmap(tgid);
+			fprintf(stderr, "frame walk: pid %d, %d executable region%s, "
+			        "%d mapping%s total\n",
+			        tgid, g_nexec, g_nexec == 1 ? "" : "s",
+			        g_nall, g_nall == 1 ? "" : "s");
+			if (g_nchase)
+				fprintf(stderr, "chase: %d spec(s), first %d trap%s, "
+				        "cap %d bytes/trap%s\n",
+				        g_nchase, n_chase, n_chase == 1 ? "" : "s", MAXBYTES,
+				        want_exit ? ", exit armed" : "");
+		}
 	}
 
 	/* Walk the ring once per poll, straight from the kernel's own tail to its
@@ -332,8 +990,27 @@ int main(int argc, char **argv)
 				 * it after the loop would mean the thread has run on and the
 				 * stack underneath this frame is already gone -- the same
 				 * reason stack scanning after a breakpoint does not work. */
-				if (nshown <= nwant && memfd >= 0)
+				if (nshown <= nwant && memfd >= 0) {
 					walk_frames(memfd, got[fp_slot], depth);
+					/* The chase shares the window with the walk for
+					 * the same reason: the thread has moved on
+					 * by the time anything could read it
+					 * host-side. Ordered after the walk so a
+					 * deep chase cannot delay the chain. */
+					if (nshown <= n_chase)
+						do_chase(memfd, got);
+					/* Arm the exit BEFORE the entry is disarmed below.
+					 * The entry is still live here -- DISABLE happens after
+					 * this loop iteration -- so the exit breakpoint is
+					 * already programmed when the caller resumes. That
+					 * ordering is the whole point: a hot loop resumes ~1.5
+					 * ms after the entry trap and any later arming is
+					 * guaranteed to be too late. */
+					if (want_exit && nshown <= n_exit)
+						arm_and_read_exit(memfd, got[fp_slot],
+						                  got[lr_slot], exit_skip, tgid,
+						                  lr_slot >= 0);
+				}
 			}
 			p += rs;
 			if (nshown >= nwant) break;

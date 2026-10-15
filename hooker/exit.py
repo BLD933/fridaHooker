@@ -54,7 +54,7 @@ class ExitHook:
         self.regions = regions
 
     def capture(self, tid, entry, regs=None, secs=12, n_want=1, depth=8,
-                struct=None, delay=0.35, skip=0) -> dict:
+                struct=None, delay=0.35, skip=0, want_exit=True) -> dict:
         """onEnter and onLeave in one call.
 
         Returns a dict with:
@@ -65,13 +65,41 @@ class ExitHook:
             why        the reason, whenever there is one
             decoded    ret run through `struct`, when one was given
 
-        `delay` is the pause between the phases. It exists because arming both at once
-        would burn two comparators on the same thread for the first window; and because
-        the entry trap has to have LANDED before the return address exists. It is kept
-        small deliberately -- any larger value loses the race on a fast loop.
+        `delay` applies only to the HOST path. With want_exit=True (the default) the
+        second arming happens device-side, inside the trap window, and `delay` is
+        ignored -- there is no host round trip left to delay.
         """
         out = {"enter": {}, "ret": None, "exit_addr": 0, "missed": False,
                "why": "", "decoded": None, "frames": [], "skipped": skip}
+
+        # ---- the device path: one arming, both breakpoints, no round trip
+        #
+        # This is the version that works. The window between the entry trap and the
+        # caller resuming is ~1.5 ms on a ~700 Hz loop; sleeping, round-tripping over
+        # adb, and ioctl-ing a second breakpoint into place all take longer than that,
+        # so the two-phase host version missed every time. rdbt walks the chain and
+        # arms the return address inside the SAME trap window, before the thread runs
+        # on, and both are programmed before it resumes.
+        if want_exit:
+            res = self.w.bt_trap(tid, entry, regs=regs, secs=secs, n_want=n_want,
+                                 depth=depth, want_exit=1, n_exit=n_want,
+                                 exit_skip=skip)
+            out["enter"] = res.first() or {}
+            out["frames"] = list(res.frames)
+            ex = res.exit or {}
+            out["exit_addr"] = ex.get("addr", 0)
+            out["ret"] = ex.get("ret")
+            out["missed"] = bool(ex.get("missed"))
+            out["why"] = ex.get("why", "")
+            if not res.fired:
+                out["why"] = ("the entry breakpoint never fired. Either the tid is "
+                              "wrong, the address is stale after a restart, or the "
+                              "code is not running.")
+            elif out["ret"] is None and not out["missed"]:
+                out["why"] = (out["why"] or
+                              "the entry fired but the device reported no exit sample. "
+                              "See res.raw for what rdbt printed.")
+            return out
 
         # ---- phase 1: the entry, and where it will return to
         res = self.w.bt_trap(tid, entry, regs=regs, secs=secs, n_want=n_want,

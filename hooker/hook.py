@@ -313,17 +313,20 @@ class Hook:
 
     def exit_at(self, addr: int, regs=None, secs: int = 12, depth: int = 8,
                 struct=None, delay: float = 0.35, regions=None,
-                skip: int = 0) -> dict:
+                skip: int = 0, want_exit: bool = True) -> dict:
         """Capture a function's entry AND its return value, in one call.
 
-        Frida's `onEnter`/`onLeave`, as far as perf breakpoints allow it. Two armings:
-        the entry, then the caller's resume address found by walking the frame chain.
-        `x0` at that second breakpoint is what the function returned.
+        Frida's `onEnter`/`onLeave`, as far as perf breakpoints allow it. One arming:
+        rdbt walks the frame chain and programs a second breakpoint at the caller's
+        resume address INSIDE the trap window, so both are live before the thread runs
+        on. `x0` at that second breakpoint is what the function returned.
 
-        The race is real and is reported, not hidden: at ~700 Hz the caller resumes about
-        1.5 ms after the entry trap, and an arming takes longer, so `missed` is the common
-        result on a hot function. It says nothing about the return value -- which is why
-        it is never reported as a zero.
+        Doing it from the host instead -- sleep, adb round trip, arm -- loses the race
+        every time: the window is ~1.5 ms on a 700 Hz loop and an arming takes longer.
+        That is why the arming is device-side and not a second Python phase.
+
+        `missed` is still a real outcome and is still never reported as a zero: it says
+        the caller had already returned, which says nothing about the return value.
 
         Read-only. There is no kernel path that writes a target's registers without
         ptrace, and this app's anti-tamper kills both ptrace and injection. `ret` is
@@ -339,7 +342,7 @@ class Hook:
         from .exit import ExitHook
         return ExitHook(self._watcher, regions or self.regions).capture(
             self.tid, addr, regs=regs, secs=secs, depth=depth,
-            struct=struct, delay=delay, skip=skip)
+            struct=struct, delay=delay, skip=skip, want_exit=want_exit)
 
     def capture_multi(self, addrs, regs=None, secs: int = 15,
                       n_want: int = 2) -> dict:
