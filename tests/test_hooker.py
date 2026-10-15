@@ -4274,3 +4274,57 @@ def test_detach_releases_the_return_rule_not_just_the_entry_one():
     assert "unarm(" not in src, "detach must not call unarm: it only reaches the entry rule"
     assert "kpm().detach()" in src, "detach must delegate to the module's full detach"
     assert "pool" in src.lower(), "and the doc must name the limit it runs into"
+
+
+# ---------------------------------------------------------------------------
+# _first_hit: always look at least once, and share the budget with the round trips
+# ---------------------------------------------------------------------------
+# A capture_at is an adb round trip, so asking for 2s of trap inside a 6s budget burns
+# a third of it per attempt and the loop manages two or three. On a function called
+# once a second that is a coin flip dressed up as a wait.
+#
+# And a `while time.time() < deadline` loop entered late -- which it is, whenever the
+# arming before it took real time -- performs ZERO iterations, so "no call seen" and
+# "never looked" come out identical. That difference is the entire result.
+
+def test_first_hit_always_makes_one_attempt():
+    from hooker.intercept import Interceptor
+    ic = Interceptor.__new__(Interceptor)
+    calls = []
+    ic.hook = type("H", (), {
+        "capture_at": lambda self_, a, r=None, secs=2, n_want=1:
+            (calls.append(secs), {})[1],
+        "kpm": lambda self_: None,
+    })()
+    ic._first_hit(0x1000, None, None, wait=0)   # no budget at all
+    assert calls, "a zero budget must still look ONCE, not silently give up"
+
+
+def test_the_trap_window_is_a_quarter_of_what_is_left():
+    from hooker.intercept import Interceptor
+    ic = Interceptor.__new__(Interceptor)
+    seen = []
+    ic.hook = type("H", (), {
+        "capture_at": lambda self_, a, r=None, secs=2, n_want=1:
+            (seen.append(secs), {})[1],
+        "kpm": lambda self_: None,
+    })()
+    ic._first_hit(0x1000, None, None, wait=8)
+    assert seen and all(1 <= s <= 4 for s in seen), \
+        f"each attempt must fit the remaining budget, got {seen}"
+    # and it must stop, rather than spin forever
+    assert len(seen) <= 12, f"the budget must bound the attempts, got {len(seen)}"
+
+
+def test_a_refusal_naming_the_wait_says_both_causes():
+    """"not entered yet" is true whether the function is never called OR it is
+    called slower than the wait allows. Those need opposite responses, and picking
+    one sends the caller after the wrong thing."""
+    import inspect
+    from hooker.intercept import Interceptor
+    src = inspect.getsource(Interceptor._arm_leave)
+    assert "not entered" in src, "the wait-shaped refusal must be detected"
+    assert "wait_first" in src, \
+        "and the message must name the parameter that fixes a too-short wait"
+    assert "genuinely not being called" in src, \
+        "and the OTHER cause, so neither is presented as the answer"

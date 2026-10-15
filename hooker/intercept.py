@@ -158,26 +158,52 @@ class Interceptor:
         return address, and arming the leave hook anyway would put a breakpoint in an
         address nothing resumes at. So this returns whatever the entry trap caught,
         and the leave arming below refuses if that was empty.
+
+        ONE CALL IS ALWAYS MADE, even when the deadline has already passed. A
+        `while time.time() < deadline` loop entered late -- and it is entered late
+        whenever the preceding arming took real time -- performs zero iterations, and
+        "no call seen" and "never looked" are then indistinguishable. That difference
+        is the whole result.
+
+        secs is a quarter of the remaining wait, not a fixed 2s. A capture_at is an
+        adb round trip, so asking for 2s of trap inside a 6s budget burns a third of
+        it per attempt and the loop manages two or three; on a function called once a
+        second that is a coin flip dressed up as a wait. */
         """
-        deadline = time.time() + wait
-        while time.time() < deadline:
+        budget = max(0.0, wait)
+        attempt = 0
+        while True:
+            attempt += 1
+            secs = max(1, int(budget / 4)) if budget else 1
             res = self.hook.capture_at(addr, regs or ["x0", "x1", "x2", "x3"],
-                                        secs=2, n_want=1)
+                                        secs=secs, n_want=1)
             if res:
                 if on_enter is not None:
                     on_enter(Invocation(addr, res, self.hook, self.hook.kpm(), regs))
                 return res
-        return {}
+            budget -= secs
+            if budget <= 0:
+                return {}
 
     def _arm_leave(self, addr, on_leave, leave_value):
         r = (self.hook.kpm().write_ret(addr, leave_value) if leave_value is not None
              else None)
         if r is not None and not self.hook.kpm().ok(r):
-            raise RuntimeError(
-                f"write_ret({addr:#x}) refused: {r}\n"
-                f"    The return address is captured when the function is ENTERED, so "
-                f"the function has to be called once before the return hook can be "
-                f"armed. If this fired on an attach that never saw a call, that is why.")
+            # Say WHICH of the two reasons this is. The module can only say "not
+            # entered yet", which is true either way -- but the causes need different
+            # responses, and naming the wrong one sends the caller looking at the
+            # device when the fix is a longer wait.
+            extra = ""
+            if "not entered" in r:
+                extra = (
+                    f"\n    The module says the function was not entered within "
+                    f"{FIRST_CALL_WAIT:.0f}s. Two very different causes: the function "
+                    f"is genuinely not being called -- arm it, run whatever makes the "
+                    f"game call it, and arm again -- or it IS called but slower than "
+                    f"the wait allows, in which case pass wait_first=<seconds>. Both "
+                    f"look identical from here, so the message says so rather than "
+                    f"picking one.")
+            raise RuntimeError(f"write_ret({addr:#x}) refused: {r}{extra}")
         if on_leave is not None and r is None:
             # A callback cannot run at the return: the trap is consumed in-kernel and
             # no userspace code is entered. Say so rather than accept the callback and
