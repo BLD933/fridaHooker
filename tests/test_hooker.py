@@ -3773,3 +3773,41 @@ def test_an_address_in_a_module_but_without_a_symbol_still_says_module():
                 "source='module' with no module is the bug this pins"
         else:
             assert got.source in ("unresolved",), got.source
+
+
+# ---------------------------------------------------------------------------
+# The ring-wrap arithmetic, run as part of the suite
+# ---------------------------------------------------------------------------
+# ring_math.py is a standalone script because the same arithmetic is in C in four
+# device binaries, and a second copy that can be RUN is worth more than a comment
+# saying the two must agree. Imported here so a change to one and not the other is
+# caught.
+
+from ring_math import advance as _ring_advance, ring_span as _ring_span
+
+
+def test_the_ring_math_module_is_exercised_by_the_suite():
+    """Its own __main__ runs the cases; importing the functions is not enough on its
+    own, so the two that matter most are pinned here too."""
+    assert _ring_advance(0x300, 0x100, 0x1000) == (0x300, 0x100, 0)
+    assert _ring_span(0x2040, 0x0, 0x1000) == 0x2040
+
+
+def test_head_below_tail_is_not_an_underflow():
+    """The case that broke the lap count. head is an ABSOLUTE counter and tail is
+    where the consumer got to, so head < tail is NORMAL after a wrap -- the consumer
+    is simply behind across the wrap point. Read as unsigned subtraction it is a huge
+    number, which made both the lap count nonsense and `tail = head - dsize` put the
+    tail outside the ring entirely."""
+    head, tail, lapped = _ring_advance(0x10, 0x1000, 0x1000)
+    assert 0 <= head < 0x1000
+    assert 0 <= tail < 0x1000
+    assert lapped >= 0, "never negative: an unsigned underflow would be huge, not small"
+
+
+def test_the_never_escapes_invariant_holds_across_a_sweep():
+    for head in range(0, 0x3000, 0x40):
+        for tail in range(0, 0x1000, 0x80):
+            h, t, _ = _ring_advance(head, tail, 0x1000)
+            assert 0 <= h < 0x1000, f"head {h:#x} escaped for {head:#x}/{tail:#x}"
+            assert 0 <= t < 0x1000, f"tail {t:#x} escaped for {head:#x}/{tail:#x}"
