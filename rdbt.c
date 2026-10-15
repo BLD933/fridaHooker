@@ -103,6 +103,41 @@
 #define S_REGS_USER (1ULL<<12)
 #define REC_SAMPLE 9
 
+/* ---- ring-reading discipline, and why each piece is here ------------------------
+ *
+ * PERF_RECORD_LOST (2): the kernel drops records when userspace falls behind, and in
+ * the default non-overwritable mode it drops them SILENTLY. A run that lost 40k of
+ * 41k samples reads as a run that saw 1k, and the hit count is the number this whole
+ * project decides questions with. Not reported: `lost=0` below is a fact, and its
+ * absence is not.
+ *
+ * The memory barrier: data_head is written by the CPU that took the trap and read by
+ * this one. Without a barrier the compiler is free to hoist the reads of the record
+ * bytes above the read of head, so the code can decide the ring is empty using a stale
+ * head -- which is a missed sample with no trace. perf's own tooling does
+ * `smp_rmb()` for this reason. __atomic_thread_fence is the same barrier in userspace.
+ *
+ * The lapped ring: `head - tail > data_size` means the producer went round while we
+ * were not looking, so everything between the old tail and the new head is GONE. The
+ * old code did `tail = head - dsize` and carried on, which discards that range and
+ * reports the remainder as though it were everything -- the same silent loss as
+ * PERF_RECORD_LOST, arrived at by a different route. It is counted and said out loud
+ * instead.
+ *
+ * None of these can crash. All of them make the tool confidently wrong about how much
+ * it saw, which is the failure mode this project has paid for most.
+ * -------------------------------------------------------------------------------- */
+#define REC_LOST 2
+
+/* Barrier after reading head, before reading the records it points at. */
+static inline void rmb(void)
+{
+	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+}
+
+static unsigned long long g_lost = 0;      /* PERF_RECORD_LOST, summed */
+static unsigned long long g_lapped = 0;    /* ranges the producer overwrote */
+
 #define OFF_HEAD 0x400
 #define OFF_TAIL 0x408
 #define OFF_OFF  0x410
@@ -702,7 +737,18 @@ static void arm_and_read_exit(int memfd, uint64_t fp, uint64_t lr, int skip,
 			memcpy(&rs, em + doff + off + 6, 2);
 			rs &= 0xffff;
 			if (rs < 24 || rs > 4096) break;
-			if (rt == REC_SAMPLE) {
+			if (rt == REC_LOST) {
+				/* The kernel dropped records and said so. Counted here
+				 * because in the default mode it is the ONLY signal that
+				 * the sample set is incomplete -- nothing else in the
+				 * output differs from a run that genuinely saw fewer
+				 * events. Layout: header(8) + id(8) + lost(8). */
+				uint64_t id, lost;
+				memcpy(&id, em + doff + off + 8, 8);
+				memcpy(&lost, em + doff + off + 16, 8);
+				(void)id;
+				g_lost += lost;
+			} else if (rt == REC_SAMPLE) {
 				uint64_t x0 = 0;
 				/* Layout, from the record header at +0:
 				 *   +0  type(4) misc(2) size(2)
@@ -955,9 +1001,13 @@ int main(int argc, char **argv)
 
 		usleep(1000000 / POLLS_PER_SEC);
 		head = H(m, OFF_HEAD);
+		rmb();
 		tail = H(m, OFF_TAIL);
 		if (head == tail) { printf("."); fflush(stdout); continue; }
-		if (head - tail > dsize) { tail = head - dsize; }   /* wrapped under us */
+		if (head - tail > dsize) {
+			g_lapped += head - tail - dsize;
+			tail = head - dsize;   /* the rest is gone; counted above */
+		}
 
 		p = (unsigned long)(doff + tail);
 		while (p + 24 + 8*nslot <= dend && (uint64_t)(p - doff) < head) {
@@ -1028,9 +1078,13 @@ int main(int argc, char **argv)
 		ssize_t r = read(fd, &cnt, 8);
 		(void)r;
 		tail = H(m, OFF_TAIL);
-		printf("\ntraps=%llu shown=%d head=%llu tail=%llu\n",
+		/* lost= is a completeness statement, not a statistic. Without it a
+		 * run that dropped most of its records is indistinguishable from
+		 * one that saw a quiet target. */
+		printf("\ntraps=%llu shown=%d head=%llu tail=%llu lost=%llu lapped=%llu\n",
 		       (unsigned long long)cnt, nshown,
-		       (unsigned long long)H(m, OFF_HEAD), (unsigned long long)tail);
+		       (unsigned long long)H(m, OFF_HEAD), (unsigned long long)tail,
+		       (unsigned long long)g_lost, (unsigned long long)g_lapped);
 	}
 	close(fd);
 	return nshown ? 0 : 3;
