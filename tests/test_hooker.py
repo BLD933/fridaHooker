@@ -4142,3 +4142,70 @@ def test_cleanup_tolerates_a_silent_detach():
     body = ast.dump(fn)
     assert "Try" in body, "cleanup must catch"
     assert "print" in body or "Pass" in body, "and say it happened, not swallow it"
+
+
+# ---------------------------------------------------------------------------
+# write_ret is idempotent, and the reason is an ORDERING in hw_arm_at
+# ---------------------------------------------------------------------------
+# Calling write_ret twice on the same function looks like it should cost a second
+# hw_rule slot -- the pool is only 8, and the leak that fills it is the failure
+# that presents as "remote patch failed".
+#
+# It does not, and the reason is specific rather than reassuring: hw_arm_at checks
+# for an existing rule at that address (line 1906) BEFORE it scans for a free slot
+# (1922) and before hw_rule_init (1980). An exact identity match returns the
+# existing slot immediately (1913), so the reserve/plant path is unreachable.
+#
+# `write_mask |= 1u` then ORs onto whatever the rule already had, so a second call
+# updates the value rather than clearing the mask. Pinned here because both halves
+# are load-bearing and neither is obvious from the handler.
+
+def test_hw_arm_checks_for_an_existing_rule_before_scanning_for_a_free_slot():
+    """The ordering is the whole mechanism. If the conflict check ever moved after
+    the slot scan, a second write_ret would allocate a second rule at an address
+    that already has a BRK, and the pool would drain invisibly."""
+    import os
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "kfrida.c")
+    src = open(path).read()
+
+    conflict = src.index("if (hw_arm_conflict(paddr, qaddr, &exact))")
+    free_slot = src.index("if (!hw_rule_claimed(i)) { slot = i; break; }")
+    init = src.index("hw_rule_init(slot, paddr, qaddr, nargs, orig")
+    assert conflict < free_slot < init, (
+        "hw_arm_at must check for an existing rule BEFORE it takes a free slot and "
+        "before hw_rule_init, or a repeat write_ret allocates a second rule")
+
+    # And the exact-match arm must return the existing index rather than falling
+    # through to the plant path.
+    exact_block = src[conflict:free_slot]
+    assert "return (int)(exact - g_hw_rules);" in exact_block, \
+        "an exact match must return the existing slot index"
+
+
+def test_the_response_strings_match_hook_func_so_the_commands_cannot_drift():
+    """write_ret reported all five hw_arm failures as 'hw slots full'. -1 is that;
+    the rest are not, and KF_ARM_BUSY in particular means a BRK may already be
+    planted with no rule that will publish it. The strings are copied from hook_func
+    so three handlers cannot drift apart."""
+    import os
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "kfrida.c")
+    src = open(path).read()
+
+    i_wr = src.index('k_strncmp(args, "write_ret "')
+    i_hf = src.index('k_strncmp(args, "hook_func "')
+    wr = src[i_wr:i_wr + 3000]
+    hf = src[i_hf:i_hf + 3000]
+
+    for msg in ("ERR: hw slots full\\n",
+                "ERR: kernel refused hw breakpoint (remote patch failed)\\n",
+                "ERR: debug hook unavailable\\n",
+                "ERR: address held by a pending arm; not hooked\\n"):
+        assert msg in wr, f"write_ret is missing: {msg!r}"
+        assert msg in hf, f"hook_func is missing: {msg!r}"
+
+    # And the value-by-value chain, not a single `slot < 0` arm.
+    assert "if (slot < 0) {" not in wr, \
+        "a single negative test collapses five distinct failures into one message"
+    assert "KF_ARM_BUSY" in wr, "busy needs its own arm"
