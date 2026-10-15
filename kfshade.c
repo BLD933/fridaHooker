@@ -2,12 +2,28 @@
 #include <kpmodule.h>
 #include <hook.h>
 #include <log.h>
+#include <kallsyms.h>
+#include <symbol.h>
 #include <linux/printk.h>
 #include <linux/uaccess.h>
 #include <syscall.h>
 #include <kputils.h>
 #include <asm/current.h>
 #include <asm/ptrace.h>
+
+/* kprobes.h not in KPM include path — declare what we need directly */
+struct pt_regs;
+struct kprobe {
+    void *addr;
+    const char *symbol_name;
+    int (*pre_handler)(struct kprobe *, struct pt_regs *);
+    void (*post_handler)(struct kprobe *, struct pt_regs *, unsigned long);
+    void (*fault_handler)(struct kprobe *, struct pt_regs *, int);
+    void *ainsn;
+    int flags;
+};
+extern int register_kprobe(struct kprobe *p);
+extern void unregister_kprobe(struct kprobe *p);
 
 #ifdef KSH_LAB_TASK_LOOKUP
 #define KSH_FAULT_DIAG 1
@@ -476,9 +492,9 @@ static int ksh_q_register(pid_t tgid, void *task, void *mm,
         rc = -4;
         goto fail;
     }
-    generation = ++g_q_generation;
+    generation = __atomic_add_fetch(&g_q_generation, 1, __ATOMIC_RELAXED);
     if (!generation)
-        generation = ++g_q_generation;
+        generation = __atomic_add_fetch(&g_q_generation, 1, __ATOMIC_RELAXED);
     g_q_pages[slot].tgid = tgid;
     g_q_pages[slot].mm = mm_ref;
     g_q_pages[slot].va = page;
@@ -907,6 +923,52 @@ static void ksh_before_abort(hook_fargs6_t *args, void *udata)
 static void *ksh_dbg_hook = 0;
 static int ksh_hook_installed = 0;
 
+static struct kprobe g_ksh_abort_kp = { .symbol_name = "do_mem_abort" };
+static int g_ksh_abort_kprobe = 0;
+static int (*p_register_kprobe)(struct kprobe *p) = 0;
+static void (*p_unregister_kprobe)(struct kprobe *p) = 0;
+
+/* ---- kprobe-based userspace hook (no PTE modification) ---- */
+static struct kprobe g_ksh_user_kp = { .addr = 0 };
+static int g_ksh_user_kprobe = 0;
+static int g_ksh_user_tgid = 0;
+static unsigned long g_ksh_user_hits = 0;
+static unsigned long g_ksh_user_last_args[8];
+
+static int ksh_user_kprobe_pre(struct kprobe *p, struct pt_regs *regs)
+{
+    int i;
+    if (!regs)
+        return 0;
+    if (g_ksh_user_tgid && p_task_pid_nr_ns) {
+        int pid = p_task_pid_nr_ns(current, KSH_PIDTYPE_TGID, 0);
+        if (pid != g_ksh_user_tgid)
+            return 0;
+    }
+    g_ksh_user_hits++;
+    for (i = 0; i < 8; i++)
+        g_ksh_user_last_args[i] = regs->regs[i];
+    if (g_ksh_user_hits == 1) {
+        pr_info("[kfshade] kprobe hit pid=%d pc=0x%lx\n",
+                p_task_pid_nr_ns ? p_task_pid_nr_ns(current, KSH_PIDTYPE_TGID, 0) : 0,
+                regs->pc);
+    }
+    return 0;
+}
+
+static int ksh_abort_kprobe_pre(struct kprobe *p, struct pt_regs *regs)
+{
+    hook_fargs6_t fake_args;
+    (void)p;
+    if (!regs || !ksh_hook_installed)
+        return 0;
+    fake_args.args[0] = regs->regs[0];
+    fake_args.args[1] = regs->regs[1];
+    fake_args.args[2] = (uint64_t)regs;
+    ksh_before_abort_inner(&fake_args, 0);
+    return 0;
+}
+
 static int ksh_ensure_abort_hook(void)
 {
     hook_err_t herr;
@@ -920,8 +982,19 @@ static int ksh_ensure_abort_hook(void)
                      (void *)ksh_before_abort,
                      (void *)ksh_after_abort, 0);
     if (herr) {
-        pr_info("[kfshade] abort hook_wrap(do_mem_abort) failed: %d\n",
+        pr_info("[kfshade] abort hook_wrap(do_mem_abort) failed: %d, trying kprobe fallback\n",
                 (int)herr);
+        if (!g_ksh_abort_kprobe && p_register_kprobe && p_unregister_kprobe) {
+            g_ksh_abort_kp.pre_handler = ksh_abort_kprobe_pre;
+            int rc = p_register_kprobe(&g_ksh_abort_kp);
+            if (rc == 0) {
+                g_ksh_abort_kprobe = 1;
+                ksh_hook_installed = 1;
+                pr_info("[kfshade] kprobe fallback: hooked do_mem_abort\n");
+                return 0;
+            }
+            pr_info("[kfshade] kprobe fallback failed: %d\n", rc);
+        }
         return -1;
     }
     ksh_hook_installed = 1;
@@ -956,7 +1029,7 @@ static int ksh_map_fn(void *data)
         p_vm_mmap && p_mmput) {
         p_use_mm_k(mm);
         a = p_vm_mmap(0, w->hint, w->len, KSH_PROT_RW,
-                      KSH_MAP_PRIVATE | KSH_MAP_ANON | KSH_MAP_LOCKED, 0);
+                      KSH_MAP_PRIVATE | KSH_MAP_ANON, 0);
         if (a && !ksh_is_err((const void *)a))
             w->locked = 1;
         else
@@ -1012,7 +1085,12 @@ static unsigned long ksh_map_page(void *task, void *mm, int *locked)
     }
     __atomic_store_n(&g_map_work.thread, th, __ATOMIC_RELEASE);
     if (p_wake_up_process(th) < 0) {
+        p_kthread_stop(th);
+        if (worker_mm && !ksh_is_err(worker_mm) && p_mmput)
+            p_mmput(worker_mm);
+        __atomic_store_n(&g_map_work.mm, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_map_work.deferred, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_map_work_busy, 0, __ATOMIC_RELEASE);
         return 0;
     }
     while (!__atomic_load_n(&g_map_work.done, __ATOMIC_ACQUIRE)) {
@@ -1143,7 +1221,12 @@ static unsigned long ksh_map_page_near(void *task, void *mm,
     }
     __atomic_store_n(&g_map_near_work.thread, th, __ATOMIC_RELEASE);
     if (p_wake_up_process(th) < 0) {
+        p_kthread_stop(th);
+        if (worker_mm && !ksh_is_err(worker_mm) && p_mmput)
+            p_mmput(worker_mm);
+        __atomic_store_n(&g_map_near_work.mm, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_map_near_work.deferred, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_map_near_work_busy, 0, __ATOMIC_RELEASE);
         return 0;
     }
     while (!__atomic_load_n(&g_map_near_work.done, __ATOMIC_ACQUIRE)) {
@@ -1544,7 +1627,12 @@ static int ksh_flush_icache(void *task, void *mm, unsigned long s,
     }
     __atomic_store_n(&g_flush_work.thread, th, __ATOMIC_RELEASE);
     if (p_wake_up_process(th) < 0) {
+        p_kthread_stop(th);
+        if (worker_mm && !ksh_is_err(worker_mm) && p_mmput)
+            p_mmput(worker_mm);
+        __atomic_store_n(&g_flush_work.mm, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_flush_work.deferred, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_flush_work_busy, 0, __ATOMIC_RELEASE);
         return -1;
     }
     while (!__atomic_load_n(&g_flush_work.done, __ATOMIC_ACQUIRE)) {
@@ -1693,40 +1781,67 @@ static int ksh_arm(pid_t tgid, unsigned long target_page,
         !ksh_page_arg_ok(q_page) || target_page == q_page ||
         (target_page & 0xFFFUL) != (q_page & 0xFFFUL) ||
         !p_find_get_task_by_vpid || !p_get_task_mm ||
-        !p_apply_to_page_range || !p_access_remote_vm || !p_mmput)
+        !p_apply_to_page_range || !p_access_remote_vm || !p_mmput) {
+        pr_info("[kfshade] arm: invalid params tgid=%d tp=0x%lx qp=0x%lx\n",
+                (int)tgid, target_page, q_page);
         return -1;
+    }
     for (i = 0; i < KSH_MAX_SLOTS; i++) {
         if (!g_slots[i].active && !g_slots[i].cleanup_failed && slot < 0)
             slot = i;
     }
-    if (slot < 0)
+    if (slot < 0) {
+        pr_info("[kfshade] arm: no free slots\n");
         return -1;
+    }
     task = p_find_get_task_by_vpid((int)tgid);
-    if (!task || ksh_is_err(task))
+    if (!task || ksh_is_err(task)) {
+        pr_info("[kfshade] arm: no task for tgid=%d\n", (int)tgid);
         return -2;
+    }
     mm = p_get_task_mm(task);
     if (!mm || ksh_is_err(mm)) {
+        pr_info("[kfshade] arm: no mm for tgid=%d\n", (int)tgid);
         if (p_put_task_struct)
             p_put_task_struct(task);
         return -2;
     }
-    if (ksh_ensure_abort_hook())
+    pr_info("[kfshade] arm: tgid=%d mm=%p slot=%d, ensuring abort hook\n",
+            (int)tgid, mm, slot);
+    if (ksh_ensure_abort_hook()) {
+        pr_info("[kfshade] arm: ensure_abort_hook failed\n");
         goto fail_pre;
-    if (ksh_q_get(mm, q_page, &q_ref, &q_pte))
+    }
+    pr_info("[kfshade] arm: abort hook ok, q_get mm=%p q_page=0x%lx\n",
+            mm, q_page);
+    if (ksh_q_get(mm, q_page, &q_ref, &q_pte)) {
+        pr_info("[kfshade] arm: ksh_q_get failed mm=%p q_page=0x%lx\n",
+                mm, q_page);
         goto fail_pre;
-    if (p_access_remote_vm(mm, q_page, &touch, 1, KSH_FOLL_TOUCH) != 1)
+    }
+    pr_info("[kfshade] arm: q_get ok, pte=0x%llx\n",
+            (unsigned long long)q_pte);
+    if (p_access_remote_vm(mm, q_page, &touch, 1, KSH_FOLL_TOUCH) != 1) {
+        pr_info("[kfshade] arm: access_remote_vm touch failed\n");
         goto fail_pre;
+    }
     if (ksh_q_validate(mm, q_page, &q_ref, &live_q) ||
-        !ksh_pte_identity_match(live_q, q_pte))
+        !ksh_pte_identity_match(live_q, q_pte)) {
+        pr_info("[kfshade] arm: q_validate failed\n");
         goto fail_pre;
+    }
     q_pte = live_q;
     t_pte = ksh_pte_read(mm, target_page);
-    if (!ksh_pte_normal_leaf(t_pte))
+    if (!ksh_pte_normal_leaf(t_pte)) {
+        pr_info("[kfshade] arm: target PTE not normal leaf\n");
         goto fail_pre;
+    }
     live_t = ksh_pte_read(mm, target_page);
     if (!ksh_pte_normal_leaf(live_t) ||
-        !ksh_pte_identity_match(live_t, t_pte))
+        !ksh_pte_identity_match(live_t, t_pte)) {
+        pr_info("[kfshade] arm: target PTE unstable\n");
         goto fail_pre;
+    }
     t_pte = live_t;
     for (i = 0; i < KSH_MAX_SLOTS; i++) {
         struct ksh_slot *old = &g_slots[i];
@@ -1741,14 +1856,21 @@ static int ksh_arm(pid_t tgid, unsigned long target_page,
             (old->alias_orig_pte & KSH_PTE_PFN_MASK) ==
                 (t_pte & KSH_PTE_PFN_MASK) ||
             (old->alias_orig_pte & KSH_PTE_PFN_MASK) ==
-                (q_pte & KSH_PTE_PFN_MASK))
+                (q_pte & KSH_PTE_PFN_MASK)) {
+            pr_info("[kfshade] arm: slot %d conflict (active=%d mm=%p)\n",
+                    i, old->active, old->mm);
             goto fail_pre;
+        }
     }
-    if ((t_pte & KSH_PTE_PFN_MASK) == (q_pte & KSH_PTE_PFN_MASK))
+    if ((t_pte & KSH_PTE_PFN_MASK) == (q_pte & KSH_PTE_PFN_MASK)) {
+        pr_info("[kfshade] arm: target and Q share PFN\n");
         goto fail_pre;
+    }
     if (ksh_q_validate(mm, q_page, &q_ref, &live_q) ||
-        !ksh_pte_identity_match(live_q, q_pte))
+        !ksh_pte_identity_match(live_q, q_pte)) {
+        pr_info("[kfshade] arm: q_validate failed (post-slot-check)\n");
         goto fail_pre;
+    }
     q_pte = live_q;
     q_exec = q_pte & ~KSH_PTE_UXN;
     t_gate = t_pte | KSH_PTE_UXN;
@@ -1767,16 +1889,24 @@ static int ksh_arm(pid_t tgid, unsigned long target_page,
     s->pass3_refused = 0;
     s->reap_misses = 0;
     slot_recorded = 1;
-    if (ksh_pte_replace_if(mm, q_page, q_pte, q_exec))
+    pr_info("[kfshade] arm: replacing PTEs q_exec=0x%llx t_gate=0x%llx\n",
+            (unsigned long long)q_exec, (unsigned long long)t_gate);
+    if (ksh_pte_replace_if(mm, q_page, q_pte, q_exec)) {
+        pr_info("[kfshade] arm: PTE replace Q failed\n");
         goto rollback;
-    if (ksh_pte_replace_if(mm, target_page, t_pte, t_gate))
+    }
+    if (ksh_pte_replace_if(mm, target_page, t_pte, t_gate)) {
+        pr_info("[kfshade] arm: PTE replace target failed\n");
         goto rollback;
+    }
     ksh_tlb_flush_all();
     live_t = ksh_pte_read(mm, target_page);
     if (ksh_q_validate(mm, q_page, &q_ref, &live_q) ||
         !ksh_pte_identity_match(live_q, q_exec) ||
-        !ksh_pte_identity_match(live_t, t_gate))
+        !ksh_pte_identity_match(live_t, t_gate)) {
+        pr_info("[kfshade] arm: post-replace validation failed\n");
         goto rollback;
+    }
     __atomic_store_n(&s->cleanup_failed, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&s->active, 1, __ATOMIC_RELEASE);
     mm = 0;
@@ -3027,8 +3157,71 @@ static long kfshade_control0(const char *args, char *__user out_msg,
             ksh_strncat(resp, "\n", sizeof(resp));
         }
 #endif
+    } else if (!ksh_strncmp(args, "kprobe-hook ", 12)) {
+        /* kprobe-hook <tgid> <hex_addr>: register kprobe at userspace addr */
+        const char *p = args + 12;
+        pid_t tgid;
+        uint64_t addr;
+        if (ksh_parse_tgid_strict(&p, &tgid) ||
+            ksh_parse_hex_strict(&p, &addr) || !ksh_args_end(p)) {
+            ksh_strncpy(resp, "ERR: usage kprobe-hook <tgid> <hex_addr>\n",
+                        sizeof(resp));
+        } else if (!p_register_kprobe || !p_unregister_kprobe) {
+            ksh_strncpy(resp, "ERR: kprobe API unavailable\n", sizeof(resp));
+        } else if (g_ksh_user_kprobe) {
+            ksh_strncpy(resp, "ERR: kprobe already registered\n", sizeof(resp));
+        } else {
+            g_ksh_user_kp.addr = (void *)addr;
+            g_ksh_user_kp.pre_handler = ksh_user_kprobe_pre;
+            g_ksh_user_kp.post_handler = NULL;
+            g_ksh_user_kp.fault_handler = NULL;
+            int rc = p_register_kprobe(&g_ksh_user_kp);
+            if (rc == 0) {
+                g_ksh_user_kprobe = 1;
+                g_ksh_user_tgid = (int)tgid;
+                g_ksh_user_hits = 0;
+                ksh_strncpy(resp, "OK: kprobe registered\n", sizeof(resp));
+                pr_info("[kfshade] kprobe-hook tgid=%d addr=0x%llx\n",
+                        (int)tgid, (unsigned long long)addr);
+            } else {
+                g_ksh_user_kp.addr = 0;
+                ksh_strncpy(resp, "ERR: register_kprobe failed\n", sizeof(resp));
+                pr_info("[kfshade] kprobe-hook failed tgid=%d addr=0x%llx rc=%d\n",
+                        (int)tgid, (unsigned long long)addr, rc);
+            }
+        }
+    } else if (!ksh_strncmp(args, "kprobe-unhook", 13) && ksh_args_end(args + 13)) {
+        if (!g_ksh_user_kprobe) {
+            ksh_strncpy(resp, "ERR: no kprobe registered\n", sizeof(resp));
+        } else {
+            p_unregister_kprobe(&g_ksh_user_kp);
+            g_ksh_user_kprobe = 0;
+            g_ksh_user_kp.addr = 0;
+            ksh_strncpy(resp, "OK: kprobe unregistered\n", sizeof(resp));
+        }
+    } else if (!ksh_strncmp(args, "kprobe-stat", 11) && ksh_args_end(args + 11)) {
+        char h[32];
+        ksh_utoa_hex(g_ksh_user_hits, h);
+        ksh_strncpy(resp, "KPROBE: ", sizeof(resp));
+        ksh_strncat(resp, g_ksh_user_kprobe ? "active" : "inactive", sizeof(resp));
+        ksh_strncat(resp, " hits=", sizeof(resp));
+        ksh_strncat(resp, h, sizeof(resp));
+        ksh_strncat(resp, "\n", sizeof(resp));
+        if (g_ksh_user_kprobe) {
+            int i;
+            for (i = 0; i < 4; i++) {
+                char idx[8], val[32];
+                ksh_utoa_hex((uint64_t)i, idx);
+                ksh_utoa_hex(g_ksh_user_last_args[i], val);
+                ksh_strncat(resp, "arg", sizeof(resp));
+                ksh_strncat(resp, idx, sizeof(resp));
+                ksh_strncat(resp, "=0x", sizeof(resp));
+                ksh_strncat(resp, val, sizeof(resp));
+                ksh_strncat(resp, "\n", sizeof(resp));
+            }
+        }
     } else {
-        ksh_strncpy(resp, "ERR: unknown command (shade-arm/shade-unarm/shade-swap-copy/shade-swap-arm/shade-swap-unarm/shade-swap-status/shade-stat)\n",
+        ksh_strncpy(resp, "ERR: unknown command (shade-arm/shade-unarm/shade-swap-copy/shade-swap-arm/shade-swap-unarm/shade-swap-status/shade-stat/kprobe-hook/kprobe-unhook/kprobe-stat)\n",
                     sizeof(resp));
     }
 send: {
@@ -3046,20 +3239,31 @@ send: {
     }
 }
 
+static unsigned long ksh_lookup(const char *name)
+{
+    unsigned long addr = kallsyms_lookup_name(name);
+    if (addr && (addr & 0x8000000000000000UL))
+        return addr;
+    addr = symbol_lookup_name(name);
+    if (addr && (addr & 0x8000000000000000UL))
+        return addr;
+    return 0;
+}
+
 static long kfshade_init(const char *args, const char *event, void *__user r)
 {
     (void)args;
     (void)event;
     (void)r;
     p_task_pid_nr_ns =
-        (typeof(p_task_pid_nr_ns))kallsyms_lookup_name("__task_pid_nr_ns");
+        (typeof(p_task_pid_nr_ns))ksh_lookup("__task_pid_nr_ns");
     p_find_get_task_by_vpid =
-        (typeof(p_find_get_task_by_vpid))kallsyms_lookup_name("find_get_task_by_vpid");
+        (typeof(p_find_get_task_by_vpid))ksh_lookup("find_get_task_by_vpid");
     p_put_task_struct =
-        (typeof(p_put_task_struct))kallsyms_lookup_name("put_task_struct");
+        (typeof(p_put_task_struct))ksh_lookup("put_task_struct");
 #ifdef KSH_LAB_TASK_LOOKUP
     p_find_task_by_vpid =
-        (typeof(p_find_task_by_vpid))kallsyms_lookup_name("find_task_by_vpid");
+        (typeof(p_find_task_by_vpid))ksh_lookup("find_task_by_vpid");
     if (!p_put_task_struct)
         p_put_task_struct = ksh_lab_put_task_noop;
     if (!p_find_get_task_by_vpid)
@@ -3068,46 +3272,49 @@ static long kfshade_init(const char *args, const char *event, void *__user r)
     (void)0;
 #endif
     p_get_task_mm =
-        (typeof(p_get_task_mm))kallsyms_lookup_name("get_task_mm");
-    p_mmput = (typeof(p_mmput))kallsyms_lookup_name("mmput");
+        (typeof(p_get_task_mm))ksh_lookup("get_task_mm");
+    p_mmput = (typeof(p_mmput))ksh_lookup("mmput");
     p_access_remote_vm =
-        (typeof(p_access_remote_vm))kallsyms_lookup_name("access_remote_vm");
+        (typeof(p_access_remote_vm))ksh_lookup("access_remote_vm");
     p_probe_kernel_read =
-        (typeof(p_probe_kernel_read))kallsyms_lookup_name("probe_kernel_read");
+        (typeof(p_probe_kernel_read))ksh_lookup("probe_kernel_read");
 #ifndef KSH_LAB_TASK_LOOKUP
     if (!p_put_task_struct) {
-        if (kp_task_compat_init(p_probe_kernel_read))
-            return -1;
-        p_put_task_struct = kp_put_task_struct;
+        if (kp_task_compat_init(p_probe_kernel_read) == 0)
+            p_put_task_struct = kp_put_task_struct;
     }
 #endif
     p_kthread_create_on_node =
-        (typeof(p_kthread_create_on_node))kallsyms_lookup_name("kthread_create_on_node");
+        (typeof(p_kthread_create_on_node))ksh_lookup("kthread_create_on_node");
     p_wake_up_process =
-        (typeof(p_wake_up_process))kallsyms_lookup_name("wake_up_process");
+        (typeof(p_wake_up_process))ksh_lookup("wake_up_process");
     p_kthread_stop =
-        (typeof(p_kthread_stop))kallsyms_lookup_name("kthread_stop");
-    p_use_mm_k = (typeof(p_use_mm_k))kallsyms_lookup_name("use_mm");
-    p_unuse_mm_k = (typeof(p_unuse_mm_k))kallsyms_lookup_name("unuse_mm");
-    p_schedule = (typeof(p_schedule))kallsyms_lookup_name("schedule");
-    p_vm_mmap = (typeof(p_vm_mmap))kallsyms_lookup_name("vm_mmap");
+        (typeof(p_kthread_stop))ksh_lookup("kthread_stop");
+    p_use_mm_k = (typeof(p_use_mm_k))ksh_lookup("use_mm");
+    p_unuse_mm_k = (typeof(p_unuse_mm_k))ksh_lookup("unuse_mm");
+    p_schedule = (typeof(p_schedule))ksh_lookup("schedule");
+    p_vm_mmap = (typeof(p_vm_mmap))ksh_lookup("vm_mmap");
     p_flush_icache_range =
-        (typeof(p_flush_icache_range))kallsyms_lookup_name("flush_icache_range");
+        (typeof(p_flush_icache_range))ksh_lookup("flush_icache_range");
     pr_info("[kfshade] resolve try flush_icache_range=%p\n",
             p_flush_icache_range);
     if (!p_flush_icache_range)
         p_flush_icache_range = (typeof(p_flush_icache_range))
-            kallsyms_lookup_name("flush_icache_user_range");
+            ksh_lookup("flush_icache_user_range");
     pr_info("[kfshade] resolve try flush_icache_user_range=%p\n",
             p_flush_icache_range);
     if (!p_flush_icache_range)
         p_flush_icache_range = (typeof(p_flush_icache_range))
-            kallsyms_lookup_name("__flush_icache_range");
+            ksh_lookup("__flush_icache_range");
     pr_info("[kfshade] resolve try __flush_icache_range=%p\n",
             p_flush_icache_range);
     p_apply_to_page_range =
-        (typeof(p_apply_to_page_range))kallsyms_lookup_name("apply_to_page_range");
-    p_do_mem_abort_addr = (void *)kallsyms_lookup_name("do_mem_abort");
+        (typeof(p_apply_to_page_range))ksh_lookup("apply_to_page_range");
+    p_do_mem_abort_addr = (void *)ksh_lookup("do_mem_abort");
+    p_register_kprobe =
+        (typeof(p_register_kprobe))ksh_lookup("register_kprobe");
+    p_unregister_kprobe =
+        (typeof(p_unregister_kprobe))ksh_lookup("unregister_kprobe");
     pr_info("[kfshade] 0.2.0 init: pidns=%p find=%p mm=%p arm=%p apr=%p abort=%p\n",
             p_task_pid_nr_ns, p_find_get_task_by_vpid, p_get_task_mm,
             p_access_remote_vm, p_apply_to_page_range,
