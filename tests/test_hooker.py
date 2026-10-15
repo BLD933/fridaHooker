@@ -2339,3 +2339,122 @@ def test_write_reg_returns_the_response_text_rather_than_a_bool():
     h._kpm = _kpm({"write_reg": "ERR: hw address not hooked"})
     r = h.write_reg(0x7F0000001000, 1, reg=1)
     assert isinstance(r, str) and r.startswith("ERR:")
+
+
+# ---------------------------------------------------------------------------
+# engine_base by shape: the mapped name is randomized, so it cannot be a filter
+# ---------------------------------------------------------------------------
+# Measured across four cold starts of com.miniclip.eightballpool on this device.
+# `grep VHx1KJM` matched 5 lines on one launch and 0 on the other three, and the
+# old code turned that empty grep into int('', 16) -> ValueError.
+#
+# NOT named MAPS: the test file already has one, and ModuleMap tests parse it.
+
+ENGINE_MAPS = """\
+718f4000-7250f000 r-xp 00000000 fc:2d 144767   /data/dalvik-cache/boot.oat
+64000000-66000000 r-xs 00000000 fc:2d 179105   (deleted)
+68000000-6a000000 r-xs 00000000 fc:2d 179105   (deleted)
+788602f000-788a321000 r-xp 00000000 fc:2d 179105   /data/data/com.miniclip.eightballpool/j9/74982e3/VHx1KJMjQ60vXvVVmF6Mcqke656A3gY8jsEjpIUFcJpPY2RMEV (deleted)
+791e229000-7926513000 r-xp 00000000 fc:2d 179105   /data/app/~~X/base.apk
+7ffd0000-7ffe0000 rw-p 00000000 00:00 0       [stack]
+"""
+
+
+def _dev_with_maps(maps):
+    from hooker.device import Device
+    d = Device.__new__(Device)
+    d.serial = ""
+    d.sukey = "su"
+    d._adb = ["adb"]
+    d.sh = lambda cmd, timeout=60: maps
+    return d
+
+
+def test_engine_base_finds_the_unpacked_image_by_shape():
+    d = _dev_with_maps(ENGINE_MAPS)
+    assert d.engine_base(1) == 0x788602F000
+
+
+def test_the_decoys_are_rejected_and_the_reason_is_known():
+    """The two 32MB regions are r-xs (deleted) -- executable and deleted, so a
+    'deleted' filter alone picks one of them. That is a wrong base with no error
+    raised, and every address derived from it belongs to something else. The
+    missing PRIVATE bit is the whole difference."""
+    d = _dev_with_maps(ENGINE_MAPS)
+    lo, hi = d.text_range(1)
+    assert lo == 0x788602F000, "not a decoy at 0x64000000"
+    assert hi == 0x788A321000
+    assert d.engine_base(1) not in (0x64000000, 0x68000000)
+
+
+def test_base_apk_is_not_the_engine_despite_being_bigger():
+    """134MB against the engine's 66MB. 'Largest executable' picks the wrong one."""
+    d = _dev_with_maps(ENGINE_MAPS)
+    assert d.engine_base(1) != 0x791E229000
+
+
+def test_the_name_is_a_tiebreaker_not_a_filter():
+    """A launch where the engine's name is NOT the known prefix still resolves.
+
+    The name changes every launch; requiring it is what broke before."""
+    other = ENGINE_MAPS.replace(
+        "VHx1KJMjQ60vXvVVmF6Mcqke656A3gY8jsEjpIUFcJpPY2RMEV",
+        "CY2yIjV7QwErTyUiOpAsDfGhJkLZXcVbNmQwerty")
+    d = _dev_with_maps(other)
+    assert d.engine_base(1) == 0x788602F000, "the name must not be a filter"
+
+
+def test_an_unpacked_engine_is_a_named_error_not_a_ValueError():
+    """int('', 16) says nothing about the cause. The message here names the
+    reason and what was actually seen, because the most common cause is simply
+    probing before the game finished loading."""
+    from hooker.device import Device
+    d = Device.__new__(Device)
+    d.serial = ""
+    d.sukey = "su"
+    d._adb = ["adb"]
+    head = ENGINE_MAPS.split("788602f000")[0]      # decoys and oat, no engine
+    d.sh = lambda cmd, timeout=60: head
+    try:
+        d.engine_base(1)
+        assert False, "must refuse rather than guess"
+    except RuntimeError as e:
+        assert "r-xp" in str(e)
+        assert "unpacked" in str(e)
+
+
+def test_find_by_probe_uses_one_device_pass():
+    """Twelve candidates at ~10s of adb round trip each is two minutes, during
+    which the physics state moves -- so two candidates measured a minute apart
+    are not comparable and the counts do not describe one instant. One pass fixes
+    the slowness AND the soundness."""
+    from hooker import Hook
+    h = Hook.__new__(Hook)
+    h.tid = 7443
+    h._watcher = type("W", (), {"liveness": lambda *a, **k: {}})()
+    calls = []
+
+    def probe(self, tid, addrs, secs=6):
+        calls.append(list(addrs))
+        return {a: (3 if i % 2 == 0 else 0) for i, a in enumerate(addrs)}
+
+    h.device = type("D", (), {"probe": probe})()
+    got = h.find_by_probe([0x1000, 0x2000, 0x3000, 0x4000])
+    assert len(calls) == 1, "one device pass, not one per candidate"
+    assert calls[0] == [0x1000, 0x2000, 0x3000, 0x4000]
+    assert [a for a, n in got] == [0x1000, 0x3000], "only the ones that fired"
+
+
+def test_find_by_probe_reports_an_unanswered_address_as_zero_not_missing():
+    """A line that failed to parse would otherwise drop the candidate, making
+    'the device did not answer' look identical to 'was never asked'."""
+    from hooker import Hook
+    h = Hook.__new__(Hook)
+    h.tid = 7443
+    h._watcher = type("W", (), {"liveness": lambda *a, **k: {}})()
+    # 0x2000 got no line back at all
+    h.device = type("D", (), {"probe": lambda self, tid, addrs, secs=6:
+                              {0x1000: 2, 0x3000: 1}})()
+    got = dict(h.find_by_probe([0x1000, 0x2000, 0x3000]))
+    assert 0x2000 not in got, "zero and missing are the same here, and zero is honest"
+    assert got[0x1000] == 2

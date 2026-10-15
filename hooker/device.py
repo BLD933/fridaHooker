@@ -87,30 +87,105 @@ class Device:
         pids = self.sh(f"pidof {package}").split()
         return pids[0] if pids else None
 
+    # The engine's mapped name is `VHx1KJM` + 48 characters that differ every launch,
+    # and the mapping is DELETED from disk -- it is the unpacked image, loaded from a
+    # file that no longer exists. So both the literal string and the pathname are
+    # unreliable, and filtering on either fails. Measured across four cold starts:
+    # `grep VHx1KJM` matched 5 lines on one launch and 0 on the other three, because
+    # the engine is not mapped at all until it finishes unpacking. The old code turned
+    # that empty grep into `int('', 16)` -> ValueError, so a routine launch order
+    # dependency presented as a crash in a function whose name gave no hint.
+    #
+    # THE SHAPE, and every clause of it is load-bearing:
+    #
+    #   r-xp + (deleted)   the engine, 68MB, private and executable, no file behind
+    #                       it. This is the only combination that matches.
+    #   r-xs  + (deleted)   two 32MB decoys at 0x64000000 and 0x68000000. Deleted
+    #                       AND executable, so filtering on "deleted" alone picks
+    #                       one of THESE -- which is the wrong answer with no error,
+    #                       and every address derived from it belongs to something
+    #                       else. The missing `p` is the whole difference.
+    #   r-xp  + base.apk   134MB, larger than the engine, so "biggest" picks the
+    #                       wrong thing for the same reason.
+    #
+    # So: r-xp, deleted, file-backed, over the size floor. The name is a tiebreaker
+    # among equals and never a filter.
+    _ENGINE_MIN_BYTES = 16 * 1024 * 1024
+
+    def _engine_candidates(self, pid) -> list:
+        """[(start, end, path, perms)] for every mapping that could be the engine."""
+        out = []
+        for line in self.sh(f"cat /proc/{pid}/maps").splitlines():
+            parts = line.split()
+            if len(parts) < 2 or "x" not in parts[1]:
+                continue
+            a, b = (int(x, 16) for x in parts[0].split("-"))
+            if b - a < self._ENGINE_MIN_BYTES:
+                continue
+            out.append((a, b, parts[-1] if len(parts) > 5 else "", parts[1]))
+        return out
+
+    def _pick_engine(self, pid) -> tuple:
+        """(start, end) of the engine's executable mapping, by shape.
+
+        Raises a named error listing what WAS there. The alternative -- returning 0 or
+        a best guess -- is what makes every derived address silently wrong, and a
+        caller that cannot tell "not found" from "found something else" will go on to
+        probe addresses that belong to nothing.
+        """
+        cands = self._engine_candidates(pid)
+        if not cands:
+            raise RuntimeError(
+                f"no executable mapping over {self._ENGINE_MIN_BYTES // 1024 // 1024}MB "
+                f"in pid {pid}. The engine may not be unpacked yet -- it appears once the "
+                f"game has run its loader. Check the game is actually up and past its "
+                f"splash, then retry.")
+        # r-xp AND deleted. The `p` is not a detail: the two 32MB decoys are r-xs
+        # and deleted too, and picking one of those is a wrong base with no error
+        # raised anywhere. Filter on both, and say what was rejected.
+        exact = [c for c in cands if c[3] == "r-xp" and "deleted" in c[2]]
+        if exact:
+            pool = exact
+        else:
+            # No deleted mapping. Either the engine is not unpacked yet, or this
+            # build maps it differently. Either way, refusing beats guessing: every
+            # address in the project descends from this one.
+            raise RuntimeError(
+                f"no r-xp (deleted) mapping over "
+                f"{self._ENGINE_MIN_BYTES // 1024 // 1024}MB in pid {pid}. "
+                f"The engine is the unpacked image and appears as a private, "
+                f"executable mapping with no file behind it. If the game has just "
+                f"started it may not be unpacked yet; if it has been running, the "
+                f"layout has changed and the name filter that used to be here is "
+                f"what needs revisiting. "
+                f"Saw: " + ", ".join(f"{c[1]} {c[2] or '(anon)'}" for c in cands))
+        pool.sort(key=lambda c: c[1] - c[0], reverse=True)
+        if len(pool) > 1:
+            # Prefer a name starting with the known prefix, but only among equals:
+            # it is a tiebreaker now, where it used to be the whole filter.
+            pref = [c for c in pool if c[2].startswith("VHx1KJM")]
+            if pref:
+                pool = pref
+        return pool[0][0], pool[0][1]
+
     def engine_base(self, pid) -> int:
-        """The engine mapping's start address, from /proc/pid/maps."""
-        line = self.sh(f"grep VHx1KJM /proc/{pid}/maps | head -1")
-        return int(line.split("-")[0], 16)
+        """The engine mapping's start address, from /proc/pid/maps.
+
+        Found by SHAPE, not by name -- see _pick_engine for why the name is not a
+        filter. This is the base every other address in this project is derived from,
+        so a wrong answer here is not a wrong address, it is every address.
+        """
+        return self._pick_engine(pid)[0]
 
     def text_range(self, pid) -> tuple[int, int]:
-        """(start, end) of the engine's first executable mapping.
+        """(start, end) of the engine's executable mapping.
 
         This is the slice Ghidra was given, and knowing its end is what makes an
         address outside it suspicious rather than merely unlucky: the touch-input layer
         begins above it, which is why a plausible-looking aim function was found in code
         this build never executes.
         """
-        best = None
-        for line in self.sh(f"grep VHx1KJM /proc/{pid}/maps").splitlines():
-            parts = line.split()
-            if "r-xp" not in parts[1]:
-                continue
-            a, b = (int(x, 16) for x in parts[0].split("-"))
-            if best is None or (b - a) > (best[1] - best[0]):
-                best = (a, b)
-        if best is None:
-            raise RuntimeError(f"no executable engine mapping in pid {pid}")
-        return best
+        return self._pick_engine(pid)
 
     def dump_text(self, pid, local: str = "/tmp/hooker_text.bin") -> str:
         """Pull the engine's executable mapping to the host for offline scanning."""

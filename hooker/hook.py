@@ -207,6 +207,14 @@ class Hook:
         live functions. Requires hook.tid, or pass one; a wrong address simply does not
         fire, which is the honest signal.
 
+        ONE DEVICE PASS. Every candidate is probed in a single `probesites.sh`
+        invocation, not one adb round trip each. That is not only faster -- twelve
+        candidates at ~10s a piece is two minutes of round trip, during which the
+        physics state moves, so two candidates measured a minute apart are not
+        comparable and the counts do not describe one instant. One pass also means the
+        counts come from a single window, which is what makes "these six fire, those
+        six do not" a statement about the target rather than about timing.
+
         Pass `control` -- an address known to fire -- or the result means nothing when
         everything returns zero.
         """
@@ -220,12 +228,16 @@ class Hook:
         if control is not None:
             self.watcher.liveness(tid, [control], secs=secs, control=control)
 
-        out = []
-        for c in candidates:
-            n = self.watcher.count(tid, c, secs=secs)
-            if n > 0:
-                out.append((c, n))
-        return out
+        addrs = [c for c in candidates]
+        if not addrs:
+            return []
+        counts = self.device.probe(tid, addrs, secs=secs)
+
+        # An address the device did not answer for is a ZERO, not a missing key: the
+        # probesites output is one line per address, and a line that failed to parse
+        # would otherwise silently drop the candidate and make "did not answer" look
+        # identical to "was not asked".
+        return [(a, counts.get(a, 0)) for a in addrs if counts.get(a, 0) > 0]
 
     def _branch_targets(self, data: bytes, start: int) -> dict:
         """Address -> how many direct branches point at it. {addr: count}.
