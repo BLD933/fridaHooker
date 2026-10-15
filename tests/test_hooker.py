@@ -4083,3 +4083,62 @@ def test_reading_and_writing_are_documented_as_different_mechanisms():
         d = (getattr(Kpm, name).__doc__ or "").lower()
         assert ".text" in d, f"Kpm.{name} must say whether it touches .text"
         assert "brk" in d, f"Kpm.{name} must name the mechanism that does"
+
+
+# ---------------------------------------------------------------------------
+# write_ret costs TWO rules, and only one of them is reachable from Python
+# ---------------------------------------------------------------------------
+# `write_ret` arms a second BRK at the return address. Nothing in Python holds a
+# reference to it -- `Interceptor.detach_all` removes the ENTRY rules only -- so an
+# exit-capture leaves one rule behind per run. The pool is 8, so the fourth run
+# cannot arm and reports
+#
+#     ERR: kernel refused hw breakpoint (remote patch failed)
+#
+# which names neither the pool nor the leak. Observed: three runs, two rules each,
+# and the third refused with an error that reads as a kernel fault.
+#
+# The module's own `attach` clears on a target CHANGE, and a restarted target often
+# lands on the SAME pid -- so the leak is invisible until the pool runs out, and then
+# it presents as something else. `detach` is the cleanup, and this pins that it exists
+# and that the scripts use it.
+
+def test_detach_exists_and_is_reachable():
+    """Without it there is no way to release the return rule from Python at all."""
+    from hooker.kpm import Kpm
+    assert callable(getattr(Kpm, "detach", None)), "Kpm.detach is the only cleanup"
+    d = (Kpm.detach.__doc__ or "").lower()
+    assert "two" in d, "the doc must say write_ret costs two rules, not one"
+    assert "pool" in d, "and name the limit it runs into"
+
+
+def test_the_device_scripts_clean_up_before_they_start():
+    """A script that kills the target without detaching leaks, and the pool only
+    complains four runs later -- in a different script, on a different run, naming
+    something else entirely."""
+    import os
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for name in ("onleave_check.py", "onleave_delivery.py"):
+        src = open(os.path.join(here, name)).read()
+        assert "cleanup()" in src, f"{name} must call cleanup()"
+        assert "def cleanup(" in src, f"{name} must define it"
+        # and it must not be fatal, or a test that dies in its own setup measures
+        # nothing -- a leak shows up in list_hw, a run that never executes does not
+        assert "except" in src.split("def cleanup(")[1][:600], \
+            f"{name}'s cleanup must tolerate a detach that does not answer"
+
+
+def test_cleanup_tolerates_a_silent_detach():
+    """The module DOES answer detach (kfrida.c:3956), so an earlier version of this
+    that treated silence as success was wrong twice: the premise was false AND the
+    except would have masked a real bridge failure. What is right is that the SCRIPT
+    does not die on it -- not that the library calls it success."""
+    import ast
+    import os
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    tree = ast.parse(open(os.path.join(here, "onleave_delivery.py")).read())
+    fn = next(n for n in ast.walk(tree)
+              if isinstance(n, ast.FunctionDef) and n.name == "cleanup")
+    body = ast.dump(fn)
+    assert "Try" in body, "cleanup must catch"
+    assert "print" in body or "Pass" in body, "and say it happened, not swallow it"
