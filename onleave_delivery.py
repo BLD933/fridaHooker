@@ -23,6 +23,9 @@ from hooker import Hook
 
 FIFO = "/data/local/tmp/btg"
 SENTINEL = 0x0000FEED0000CAFE
+# The program prints with %#lx, so the value comes back as a hex STRING. Comparing
+# those against the int is the kind of thing that silently never matches.
+SENTINEL_HEX = f"{SENTINEL:#x}"
 hook = Hook("btshape", serial="R9YRB07CKZH")
 sh = hook.device.sh
 kpm = hook.kpm()
@@ -122,6 +125,20 @@ check("a later call returned the written value",
       f"last = {rets[-1] if rets else '?'}, want {SENTINEL:#x}")
 check("the body still ran (not a skip)", out.count("ONESHOT") >= 1,
       f"{out.count('ONESHOT')} ONESHOT line(s)")
+
+# EVERY return after the arm must be the sentinel, not just the last one. Checking
+# only the tail is satisfied by a write that lands once and then lapses -- the caller
+# would see a passing test and a function that is written on the first call and
+# unwritten after it, which is worse than never working because it looks intermittent.
+armed_at = rets.index(SENTINEL_HEX) if SENTINEL_HEX in rets else None
+if armed_at is not None:
+    after = rets[armed_at:]
+    check("EVERY return after the first write is the written value",
+          all(v == SENTINEL_HEX for v in after),
+          f"{len(after)} return(s) after the arm, "
+          f"{sum(1 for v in after if v != SENTINEL_HEX)} wrong")
+else:
+    check("the write took effect at all", False, "no call returned the sentinel")
 
 print("  " + kpm.list_hooks().strip().replace("\n", "\n  "))
 cleanup()
