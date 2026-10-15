@@ -199,9 +199,32 @@ int main(int argc, char **argv)
 		rmb();
 		tail = H(m, OFF_TAIL);
 		if (head == tail) { printf("."); fflush(stdout); continue; }
-		if (head - tail > dsize) {
-			g_lapped += head - tail - dsize;
-			tail = head - dsize;   /* the rest is gone; counted above */
+		/* head < tail is NORMAL after a wrap: data_head is a monotonically
+		 * increasing counter and data_tail is where the consumer got to, so the
+		 * consumer can be behind across the wrap point. Comparing them directly
+		 * would make head - tail a huge unsigned number and the "lapped" count
+		 * would be nonsense -- and worse, `tail = head - dsize` would set a tail
+		 * far past the ring.
+		 *
+		 * The lap test is therefore on the SPAN, computed with the wrap already
+		 * accounted for, and the head is taken modulo the ring size because the
+		 * data area is a ring, not a line. */
+		{
+			uint64_t span = (head > tail) ? (head - tail)
+			                              : (head + dsize - tail);
+			if (span > dsize) {
+				g_lapped += span - dsize;
+				tail = (head > dsize) ? (head - dsize) : 0;
+			}
+			head %= dsize;
+			if (tail > head) {
+				/* The consumer is behind across the wrap: the live range runs
+				 * from tail to the end of the ring and then from 0 to head. The
+				 * loop below cannot express that in one pass, so report the
+				 * gap rather than reading records from the wrong place. */
+				g_lapped += (dsize - tail) + head;
+				tail = head;
+			}
 		}
 
 		p = (unsigned long)(doff + tail);
