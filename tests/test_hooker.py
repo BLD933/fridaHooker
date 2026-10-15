@@ -3738,3 +3738,38 @@ def test_the_two_ball_parsers_agree_about_which_fields_are_measured():
     # and the hand-rolled one has no way to express that, which is exactly why
     # nothing may be built on its value
     assert P.BALL_ID == 0xA8, "same offset, different confidence"
+
+
+# ---------------------------------------------------------------------------
+# `source` must not claim an answer that did not happen
+# ---------------------------------------------------------------------------
+# `source` is what a caller reads to decide how far to trust a resolution, so it has
+# to name the source that actually answered. The fallthrough returned
+# source="module" even when no module contained the address, which says a mapping
+# answered when none did.
+
+def test_an_address_in_no_module_is_unresolved_not_module():
+    from hooker.resolver import Resolver
+    r = Resolver()
+    # Somewhere nothing is mapped: not in the engine, not in any .so.
+    got = r.resolve(0x1234567890)
+    assert got.source == "unresolved", \
+        f"a mapping did not answer, so source must not claim one; got {got.source!r}"
+    assert got.module is None
+
+
+def test_an_address_in_a_module_but_without_a_symbol_still_says_module():
+    """The two are different findings and must stay distinguishable: one means no
+    mapping contains it, the other means a mapping does and simply has no symbol for
+    that offset."""
+    from hooker.resolver import Resolver
+    r = Resolver()
+    # A plausible library address. Whether a module is found depends on the device,
+    # so the assertion is on the pairing: source="module" REQUIRES a module.
+    for addr in (0x7F0000001000, 0x7F1234000000):
+        got = r.resolve(addr)
+        if got.source == "module":
+            assert got.module, \
+                "source='module' with no module is the bug this pins"
+        else:
+            assert got.source in ("unresolved",), got.source

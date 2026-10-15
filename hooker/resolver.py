@@ -352,9 +352,13 @@ class Resolver:
                     return Resolved(name=pairs[i][1], module=mod.name, offset=off,
                                     source="ghidra", delta=delta)
 
-        # Nothing named it. The module is still the answer.
+        # Nothing named it. The module is still the answer -- but only if there IS a
+        # module. Claiming source="module" when no mapping contains the address says a
+        # source answered when none did, and `source` is exactly what a caller reads
+        # to decide how much to trust the result. "unresolved" is the honest word, and
+        # it is distinguishable from "a module, but no symbol in it".
         return Resolved(module=mod.name if mod else None, offset=off,
-                        source="module",
+                        source="module" if mod else "unresolved",
                         note=(getattr(self._libs.get(mod.path), "note", "")
                               if mod and mod.path else ""))
 
