@@ -1868,7 +1868,11 @@ def test_a_chased_pointer_decodes_to_named_fields():
     assert f["pos_x"] == 412.5 and f["pos_y"] == 300.25
     assert f["vel_x"] == -12.25
     assert f["radius"] == 3.8005
-    assert f["state"] == 1 and f["ball_id"] == 7
+    assert f["state"] == 1
+    # The trailing "?" is load-bearing: this offset is UNVERIFIED, and the test says
+    # so by using the marked name. If it is ever measured and confirmed, the marker
+    # comes off both here and in types.py -- together, not one at a time.
+    assert f["ball_id?"] == 7
 
 
 def test_a_wrong_pointer_is_refused_with_a_reason_not_decoded():
@@ -3139,3 +3143,57 @@ traps=1 shown=1 head=64 tail=0
 """
     res = Watch(dev).bt_trap(1, 0x1000, secs=4)
     assert [r for _, r in res.frames] == [0xABCD, 0]
+
+
+# ---------------------------------------------------------------------------
+# An unverified offset must not read as a verified one
+# ---------------------------------------------------------------------------
+# A review challenged BALL_ID=0xA8: the offset came from a method-record index, not
+# from disassembly, and nothing has measured it since. halfwidth and state ARE
+# measured -- halfwidth is the validator, state is checked against 1/4. So the struct
+# names one field it cannot support, and a predictor leaning on "ball_id" would be
+# leaning on an unchecked claim. Marked rather than deleted: it is the most likely
+# place an index WOULD be, and nothing depends on it today.
+
+
+def test_the_unverified_ball_field_is_marked_in_the_struct():
+    from hooker.types import BALL
+    names = [f.name for f in BALL.fields]
+    assert "ball_id?" in names, "an unverified offset must carry the marker"
+    assert "ball_id" not in names, "an unmarked name would read as measured"
+
+
+def test_the_marker_is_in_the_source_next_to_the_field():
+    """The marker in the NAME catches a reader of a decoded dict. Field has no doc
+    attribute, so the source comment is the other half -- and the source is where
+    someone deciding whether to trust the offset will actually be looking."""
+    import inspect
+    import hooker.types as T
+    src = inspect.getsource(T)
+    i = src.index('"ball_id?"')
+    # The comment block immediately above must say UNVERIFIED, or the name is the
+    # only warning and it disappears the moment someone copies the line.
+    assert "UNVERIFIED" in src[max(0, i - 900):i], \
+        "the comment above the field must say UNVERIFIED"
+
+
+def test_the_validator_uses_only_measured_fields():
+    """It must not appear to be checking the unverified one. If it ever did, that
+    would be evidence, and the marker would come off."""
+    from hooker.types import _ball_validator
+    assert _ball_validator({"halfwidth": 136.0, "state": 1}) is None
+    # ball_id? is not consulted: a nonsense value there does not fail validation,
+    # because the validator has no way to know what a correct value looks like.
+    assert _ball_validator({"halfwidth": 136.0, "state": 1,
+                             "ball_id?": 999999}) is None
+
+
+def test_the_target_constant_is_marked_too():
+    """The offset is exported from the target module as well, and that is where a
+    caller writing a predictor would reach for it."""
+    from hooker.targets.eightballpool import BALL_STATE, BALL_ID
+    assert BALL_STATE == 0xA4
+    # The constant itself cannot carry a "?" and stay usable as a name, so the
+    # marking lives in the surrounding comment -- this asserts the offset is still
+    # the same value, so the rename is documentation-only and not a behaviour change.
+    assert BALL_ID == 0xA8

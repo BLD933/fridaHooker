@@ -22,8 +22,14 @@ BALL_SIZE = 0x180
 BALL_HALFWIDTH = 0x10
 BALL_POS = 0x20
 BALL_VEL = 0x30
-BALL_STATE = 0xA4
-BALL_ID = 0xA8
+BALL_STATE = 0xA4   # validated: reads 1 on-table, 4 parked
+# UNVERIFIED. Nothing measures this offset. A review noted it came from a method-record
+# index rather than from disassembly, and that challenge is still open. It is marked
+# here rather than deleted because it is the most likely place an index WOULD be, but
+# nothing depends on it today -- cue() picks by position -- and a predictor must not
+# lean on it until someone reads it across a rack and sees 0..N-1. See BALL in
+# hooker/types.py for how to verify.
+BALL_ID = 0xA8       # UNVERIFIED
 STATE_ONTABLE = 1
 
 

@@ -159,8 +159,19 @@ BALL = Struct(
         Field(0x40, "f64", "radius"),       # 3.800
         Field(0x48, "f64", "spin"),
         Field(0x70, "f64", "path_len"),
-        Field(0xA4, "i32", "state"),         # 1 on-table, 4 parked
-        Field(0xA8, "i32", "ball_id"),
+        Field(0xA4, "i32", "state"),         # 1 on-table, 4 parked -- VALIDATED
+        # UNVERIFIED. Read as a plausible int32, but nothing here measures it, and a
+        # name that reads like a fact is worse than a name that reads like a guess. A
+        # review challenged this offset on the grounds that it came from a method-record
+        # index rather than from disassembly, and nothing measured since has answered
+        # that -- so it stays marked. The halfwidth validator is what makes a wrong
+        # pointer visible; nothing validates this field, and a caller relying on it is
+        # relying on an unchecked claim.
+        #
+        # TO VERIFY: read it across a rack with a known number of balls. A per-ball
+        # index should run 0..N-1 across the balls found and stay put for a given ball
+        # between frames. If it does not, delete the field rather than rename it.
+        Field(0xA8, "i32", "ball_id?"),      # UNVERIFIED -- see above
     ],
     validator=_ball_validator,
     doc="measured by diffing a struct while a ball was in flight; see "

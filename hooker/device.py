@@ -10,6 +10,7 @@ encodings and a duplicate of every loop in this project.
 import atexit
 import os
 import subprocess
+import sys
 
 import predict_shot as P
 
@@ -20,12 +21,57 @@ class Device:
     Two devices can be attached at once, and bare `adb` then fails with "more than one
     device" -- which surfaces as an empty pid and looks like the target not running. So
     the serial is always explicit: ADB_DEV from the environment, or the constructor.
+
+    A serial that no longer exists is a WARNING, not a hard failure. Scripts here
+    hardcode the serial they were developed against, and a phone that gets swapped,
+    reset or renamed leaves 30-odd files pointing at a device that is gone -- which
+    presents as every shell command returning empty and the target "not running". That
+    reads as a broken tool when nothing is wrong with the tool. So an unreachable
+    serial falls through to the attached device if exactly one is present, and says
+    so, rather than silently returning empty strings for the rest of the session.
+
+    With two or more devices attached and a dead serial, it stays an error: picking one
+    would be a guess, and the guess would be wrong silently.
     """
 
     def __init__(self, serial: str | None = None, sukey: str | None = None):
         self.serial = serial or os.environ.get("ADB_DEV", "")
         self.sukey = sukey or P.SUKEY
         self._adb = ["adb", "-s", self.serial] if self.serial else ["adb"]
+        if self.serial and not self._reachable(self.serial):
+            attached = self._attached()
+            if len(attached) == 1:
+                print(f"[hooker] {self.serial} is not attached; using {attached[0]}",
+                      file=sys.stderr)
+                self.serial = attached[0]
+                self._adb = ["adb", "-s", self.serial]
+            elif len(attached) > 1:
+                raise RuntimeError(
+                    f"{self.serial} is not attached and {len(attached)} devices are: "
+                    f"{', '.join(attached)}. Set ADB_DEV or pass serial= explicitly -- "
+                    f"picking one would be a guess, and the guess would be wrong "
+                    f"silently.")
+
+    @staticmethod
+    def _attached() -> list:
+        """Serials adb currently sees, in its own order."""
+        p = subprocess.run(["adb", "devices"], capture_output=True, text=True,
+                           timeout=30)
+        out = []
+        for line in p.stdout.splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "device":
+                out.append(parts[0])
+        return out
+
+    def _reachable(self, serial: str) -> bool:
+        try:
+            p = subprocess.run(["adb", "-s", serial, "get-state"],
+                               capture_output=True, text=True, timeout=20)
+        except subprocess.TimeoutExpired:
+            return False
+        return p.returncode == 0 and p.stdout.strip() == "device"
+
 
     # ---------------------------------------------------------------- shell
 

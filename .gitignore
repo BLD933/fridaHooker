@@ -2,3 +2,7 @@ __pycache__/
 *.pyc
 *_arm64
 !shade_r5_arm64
+# Recorded probe output. This is what hooker/recorder.py replays through the
+# analysis, so it is input to a run rather than a result worth versioning --
+# and it is per-launch, so a commit would be noise.
+captures/
