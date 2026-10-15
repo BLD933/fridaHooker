@@ -6,7 +6,6 @@ import argparse
 import sys
 
 from .agent import DEFAULT_LOCAL, deploy
-from .regs import build_mask, mask_names
 from .session import Session
 
 

@@ -150,7 +150,7 @@ class LibSymbols:
                         # module offset is compared against.
                         if s["st_value"]:
                             out.append((s["st_value"], s.name))
-        except Exception as e:
+        except Exception:
             # A truncated ELF raises on section iteration; that is a property of the FILE
             # and not a reason to abandon the parse -- whatever was read before the error
             # is still good.

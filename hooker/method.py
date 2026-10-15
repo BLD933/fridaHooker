@@ -30,7 +30,6 @@ The five rules:
 Usage is meant to be a one-line change to what already works. `Observe` wraps Watch;
 nothing else in the package needs to change.
 """
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 __all__ = ["Method", "Observation", "Violation"]

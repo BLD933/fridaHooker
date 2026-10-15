@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import sys
-from typing import Callable, Iterable, Iterator
+from typing import Iterable, Iterator
 
 from .agent import DEFAULT_LOCAL, KHSampleAgent, REMOTE_PATH, deploy
 from .device import (
-    DeviceError,
     busiest_thread,
     find_base,
     read_mem,

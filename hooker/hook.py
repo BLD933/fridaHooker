@@ -6,8 +6,6 @@
 General on purpose. Nothing here knows what a ball is. The physics-specific helpers for
 one target live in targets/ and are mixed in explicitly by that target's module.
 """
-import os
-
 import predict_shot as P
 from capstone import CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN, Cs
 

@@ -30,7 +30,6 @@ THE FORMAT IS PLAIN JSON. It has to be readable by a human when a test fails, di
 when a tool's output changes, and writable without this module. Anything cleverer would
 make the fixture harder to inspect than the output it came from.
 """
-from dataclasses import asdict
 import json
 import os
 

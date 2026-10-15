@@ -218,9 +218,6 @@ class Kpm:
         """Point the module at a process. Required before any func hook."""
         return self.send(f"attach {pid}")
 
-    def detach(self) -> str:
-        return self.send("detach")
-
     def arm(self, pid: int, spec: str, nargs: int = 4) -> str:
         """Arm a function hook. `spec` is the CLI's own address syntax.
 
