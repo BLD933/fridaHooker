@@ -67,6 +67,20 @@ def check_watchpoint(addr: int, mode: str, length: int) -> None:
             f"to {down + length:#x}.")
 
 
+def _as_bytes8(value: int) -> bytes:
+    """The low 8 bytes of a value, for a message. Never raises.
+
+    `int.to_bytes(8, ...)` raises OverflowError above 64 bits, and it appears inside
+    valid() -- the function whose entire job is to explain why a result should not be
+    believed. A message that can crash the check is worse than no message, and the
+    value that would crash it is exactly the kind of malformed input this looks for.
+    """
+    try:
+        return (value & ((1 << 64) - 1)).to_bytes(8, "little")
+    except (OverflowError, ValueError):
+        return b"?" * 8
+
+
 def mask_for(regs) -> int:
     """arm64 perf user-register bitmask from register names.
 
@@ -235,7 +249,7 @@ class WatchResult:
             if looks_like_text(ret):
                 bad.append(
                     f"  and that return address is printable ASCII "
-                    f"{ret.to_bytes(8, 'little')!r} -- data, not code")
+                    f"{_as_bytes8(ret)!r} -- data, not code")
 
         for i, (fp, ret) in enumerate(self.frames):
             if regions is not None and not regions.is_code(ret):
@@ -245,7 +259,7 @@ class WatchResult:
             if looks_like_text(ret):
                 bad.append(
                     f"frame {i}: return address {ret:#x} is printable ASCII "
-                    f"{ret.to_bytes(8, 'little')!r} -- that is data, not code")
+                    f"{_as_bytes8(ret)!r} -- that is data, not code")
 
         fps = [f[0] for f in self.frames]
         for a, b in zip(fps, fps[1:]):
@@ -710,9 +724,18 @@ class Watch:
             # so the optional REJECTED has to be allowed in that exact position, and
             # captured, not merely searched for later. A pattern that skips it fails to
             # match the rejected line at all, which is the same as accepting it.
+            # The hex runs are bounded to 16 digits, and that is load-bearing rather
+            # than tidiness. `[0-9a-fA-F]+` accepts a 20-digit value, and every
+            # consumer then does arithmetic or `.to_bytes(8, ...)` on it --
+            # `looks_like_text` in valid() raises OverflowError on a value over 64
+            # bits, so an over-long ret= turned "do not believe this frame" into a
+            # traceback from the function whose job is to explain why not.
+            #
+            # 16 digits is exactly a 64-bit value, and the device prints %#lx, so
+            # every real frame matches. An over-long one is not a frame pointer.
             m = re.match(r"frame\s+\d+:\s+(?P<rej>REJECTED\s+)?"
-                         r"fp=(?:0x)?(?P<fp>[0-9a-fA-F]+)\s+"
-                         r"ret=(?:0x)?(?P<ret>[0-9a-fA-F]+)", s)
+                         r"fp=(?:0x)?(?P<fp>[0-9a-fA-F]{1,16})\s+"
+                         r"ret=(?:0x)?(?P<ret>[0-9a-fA-F]{1,16})(?:\s|$)", s)
             if m and cur is not None:
                 # A rejected frame carries the SAME fp=/ret= fields as a good one, so a
                 # parser that only looked for those filed it alongside real frames --

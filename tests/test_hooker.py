@@ -3621,3 +3621,67 @@ def test_short_lowercase_hex_still_works():
     """x0=1f is hex, not decimal, and must not be refused. The refusal above is
     deliberately narrow: only a LONG all-decimal run is suspicious."""
     assert _sample("1f").first()["x0"] == 0x1F
+
+
+# ---------------------------------------------------------------------------
+# valid() must never raise -- it is the function that explains why not to believe
+# ---------------------------------------------------------------------------
+# Two paths could crash it, and both are reachable from malformed device output:
+#
+#   * the frame regex accepted an unbounded hex run, so a 20-digit `ret=` produced an
+#     int larger than 64 bits
+#   * the message formatting called ret.to_bytes(8, 'little'), which raises
+#     OverflowError above 64 bits
+#
+# The result was that asking "should I believe this?" could raise OverflowError
+# instead of answering. The malformed value is exactly what the check exists to catch,
+# so refusing to parse it and refusing to describe it are both wrong.
+
+def test_the_safe_formatter_never_raises():
+    from hooker.watch import _as_bytes8
+    for v in (0, 1, 0xDEADBEEF, (1 << 64) - 1, 1 << 64, (1 << 200) + 7):
+        b = _as_bytes8(v)
+        assert isinstance(b, bytes) and len(b) == 8
+
+
+def test_an_over_long_ret_is_not_parsed_as_a_frame():
+    """20 hex digits is not a 64-bit value, so it is not a return address. Parsing
+    it anyway produced an int that later arithmetic and to_bytes(8) could not take."""
+    from hooker import Watch
+    d = FakeDevice()
+    d.sh_out = ("tid=1 addr=0x500 slots=1 (mask=0x1)\n"
+                "slot order: x0\n"
+                "  ip=0x500 x0=0x11\n"
+                "    frame 0: fp=0x7f0000000100 ret=0x123456789abcdef01234\n"
+                "traps=1 shown=1 head=64 tail=0 lost=0 lapped=0\n")
+    r = Watch(d).bt_trap(1, 0x500, secs=2, depth=8)
+    for fp, ret in r.frames:
+        assert ret < (1 << 64), "a frame value over 64 bits must not be parsed"
+    # and the check itself must answer rather than raise
+    assert isinstance(r.valid(), list)
+
+
+def test_valid_answers_rather_than_raising_on_a_wide_value():
+    """Directly, with no regex involved: a rejected-frame entry can hold anything."""
+    from hooker import Watch
+    r = Watch(FakeDevice()).trap(1, 0x500, regs=["x0"], secs=2)
+    r.rejected = [(0x7F0000000100, (1 << 200) + 7, "synthetic")]
+    bad = r.valid()
+    assert isinstance(bad, list)
+    assert any("REJECTED" in b for b in bad)
+
+
+def test_a_real_64_bit_frame_still_parses():
+    """The bound is 16 digits, which is exactly a 64-bit value. The narrowest
+    possible guard that still admits everything the device emits."""
+    from hooker import Watch
+    d = FakeDevice()
+    d.sh_out = ("tid=1 addr=0x500 slots=1 (mask=0x1)\n"
+                "slot order: x0\n"
+                "  ip=0x500 x0=0x11\n"
+                "    frame 0: fp=0x7f0000000100 ret=0x7f0000000700\n"
+                "    frame 1: fp=0x7f1000000200 ret=0x7f0000000900\n"
+                "traps=1 shown=1 head=64 tail=0 lost=0 lapped=0\n")
+    r = Watch(d).bt_trap(1, 0x500, secs=2, depth=8)
+    assert len(r.frames) == 2
+    assert r.frames[0][1] == 0x7F0000000700
