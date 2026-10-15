@@ -1,0 +1,104 @@
+"""Does the caller actually RECEIVE the written value? (the end-to-end proof)
+
+dbg_writret showed the mechanism arms: a second rule at the return address with
+wmask=0x1. But "armed" is not "fired" and certainly not "observed by the caller".
+
+This drives oneshot through TWO calls in one process, which is the only way to see it:
+  call 1  establishes captured_lr and shows the real return value
+  then    write_ret arms at the return address
+  call 2  must return the sentinel while the body still runs
+
+btshape's oneshot is called once per process, so main calls it in a loop when the mode
+says so. `exit2` does that; if it is not there this script says so rather than
+silently passing on the first call.
+"""
+import os
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from hooker import Hook
+
+FIFO = "/data/local/tmp/btg"
+SENTINEL = 0x0000FEED0000CAFE
+hook = Hook("btshape", serial="R9YRB07CKZH")
+sh = hook.device.sh
+kpm = hook.kpm()
+
+
+def nm(s):
+    o = subprocess.run(["aarch64-linux-gnu-nm", "btshape"],
+                       capture_output=True, text=True).stdout
+    return int(next(l.split()[0] for l in o.splitlines() if l.split()[-1] == s), 16)
+
+
+def run(mode):
+    sh("pkill -9 -f btshape")
+    time.sleep(1)
+    sh(f"rm -f {FIFO}")
+    sh(f"mkfifo {FIFO}")
+    sh(f"nohup /data/local/tmp/btshape {mode} </dev/null > "
+       f"/data/local/tmp/bte.out 2>&1 &")
+    for _ in range(40):
+        out = sh("cat /data/local/tmp/bte.out")
+        if "GATE" in out and "RETADDR" not in out:
+            break
+        time.sleep(0.5)
+    pid = sh("pidof btshape").split()[0]
+    shape = int(re.search(r"SHAPE\s+(0x[0-9a-f]+)", out).group(1), 16)
+    return pid, shape, shape - nm("g_shape") + nm("oneshot")
+
+
+fails = 0
+
+
+def check(label, ok, detail=""):
+    global fails
+    fails += 0 if ok else 1
+    print(f"  {'ok  ' if ok else 'FAIL'} {label}{('  ' + detail) if detail else ''}")
+
+
+# Does a two-call mode exist? Without one the return hook can only ever be observed
+# on a call that already happened, which proves arming and nothing else.
+modes = sh("/data/local/tmp/btshape 2>&1 || true")
+has_two = "exit2" in (modes + sh("strings /data/local/tmp/btshape 2>/dev/null | head -40"))
+print(f"two-call mode present: {has_two}")
+if not has_two:
+    print("  (the binary has no second-call mode; arming is proven, delivery is not)")
+    sys.exit(2)
+
+pid, shape, entry = run("exit2")
+print(f"\npid={pid} entry={entry:#x}  &g_shape={shape:#x}")
+kpm.attach(int(pid))
+print("arm:", kpm.arm(int(pid), f"0x{entry:x}"))
+
+sh(f"echo go > {FIFO}")
+time.sleep(3.0)
+out = sh("cat /data/local/tmp/bte.out")
+rets = re.findall(r"RETADDR\s+(0x[0-9a-f]+)", out)
+print(f"  call 1 returned: {rets[0] if rets else '(none)'}")
+check("call 1 returned &g_shape unhooked", bool(rets) and int(rets[0], 16) == shape,
+      f"{rets[0] if rets else ''}")
+
+r = hook.write_ret(entry, SENTINEL)
+check("write_ret arms after the first call", kpm.ok(r), r.strip())
+
+# Let the loop run again: run_exit's loop re-calls oneshot.
+time.sleep(4.0)
+out = sh("cat /data/local/tmp/bte.out")
+rets = re.findall(r"RETADDR\s+(0x[0-9a-f]+)", out)
+print(f"  all returns: {rets}")
+print(f"  ONESHOT lines: {out.count('ONESHOT')} (the body ran each time)")
+
+check("a later call returned the written value",
+      len(rets) > 1 and int(rets[-1], 16) == SENTINEL,
+      f"last = {rets[-1] if rets else '?'}, want {SENTINEL:#x}")
+check("the body still ran (not a skip)", out.count("ONESHOT") >= 1,
+      f"{out.count('ONESHOT')} ONESHOT line(s)")
+
+print("  " + kpm.list_hooks().strip().replace("\n", "\n  "))
+sh("pkill -9 -f btshape")
+print(f"\n{'all pass' if not fails else str(fails) + ' FAILED'}")
+sys.exit(1 if fails else 0)

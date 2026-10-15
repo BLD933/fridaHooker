@@ -251,6 +251,30 @@ class Kpm:
         """
         return f"{value:#x}" if isinstance(value, int) else str(value)
 
+    def write_ret(self, addr: int, value: int) -> str:
+        """Overwrite x0 when the function at `addr` RETURNS. This is onLeave.
+
+        The distinction from `write` is the whole point and they are not
+        interchangeable:
+
+          write(addr, reg, v)   the function SEES v      -- a different argument
+          write_ret(addr, v)    the CALLER RECEIVES v   -- a different return, with
+                                the body running normally in between
+
+        The module stamps `captured_lr` on every BRK hit, so the return address is
+        already known when the function has been entered at least once -- no second
+        arming at the entry, and no frame walk. `write_ret` arms a second BRK there
+        with x0 set to write, so the trap fires as the caller resumes.
+
+        ORDER MATTERS and the module refuses otherwise: before the function has been
+        entered there is no return address, and it says
+        `ERR: function not entered yet` rather than arming at 0.
+
+        Value goes out hex, for the same reason as `write`: the module's decimal path
+        clamps at 18 digits and truncates a 64-bit value while still answering OK.
+        """
+        return self.send(f"write_ret {addr:#x} {self._val(value)}")
+
     def write(self, addr: int, reg: int, value: int) -> str:
         """Write ONE general-purpose register at the rule's entry. x0..x3.
 

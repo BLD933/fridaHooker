@@ -425,6 +425,34 @@ class Hook:
                 f"the mask says. For a position or velocity, write memory.")
         return self.kpm().write(addr, reg, value)
 
+    def interceptor(self):
+        """The Frida-shaped attach/detach facade. Built once and kept.
+
+        Same reasoning as kpm(): a Hook that is only used for reading should not have
+        to construct anything write-related.
+        """
+        if getattr(self, "_interceptor", None) is None:
+            from .intercept import Interceptor
+            self._interceptor = Interceptor(self)
+        return self._interceptor
+
+    def write_ret(self, addr: int, value: int) -> str:
+        """Overwrite x0 when the function at `addr` RETURNS. This is onLeave.
+
+        The body runs. The caller receives `value`. That is the difference from
+        `write_reg`, which changes what the function SEES, and the difference from
+        `skip_func`, which stops the body from running at all.
+
+        The function must have been entered at least once, because the return address
+        is captured at its entry. The module says so by name --
+        `ERR: function not entered yet` -- rather than arming a breakpoint at 0, which
+        would be a trap in an unmapped page and a crash on the first call.
+
+        So the order is: arm, let it be called once, then write_ret. `Interceptor`
+        does that for you; this is the raw form.
+        """
+        return self.kpm().write_ret(addr, value)
+
     def arm_kpm(self, addr: int, nargs: int = 4) -> str:
         """Arm the KPM's function hook at `addr`, which write_reg then modifies.
 

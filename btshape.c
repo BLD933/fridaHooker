@@ -139,6 +139,33 @@ __attribute__((noinline, used)) static int run_exit(void)
 		usleep(200000);
 }
 
+/* Call oneshot() REPEATEDLY, from the same frame each time.
+ *
+ * Needed for the onLeave test, and the reason is mechanical rather than incidental: the
+ * return address is captured when the function is ENTERED, so a return hook can only be
+ * armed after a call has already happened. With a single call per process, the hook is
+ * therefore always armed after the only call it could ever have caught -- so the test
+ * can prove the hook ARMS and never that it FIRES, or that the caller RECEIVES anything.
+ *
+ * Calling in a loop from one frame keeps the return address identical across iterations,
+ * so the second and later calls are exactly the case the test needs: same entry, same
+ * caller, and now a return hook waiting.
+ */
+__attribute__((noinline, used)) static int run_exit_loop(int n)
+{
+	struct shape *(*fn)(void) = oneshot;
+	int i;
+
+	for (i = 0; i < n; i++) {
+		struct shape *got = fn();
+		printf("RETADDR %p\n", (void *)got);
+		fflush(stdout);
+		usleep(700000);
+	}
+	for (;;)
+		usleep(200000);
+}
+
 int main(int argc, char **argv)
 {
 	const char *mode = argc > 1 ? argv[1] : "spin";
@@ -215,6 +242,8 @@ int main(int argc, char **argv)
 		void (*fn)(void) = spin;
 		if (!strcmp(mode, "exit"))
 			return run_exit();
+		if (!strcmp(mode, "exit2"))
+			return run_exit_loop(6);
 		fn();
 	}
 	return 0;

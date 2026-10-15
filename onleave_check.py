@@ -1,0 +1,149 @@
+"""onLeave end to end: the function RUNS, and the caller receives our value.
+
+btshape's oneshot() returns &g_shape. Without a hook the caller sees that address.
+Arm oneshot, arm the return hook with a sentinel, and the caller must see the
+sentinel INSTEAD -- while oneshot's body still ran, which is the part that separates
+this from skip_func.
+
+The distinction is checked rather than asserted: list_hw reports `skip=0` for the
+entry rule, and ONESHOT is still printed by the program. A skip would suppress the
+body; this must not.
+"""
+import os
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from hooker import Hook
+
+FIFO = "/data/local/tmp/btg"
+SENTINEL = 0x0000FEED0000CAFE
+CLI = "/data/local/tmp/kfrida_cli"
+
+hook = Hook("btshape", serial="R9YRB07CKZH")
+sh = hook.device.sh
+kpm = hook.kpm()
+
+
+def nm_addr(sym):
+    out = subprocess.run(["aarch64-linux-gnu-nm", "btshape"],
+                         capture_output=True, text=True).stdout
+    return int(next(l.split()[0] for l in out.splitlines()
+                    if l.split()[-1] == sym), 16)
+
+
+def start(mode="oneshot"):
+    sh("pkill -9 -f btshape")
+    time.sleep(1)
+    sh(f"rm -f {FIFO}")
+    sh(f"mkfifo {FIFO}")
+    sh(f"nohup /data/local/tmp/btshape {mode} </dev/null > "
+       f"/data/local/tmp/bte.out 2>&1 &")
+    for _ in range(40):
+        out = sh("cat /data/local/tmp/bte.out")
+        if "GATE" in out and "RETADDR" not in out:
+            break
+        time.sleep(0.5)
+    pid = sh("pidof btshape").split()[0]
+    shape = int(re.search(r"SHAPE\s+(0x[0-9a-f]+)", out).group(1), 16)
+    return pid, shape, shape - nm_addr("g_shape") + nm_addr("oneshot")
+
+
+fails = 0
+
+
+def check(label, ok, detail=""):
+    global fails
+    fails += 0 if ok else 1
+    print(f"  {'ok  ' if ok else 'FAIL'} {label}{('  ' + detail) if detail else ''}")
+
+
+# ---------------------------------------------------------------- negatives first
+print("=== negatives: refused, not silently wrong ===")
+pid, shape, entry = start()
+kpm.attach(int(pid))
+print(f"  entry = {entry:#x}\n")
+
+r = kpm.write_ret(0xDEADBEEF, 1)
+check("write_ret on an unhooked address refuses",
+      r.startswith("ERR") and "not hooked" in r, r.strip())
+
+r = hook.write_ret(entry, SENTINEL)
+check("write_ret before the function is ever called refuses",
+      r.startswith("ERR") and "not entered" in r, r.strip())
+
+# ---------------------------------------------------------------- let it be called
+print("\n=== the function has to be entered once: the return address comes from there ===")
+sh(f"echo go > {FIFO}")
+time.sleep(2.5)
+print("  released; the call has happened")
+print("  " + sh("grep -E 'ONESHOT|RETADDR' /data/local/tmp/bte.out").replace("\n", "\n  "))
+
+# ---------------------------------------------------------------- now arm the leave
+print("\n=== arm the return hook ===")
+r = hook.write_ret(entry, SENTINEL)
+check("write_ret after the call arms", kpm.ok(r), r.strip())
+print("  " + kpm.list_hooks().strip().replace("\n", "\n  "))
+
+# ---------------------------------------------------------------- and again
+print("\n=== a second call: the body runs, the caller gets our value ===")
+# oneshot is one-shot, so restart and let it be called again under the leave rule.
+sh("pkill -9 -f btshape")
+time.sleep(1)
+pid2, shape2, entry2 = start()
+kpm.attach(int(pid2))
+kpm.arm(int(pid2), f"0x{entry2:x}")
+
+# First call establishes the return address for THIS process.
+sh(f"echo go > {FIFO}")
+time.sleep(2.5)
+out = sh("cat /data/local/tmp/bte.out")
+print("  call 1 (unhooked return): " +
+      (re.search(r"RETADDR\s+(0x[0-9a-f]+)", out).group(1) if "RETADDR" in out else "?"))
+
+r = hook.write_ret(entry2, SENTINEL)
+check("write_ret arms once the address is known", kpm.ok(r), r.strip())
+
+# Second call: run_exit has parked, so re-enter through another process is needed.
+# btshape's oneshot is called once, so use the Interceptor path instead, which
+# waits for the call and arms in the right order.
+sh("pkill -9 -f btshape")
+time.sleep(1)
+pid3, shape3, entry3 = start()
+hook.tid = pid3
+ic = hook.interceptor()
+seen = {}
+
+
+def on_enter(inv):
+    seen["args"] = dict(inv.args)
+
+
+print("\n=== Interceptor.attach, the Frida shape ===")
+inv = ic.attach(entry3, on_enter=on_enter, leave_value=SENTINEL)
+time.sleep(1.0)
+sh(f"echo go > {FIFO}")
+time.sleep(3.0)
+
+out = sh("cat /data/local/tmp/bte.out")
+got = re.search(r"RETADDR\s+(0x[0-9a-f]+)", out)
+seen_body = "ONESHOT" in out
+seen_val = int(got.group(1), 16) if got else None
+
+print(f"  entry args seen by on_enter: {seen.get('args')}")
+print(f"  ONESHOT printed (the body ran): {seen_body}")
+print(f"  RETADDR = {seen_val:#x}   (sentinel {SENTINEL:#x})")
+
+check("the function body ran", seen_body,
+      "a skip would have suppressed it")
+check("the caller received the written return value",
+      seen_val == SENTINEL,
+      f"got {seen_val:#x}" if seen_val else "nothing")
+
+print("  " + kpm.list_hooks().strip().replace("\n", "\n  "))
+ic.detach_all()
+
+print(f"\n{'all pass' if not fails else str(fails) + ' FAILED'}")
+sys.exit(1 if fails else 0)

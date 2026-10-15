@@ -485,6 +485,17 @@ struct hw_rule {
      * first. */
     uint32_t write_mask;
     uint64_t write_vals[4];
+    /* The link register from the last BRK hit: the address the CALLER resumes at,
+     * which is where the function's return value lands. Stamped on every hit so
+     * `write_ret` can arm there without a second arming at the entry.
+     *
+     * One slot, not one per thread. A rule is per-address and the caller is whatever
+     * called last -- for the single-threaded case this is exactly right, and for a
+     * multi-threaded caller the LAST hit wins, so `write_ret` rewrites the return of
+     * whichever thread called most recently. That is stated rather than hidden: the
+     * alternative is a per-thread table, which is the right structure and is not what
+     * this is. A caller that needs per-thread returns must arm per-thread. */
+    uint64_t captured_lr;
 };
 
 static struct hw_rule g_hw_rules[MAX_HW_HOOKS];
@@ -1641,6 +1652,10 @@ static void hw_rule_init(int i, uint64_t paddr, uint64_t qaddr, int nargs,
      * existing slot when the same address is armed again, so without this a second
      * hook of one function would inherit the first one's register writes. */
     r->write_mask = 0;
+    /* No return address until the function is actually entered. A rule that
+     * inherited one from a previous occupant of the slot would let write_ret arm
+     * at an address belonging to a different function. */
+    r->captured_lr = 0;
     /* The values too, not just the mask. A slot is REUSED, and the CTL0 path sets the
      * value before the mask, so a stale value is harmless until the moment a new
      * write_reg sets that mask bit -- and then it is briefly the previous rule's
@@ -1669,6 +1684,7 @@ static void hw_rule_clear(int i)
      * outliving the rule that set them would write an old value into a new
      * function's registers. */
     g_hw_rules[i].write_mask = 0;
+    g_hw_rules[i].captured_lr = 0;
 }
 
 static int hw_step_refs_total(void)
@@ -3167,6 +3183,11 @@ static void before_do_debug_inner(hook_fargs6_t *args, void *udata)
         lr = tmp.regs[30];
         (void)r->nargs;
 
+        /* Stamped on EVERY hit, before any skip/write, because skip_origin redirects
+         * pc to lr and overwrites x0 -- so a rule that was skipped still knows where
+         * its caller resumed, and write_ret can be armed afterwards. */
+        r->captured_lr = lr;
+
         r->hits++;
         push_func_enter(tgid, pc, x0, x1, x2, x3, lr, "call");
         if (kf_log_n < KF_LOG_CAP) {
@@ -4282,6 +4303,53 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
             k_strncat(resp, " = ", sizeof(resp));
             k_strncat(resp, rbuf, sizeof(resp));
             k_strncat(resp, "\n", sizeof(resp));
+        }
+    } else if (!k_strncmp(args, "write_ret ", 10)) {
+        /* "write_ret <entry_addr> <hex_value>" -- overwrite x0 when the function
+         * RETURNS. This is onLeave, and it is the piece the entry-side write_reg
+         * cannot be: that one changes what the function SEES, this one changes what
+         * the CALLER receives, with the body running in between.
+         *
+         * The mechanism is the same BRK the entry hook uses, at a different address.
+         * r->captured_lr was stamped by the last hit, so the return address is known
+         * without a second arming at the entry. Arming there and setting the write
+         * means the trap fires as the caller resumes, overwrites x0, and the caller
+         * proceeds with the value we chose.
+         *
+         * No .text is written beyond the two BRK instructions this module already
+         * plants, which the XOL mechanism makes invisible to an integrity scan. */
+        const char *p = args + 10;
+        uint64_t vaddr = k_strtoull_hex(p);
+        while (*p && *p != ' ') p++;
+        if (*p == ' ') p++;
+        uint64_t val = k_strtoull_hex(p);
+        struct hw_rule *r = hw_find_rule(vaddr);
+        if (!r) {
+            k_strncpy(resp, "ERR: hw address not hooked\n", sizeof(resp));
+        } else if (!r->captured_lr) {
+            /* Refused rather than armed at 0. An unwritten BRK at address 0 is a
+             * trap in the unmapped low page, and the error names the actual cause. */
+            k_strncpy(resp, "ERR: function not entered yet "
+                            "(no return address captured)\n", sizeof(resp));
+        } else {
+            uint64_t ret = r->captured_lr;
+            int slot = hw_arm(ret, 1);
+            if (slot < 0) {
+                k_strncpy(resp, "ERR: hw slots full\n", sizeof(resp));
+            } else {
+                struct hw_rule *r2 = &g_hw_rules[slot];
+                /* Value before mask, same reason as write_reg. */
+                r2->write_vals[0] = val;
+                r2->write_mask |= 1u;
+                char abuf[40], rbuf[40];
+                k_utoa_hex(ret, abuf);
+                k_utoa_hex(val, rbuf);
+                k_strncpy(resp, "OK: return hooked at ", sizeof(resp));
+                k_strncat(resp, abuf, sizeof(resp));
+                k_strncat(resp, ", x0 = ", sizeof(resp));
+                k_strncat(resp, rbuf, sizeof(resp));
+                k_strncat(resp, "\n", sizeof(resp));
+            }
         }
     } else if (!k_strcmp(args, "list_hw")) {
         int any = 0;

@@ -46,13 +46,19 @@ def attached_serials() -> list:
     return out
 
 
-def diagnose(sh) -> str or None:
+def diagnose(sh, serials=None) -> str or None:
     """Why can this device not run the check? None means it can.
 
     Checked in the order that discriminates best, because each step rules out the
     more specific explanation and leaves a more general one.
+
+    `serials` is injectable so the branches are TESTABLE. Left implicit it asks adb,
+    which means the answer depends on whether a phone happens to be plugged in -- and a
+    test that passes or fails on that is not testing the diagnosis, it is testing the
+    desk.
     """
-    serials = attached_serials()
+    if serials is None:
+        serials = attached_serials()
     if not serials:
         return ("no device is attached. adb devices lists nothing.\n"
                 "    The checks need the KernelPatch phone (the one with su).")

@@ -1,0 +1,175 @@
+"""Frida's Interceptor shape, on hardware breakpoints.
+
+    hook.interceptor.attach(oneshot, on_enter=on_e, on_leave=on_l)
+    hook.interceptor.detach(oneshot)
+
+is the shape people reach for, and the parts map onto mechanisms that already exist:
+
+    onEnter(args)    a BRK at the entry, BEFORE the first instruction. x0-x3 are the
+                     arguments; `this.args` reads them, `this.retval` assigned in
+                     onLeave is the return value. Writing a register HERE
+                     (`this.set_arg(1, ptr)`) changes what the function sees.
+
+    onLeave(retval)  a SECOND BRK at the address the caller resumes at, which the
+                     module stamps as `captured_lr` on every hit. The function body
+                     runs to completion first; the trap fires as control returns to
+                     the caller, and whatever x0 holds at that moment is the return
+                     value.
+
+WHAT IS ACTUALLY AVAILABLE, because the shape invites assumptions the hardware does
+not support:
+
+  - `retval` is readable and WRITABLE, but only through the KPM. `exit_at()` reads it
+    through perf from userspace and is read-only there; writing requires the kernel
+    module, because `perf_event_open` has no path that writes a target's registers.
+  - Float and SIMD registers cannot be read OR written through this mechanism.
+    `struct pt_regs` is `regs[31] + sp + pc + pstate` and `perf_reg_value()` caps at
+    33, so there is no `d0` to touch. A float argument must be read from the address
+    it points at, via `Memory`.
+  - The callbacks are NOT called synchronously. A hardware breakpoint does not stop
+    the thread: the kernel consumes the exception and execution continues. So there
+    is no `this.context` pointing at live state, and `on_enter` runs after the
+    function has already started. Anything a callback does to a register is applied
+    to the NEXT call, not the current one.
+  - Writes are standing, not per-call. A rule belongs to an address, not to an
+    invocation, so `set_arg` persists until it is changed or the hook is detached.
+    There is no "only the next call" and no way to arm a rule for one invocation.
+
+THE ORDER write_ret REQUIRES. The return address is captured when the function is
+ENTERED, so the function must be called once before `on_leave` can mean anything. An
+interceptor attaches, waits for that first call, and only then arms the return hook --
+automatically, and visibly, because the whole point of a `missed` report is that a
+return hook that never armed is not the same as one that fired.
+"""
+import time
+
+# How long to wait for the first call after attaching, before arming the return hook.
+# The function has to be CALLED, and a probe that never sees one should say so rather
+# than leave a return hook armed at an address nothing will ever resume.
+FIRST_CALL_WAIT = 6.0
+
+
+class Invocation:
+    """What a callback gets. One per hit, not one per call site.
+
+    `args` is the register snapshot at the entry BRK, in REGISTER-NUMBER order for
+    the registers the rule was asked to capture. `retval` is populated on leave.
+
+    Assigning to `retval` is what `on_leave` does -- it is not read back, because the
+    return value belongs to the caller and the caller is already gone by the time the
+    leave callback runs. See the module docstring: the write is armed in advance.
+    """
+
+    __slots__ = ("func", "args", "retval", "_hook", "_kpm", "_reg")
+
+    def __init__(self, func, args, hook, kpm, reg):
+        self.func = func
+        self.args = args
+        self.retval = None
+        self._hook = hook
+        self._kpm = kpm
+        self._reg = reg
+
+    def set_arg(self, index: int, value: int) -> str:
+        """Write argument `index` (a register number) for every SUBSEQUENT call.
+
+        Entry-side, so the function sees it. The current call has already passed its
+        first instruction by the time a callback runs, which is why the docstring
+        says "subsequent" and not "this".
+        """
+        return self._hook.write_reg(self.func, value, reg=index)
+
+    def set_retval(self, value: int) -> str:
+        """Write the return value for every SUBSEQUENT call.
+
+        The body still runs. This arms a breakpoint at the return address, so the trap
+        fires as the caller resumes -- which means the value it overwrites is whatever
+        the body computed, not a choice made afterwards.
+        """
+        return self._kpm.write_ret(self.func, value)
+
+
+class Interceptor:
+    """Frida-shaped attach/detach, over the mechanisms this kernel actually has."""
+
+    def __init__(self, hook):
+        self.hook = hook
+        self._attached = {}
+
+    def attached(self) -> list:
+        """The addresses with a live rule, so detach_all has something to iterate."""
+        return sorted(self._attached)
+
+    def attach(self, addr: int, on_enter=None, on_leave=None,
+               regs=None, wait_first: float = FIRST_CALL_WAIT,
+               leave_value=None) -> Invocation:
+        """Hook `addr`. `on_enter` sees the arguments; `on_leave` sets the return.
+
+        `leave_value` is the non-callback form of on_leave: arm the return hook with a
+        constant, which is the whole mechanism and needs no Python at call time.
+
+        The return hook is armed AFTER the first call is observed, because the return
+        address does not exist until the function has been entered. That is a real
+        ordering constraint and it is why `wait_first` is not zero.
+        """
+        spec = self.hook._spec(addr)
+        r = self.hook.arm_kpm(addr)
+        if not self.hook.kpm().ok(r):
+            raise RuntimeError(f"attach({spec}) refused: {r}")
+
+        inv = Invocation(addr, {}, self.hook, self.hook.kpm(), regs)
+        self._attached[addr] = inv
+
+        if on_enter is not None or on_leave is not None:
+            inv.args = self._first_hit(addr, on_enter, regs, wait_first)
+
+        if on_leave is not None or leave_value is not None:
+            self._arm_leave(addr, on_leave, leave_value)
+        return inv
+
+    def _first_hit(self, addr, on_enter, regs, wait) -> dict:
+        """Wait for the function to be called once, and hand the args to on_enter.
+
+        The wait is the honest part: a function that is never called produces no
+        return address, and arming the leave hook anyway would put a breakpoint in an
+        address nothing resumes at. So this returns whatever the entry trap caught,
+        and the leave arming below refuses if that was empty.
+        """
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            res = self.hook.capture_at(addr, regs or ["x0", "x1", "x2", "x3"],
+                                        secs=2, n_want=1)
+            if res:
+                if on_enter is not None:
+                    on_enter(Invocation(addr, res, self.hook, self.hook.kpm(), regs))
+                return res
+        return {}
+
+    def _arm_leave(self, addr, on_leave, leave_value):
+        r = (self.hook.kpm().write_ret(addr, leave_value) if leave_value is not None
+             else None)
+        if r is not None and not self.hook.kpm().ok(r):
+            raise RuntimeError(
+                f"write_ret({addr:#x}) refused: {r}\n"
+                f"    The return address is captured when the function is ENTERED, so "
+                f"the function has to be called once before the return hook can be "
+                f"armed. If this fired on an attach that never saw a call, that is why.")
+        if on_leave is not None and r is None:
+            # A callback cannot run at the return: the trap is consumed in-kernel and
+            # no userspace code is entered. Say so rather than accept the callback and
+            # never call it.
+            raise NotImplementedError(
+                f"on_leave as a CALLBACK is not available: the leave trap is consumed "
+                f"in the kernel and the target never returns to userspace, so there is "
+                f"no moment to run Python in. Use leave_value=<int>, which arms the "
+                f"same trap with a constant and needs no callback. To read the return "
+                f"value as it happens, hook.exit_at(addr) does that through perf.")
+
+    def detach(self, addr: int) -> str:
+        """Remove the rule. The return hook is removed with it -- the module clears
+        captured_lr, and the leave rule is a separate entry in list_hw."""
+        self._attached.pop(addr, None)
+        return self.hook.kpm().unarm(addr)
+
+    def detach_all(self) -> list:
+        return [self.detach(a) for a in self.attached()]

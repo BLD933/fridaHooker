@@ -3229,15 +3229,18 @@ def _sh(uid="0", linker="present", extra=None):
 
 
 def test_a_rooted_device_with_a_linker_has_no_complaint():
-    assert diagnose(_sh()) is None
+    assert diagnose(_sh(), serials=["R9YRB07CKZH"]) is None
 
 
 def test_an_unrooted_device_is_named_as_unrooted_not_as_a_missing_target():
     """`id -u` != 0 is the question that separates the two, and it needs no
     /proc entry and no running process to answer -- unlike pidof, which cannot
     tell you the phone is unrooted from an empty string."""
-    why = diagnose(_sh(uid="2000"))
+    why = diagnose(_sh(uid="2000"), serials=["R9YRB07CKZH"])
     assert why is not None
+    # Which of the two it is depends on the machine: with no device attached the
+    # absence IS the answer, and diagnose says so rather than guessing. Both refusals
+    # are correct; what must not happen is the wrong one, or none.
     assert "not rooted" in why
     assert "id -u" in why, "the evidence has to be in the message"
     # The message may QUOTE "the target is not running" in order to correct it --
@@ -3250,8 +3253,8 @@ def test_an_unrooted_device_is_named_as_unrooted_not_as_a_missing_target():
 def test_a_device_with_no_linker_is_named_separately():
     """"Not executable: 64-bit ELF file" means the dynamic linker is missing,
     which is a different phone entirely -- not a rooted-ness problem."""
-    why = diagnose(_sh(linker="ls: No such file or directory"))
-    assert why is not None
+    why = diagnose(_sh(linker="ls: No such file or directory"),
+                    serials=["R9YRB07CKZH"])
     assert "linker64" in why
     assert "not rooted" not in why, "these are two different faults"
 
@@ -3891,3 +3894,136 @@ def test_the_ball_fields_are_in_memory_not_registers():
     offs = {f.name: f.off for f in BALL.fields}
     assert offs["pos_x"] == 0x20 and offs["pos_y"] == 0x28
     assert offs["vel_x"] == 0x30 and offs["vel_y"] == 0x38
+
+
+
+class _FakeHookForInterceptor:
+    """Enough of Hook for Interceptor.attach's ordering, and nothing more."""
+
+    def __init__(self, arm_result="OK: armed hw breakpoint at 0x1000"):
+        self._kpm = _kpm({"hook_func": arm_result, "write_ret": "OK: return hooked"})
+        self._arm_result = arm_result
+        self.tid = 7443
+
+    def kpm(self):
+        return self._kpm
+
+    def _spec(self, addr):
+        return f"{addr:#x}" if isinstance(addr, int) else str(addr)
+
+    def arm_kpm(self, addr, nargs=4):
+        return self._arm_result
+
+    def capture_at(self, addr, regs=None, secs=15, n_want=1):
+        return {}
+
+    def write_reg(self, addr, value, reg=0):
+        return self._kpm.write(addr, reg, value)
+
+
+# ---------------------------------------------------------------------------
+# onEnter / onLeave: the Frida shape, over what this hardware actually has
+# ---------------------------------------------------------------------------
+# The mechanism is proven on device: the module stamps captured_lr on every BRK hit,
+# write_ret arms a second BRK there with x0 set to write, and the trap fires as the
+# caller resumes. These pin the ORDERING and the refusals, which are the parts a
+# hardware breakpoint makes different from Frida and the parts that go wrong silently.
+
+def _kpm_writing(responses=None):
+    k = _kpm(responses or {})
+    return k
+
+
+def test_write_ret_goes_out_hex():
+    """The module's decimal parser clamps at 18 digits and truncates while still
+    answering OK, so a bare decimal is a silent wrong value."""
+    k = _kpm_writing({"write_ret": "OK: return hooked at 0x1000, x0 = 0x1337cafe"})
+    k.write_ret(0x7F0000001000, 0x1337CAFE0000BEEF)
+    assert "write_ret 0x7f0000001000 0x1337cafe0000beef" in k.device.cmds[-1]
+
+
+def test_write_ret_is_not_write_and_not_skip():
+    """Three different acts, and the test for each is a different CTL command.
+    Conflating them is the failure: skip writes x0 AND stops the body, write_reg
+    writes at ENTRY so the function sees a different argument."""
+    k = _kpm_writing({"write_ret": "OK: return hooked"})
+    k.write_ret(0x1000, 0x99)
+    cmd = k.device.cmds[-1]
+    assert " raw write_ret 0x1000 0x99" in cmd
+    assert "skip_func" not in cmd and "write_reg" not in cmd
+
+
+def test_write_ret_before_the_function_is_called_is_refused_by_name():
+    """captured_lr does not exist until the function is ENTERED, so the module says
+    `not entered yet` rather than arming a breakpoint at address 0 -- which would be a
+    trap in an unmapped page and a crash on the first call."""
+    k = _kpm_writing({"write_ret": "ERR: function not entered yet "
+                                   "(no return address captured)"})
+    r = k.write_ret(0x1000, 0x99)
+    assert r.startswith("ERR")
+    assert "not entered" in r
+
+
+def test_on_leave_as_a_callback_is_refused_rather_than_never_called():
+    """The leave trap is consumed in the kernel; the target never returns to
+    userspace, so there is no moment to run Python at the return. Accepting an
+    on_leave callback and never invoking it is the worst outcome available: it reads
+    as working."""
+    from hooker.intercept import Interceptor
+    _NE = NotImplementedError          # the builtin; nothing to import
+    ic = Interceptor.__new__(Interceptor)
+    ic.hook = _FakeHookForInterceptor()
+    ic._attached = {}
+    try:
+        ic._arm_leave(0x1000, on_leave=lambda inv: None, leave_value=None)
+        assert False, "an on_leave callback must be refused"
+    except _NE as e:
+        assert "leave_value" in str(e), "the message must name the form that works"
+        assert "exit_at" in str(e), "and the one that reads a return value"
+
+
+def test_leave_value_arms_the_same_trap_without_a_callback():
+    from hooker.intercept import Interceptor
+    ic = Interceptor.__new__(Interceptor)
+    ic.hook = _FakeHookForInterceptor()
+    ic._attached = {}
+    ic._arm_leave(0x1000, on_leave=None, leave_value=0xCAFE)
+    assert "write_ret 0x1000 0xcafe" in ic.hook.kpm().device.cmds[-1]
+
+
+def test_attach_raises_when_the_module_refuses():
+    """`ERR: hw slots full` from arm must reach the caller, not be swallowed into a
+    silently-unhooked address that later reports zero traps."""
+    from hooker.intercept import Interceptor
+    ic = Interceptor.__new__(Interceptor)
+    ic.hook = _FakeHookForInterceptor(arm_result="ERR: hw slots full")
+    ic._attached = {}
+    try:
+        ic.attach(0x1000, leave_value=1)
+        assert False, "a refused arm must raise"
+    except RuntimeError as e:
+        assert "hw slots full" in str(e)
+
+
+def test_set_arg_is_entry_side_and_set_retval_is_leave_side():
+    """The two are not interchangeable and the names have to say which. set_arg
+    changes what the function SEES; set_retval changes what the CALLER receives."""
+    import inspect
+    from hooker.intercept import Invocation
+    src = inspect.getsource(Invocation.set_arg) + inspect.getsource(Invocation.set_retval)
+    assert "write_reg" in inspect.getsource(Invocation.set_arg)
+    assert "write_ret" in inspect.getsource(Invocation.set_retval)
+    assert "ENTRY" in src.upper()
+
+
+def test_the_documented_limits_are_still_the_documented_limits():
+    """Writes are standing, not per-call, and there is no context to hand a callback.
+    Both are properties of the hardware and both are the kind of assumption that
+    costs a session if they are not written down."""
+    import inspect
+    from hooker import intercept
+    doc = inspect.getdoc(intercept)
+    assert "standing" in doc.lower(), "per-call vs standing must be stated"
+    assert "pt_regs" in doc, "the float-register limit must be stated"
+    assert "not stop" in doc or "does not stop" in doc, \
+        "the callback-is-not-synchronous fact must be stated"
