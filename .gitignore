@@ -1,8 +1,26 @@
+# Built arm64 probes from the ONLEAVE-PTRACE investigation. Sources are tracked;
+# binaries are not. Rebuild with:
+#
+#   NDK=/home/bld/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin
+#   CC=$NDK/aarch64-linux-android33-clang
+#   for f in ptrace_onleave pt_target pt_diag pt_syscall pt_cross pt_hwbreak pt_slots; do
+#       $CC -O1 -g -Wall -o "$f" "$f.c" || echo "FAILED: $f"
+#   done
+pt_diag
+pt_cross
+pt_hwbreak
+pt_slots
+pt_syscall
+pt_target
+ptrace_onleave
+
+# Build noise. A .pyc in the index is a file whose contents are derived from a tracked
+# source and change on every interpreter start, so it makes every commit after it
+# noisier than the last.
 __pycache__/
 *.pyc
-*_arm64
-!shade_r5_arm64
-# Recorded probe output. This is what hooker/recorder.py replays through the
-# analysis, so it is input to a run rather than a result worth versioning --
-# and it is per-launch, so a commit would be noise.
+
+# Device captures: raw records pulled off the phone. They are evidence for one
+# specific run and they are large; the finding that cites them is what belongs in the
+# history, not the megabytes behind it.
 captures/
