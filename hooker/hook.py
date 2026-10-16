@@ -401,10 +401,14 @@ class Hook:
         value replacement, and it is a different act from writing an argument.
         `write_reg(addr, v, reg=0)` leaves the function running.
 
-        Float and SIMD registers are a different matter and not a limit of this code:
-        `struct pt_regs` is `regs[31] + sp + pc + pstate` and has no d0/s0 at all, so
-        they are unreachable through any mechanism built on this kernel's debug
-        exception. A position or velocity is a `double` in memory -- write it there.
+        Float and SIMD registers are a different matter and not a limit of this code.
+        `struct pt_regs` is `regs[31] + sp + pc + pstate` and has no d0/s0 in it, so the
+        DEBUG EXCEPTION has nowhere to put one. That is a statement about the mechanism,
+        not about the kernel: NT_PRFPREG is a separate ptrace note type carrying a
+        528-byte `user_fpsimd_state` with vregs[32], and a write to it reads back
+        identical on this device (pt_fpsimd.c) -- so `PtraceLeave` can, and a float here
+        is only reachable because a position or velocity is a `double` in MEMORY. Write
+        it there.
 
         RETURNS TEXT, NOT A BOOLEAN. `ERR: hw address not hooked` is the answer when
         no rule is armed at `addr`, and it is a finding about the address the caller
@@ -419,8 +423,10 @@ class Hook:
                 f"reg={reg} is out of range. The KPM carries x0..x3 (write_mask is a "
                 f"u32 and write_vals is 4 entries), which covers every real arm64 call "
                 f"signature. Float and SIMD are a separate matter: struct pt_regs has no "
-                f"d0/s0 at all, so they are unreachable through this mechanism whatever "
-                f"the mask says. For a position or velocity, write memory.")
+                f"d0/s0 in it, so no mask can reach one here whatever its width. "
+                f"(ptrace CAN -- NT_PRFPREG carries vregs[32] -- so if you need a float "
+                f"argument or return, use hooker.PtraceLeave.) For a position or "
+                f"velocity, write memory.")
         return self.kpm().write(addr, reg, value)
 
     def interceptor(self):

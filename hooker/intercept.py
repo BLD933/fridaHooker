@@ -27,8 +27,15 @@ are reasons to use it in preference to this:
   - The write lands on THIS call. A hardware breakpoint does not stop the thread, so a
     write through it applies to every SUBSEQUENT call, and the callback warning below is
     not a caveat about this API -- it is a description of what this path is stuck with.
-  - FP/SIMD are still unreachable. `struct pt_regs` is `regs[31] + sp + pc + pstate`, so
-    that limit is not a limitation of the mechanism but of the handle.
+  - FP/SIMD are still unreachable HERE, and the reason is specific rather than general.
+    `struct pt_regs` is `regs[31] + sp + pc + pstate` and that IS the whole of what this
+    module's writes go through. But it is not the limit of the ptrace backend: NT_PRFPREG
+    is a separate note type, served by fpsimd_get() from a 528-byte
+    `struct user_fpsimd_state { __uint128_t vregs[32]; __u32 fpsr; __u32 fpcr; }`, and a
+    write to it reads back identical on this device (measured, pt_fpsimd.c). So a float
+    argument or a float return is interceptable through ptrace; it just is not through
+    here. "There is no d0" was true of perf_reg_value() and false of ptrace, and I had
+    generalised the first into the second.
 
     onEnter(args)    a BRK at the entry, BEFORE the first instruction. x0-x3 are the
                      arguments. Writing a register HERE (`set_arg`) changes what the
@@ -48,8 +55,12 @@ not support:
     module, because `perf_event_open` has no path that writes a target's registers.
   - Float and SIMD registers cannot be read OR written through this mechanism.
     `struct pt_regs` is `regs[31] + sp + pc + pstate` and `perf_reg_value()` caps at
-    33, so there is no `d0` to touch. A float argument must be read from the address
-    it points at, via `Memory`.
+    33, so there is no `d0` to touch HERE -- and "here" is what makes it true. Both of
+    those are statements about perf and about pt_regs, and I generalised them into "there
+    is no d0 at all", which is wrong: NT_PRFPREG is a different note type, served from a
+    528-byte `user_fpsimd_state` holding vregs[32] as d0-d31, and a ptrace write to it
+    reads back identical on this device (pt_fpsimd.c, measured). A float argument is
+    reachable -- through `PtraceLeave`, not through this.
   - The callbacks are NOT called synchronously. A hardware breakpoint does not stop
     the thread: the kernel consumes the exception and execution continues. So there
     is no `this.context` pointing at live state, and `on_enter` runs after the

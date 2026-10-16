@@ -37,10 +37,19 @@ write, one register, already shipped and running. There is no per-register comma
 and none is being added here, so `write_reg(reg=1)` is a ValueError rather than a
 command the kernel would reject. See Hook.write_reg.
 
-Float and SIMD registers are a different matter and not a limitation of this file:
-`struct pt_regs` is `regs[31] + sp + pc + pstate` and has no d0/s0 at all, so they
-are unreachable through ANY mechanism built on this kernel's debug exception. The
-ball's position is a `double` at `ball+0x20` in memory -- written by Memory, not here.
+Float and SIMD registers are a different matter and not a limitation of this file.
+`struct pt_regs` is `regs[31] + sp + pc + pstate` and has no d0/s0 in it, so this
+mechanism cannot touch them.
+
+The wording matters, because this file said "unreachable through ANY mechanism built on
+this kernel's debug exception", which was a generalisation I had no evidence for and which
+turned out to be false. NT_PRFPREG is a different ptrace note type, served from a 528-byte
+`struct user_fpsimd_state { __uint128_t vregs[32]; __u32 fpsr; __u32 fpcr; }`, and a write
+to vregs[0] reads back identical on this device -- measured, pt_fpsimd.c. So a float is
+reachable through ptrace; it is the DEBUG EXCEPTION that has no room for one.
+
+Either way the ball's position is a `double` at `ball+0x20` in memory -- written by
+`Memory`, which needs none of this.
 """
 import hashlib
 import subprocess
