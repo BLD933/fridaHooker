@@ -170,6 +170,27 @@ tidscan: tidscan_arm64
 # against. In the build for the same reason as rdwatch above -- a probe that is not built
 # by `make` is a probe whose binary is older than its source, and an older binary that
 # still works is indistinguishable from a correct one until it silently does not.
+# holdbyte rewrites one byte at ~460k writes/s, which is what lets a gate outrun a
+# ~700 Hz engine. It was missing here for the same reason the four probes were: nothing
+# rebuilt it, so a source fix could sit in the tree while the device ran the old binary.
+# The gate is the one write path where "the old binary still works" is indistinguishable
+# from "the gate is holding", because a gate that silently failed produces measurements of
+# a CLOSED gate -- which is what this package exists to prevent.
+holdbyte_arm64: holdbyte.c
+	${ANDROID_CC} -O2 -Wall -o $@ $<
+holdbyte: holdbyte_arm64
+	cp $@ /data/local/tmp/holdbyte 2>/dev/null || true
+
+# ptrace_onleave is the older tracer behind hooker/ptraceleave.py, kept because it is what
+# the .text-free write was first proven with. build_verify.sh flagged it as MISSING, which
+# is the check working: the binary is pushed by name and nothing rebuilt it, so a fix to
+# either the source or the Python could leave the device running a different program than
+# the one in the tree.
+ptrace_onleave_arm64: ptrace_onleave.c
+	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+ptrace_onleave: ptrace_onleave_arm64
+	cp $@ /data/local/tmp/ptrace_onleave 2>/dev/null || true
+
 onleave2: onleave2.c
 	${ANDROID_CC} -O1 -g -Wall -o $@ $<
 pt_spin: pt_spin.c
@@ -178,7 +199,8 @@ pt_text: pt_text.c
 	${ANDROID_CC} -O1 -g -Wall -o $@ $<
 
 arm64_bins: procwrite_arm64 procread_arm64 rdwatch_arm64 rdwatchd_arm64 rdbt_arm64 \
-            rdmulti_arm64 rdsample_arm64 tidscan_arm64 onleave2 pt_spin pt_text
+            rdmulti_arm64 rdsample_arm64 tidscan_arm64 holdbyte_arm64 \
+            ptrace_onleave_arm64 onleave2 pt_spin pt_text
 else
 arm64_bins:
 	@echo "[!] NDK not found at $(NDK_BIN) — skipping arm64 userspace binaries"

@@ -13,6 +13,12 @@ pt_slots
 pt_syscall
 pt_target
 ptrace_onleave
+# The _arm64 forms of the two the README's binary table documents. ptrace_onleave was
+# already listed above from the original investigation and had no build target until this
+# commit; build_verify.sh reports on the _arm64 name, so that is the one that has to be
+# ignored here or it shows up as an untracked build product every time.
+ptrace_onleave_arm64
+holdbyte_arm64
 
 # Build noise. A .pyc in the index is a file whose contents are derived from a tracked
 # source and change on every interpreter start, so it makes every commit after it
