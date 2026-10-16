@@ -136,12 +136,53 @@ def probe(tid, addr, secs=2, mask="0x60003"):
 # remembering to copy a preamble -- and so there is exactly one copy to keep correct.
 # ===========================================================================
 
+def mapping_containing(dev, pid, addr):
+    """(lo, hi) of the mapping that holds `addr`, or (None, None).
+
+    THE FUNCTION THE COLD ADDRESS NEEDS, and it exists because Device.text_range() is
+    the wrong tool for it. text_range() returns the game's ENGINE -- the unpacked image,
+    identified by shape and required to be over 16MB -- and it raises on anything
+    smaller. Every synthetic target in this repo is smaller than that, so a control
+    written against text_range() dies with "no executable mapping over 16MB" against a
+    200KB test binary, which reads as a broken device and is not one.
+
+    A cold address is only cold FOR THIS PROCESS, so it has to come from the mapping this
+    process actually occupies. Asking the engine's geometry about pt_spin is a category
+    error, and it is the kind that produces a confident wrong conclusion rather than an
+    obvious one.
+
+    Returns the executable mapping when the address is in one, so the cold address lands
+    just past code rather than just past data.
+    """
+    maps = dev.sh(f"cat /proc/{pid}/maps")
+    fallback = None
+    for line in maps.splitlines():
+        parts = line.split()
+        if not parts or "-" not in parts[0]:
+            continue
+        a, _, b = parts[0].partition("-")
+        try:
+            lo_i, hi_i = int(a, 16), int(b, 16)
+        except ValueError:
+            continue
+        if lo_i <= addr < hi_i:
+            perms = parts[1] if len(parts) > 1 else "---"
+            if "x" in perms:
+                return lo_i, hi_i
+            fallback = (lo_i, hi_i)
+    return fallback if fallback else (None, None)
+
+
 def probe_control(check, dev, pid, hot_addr, dead_addr, secs=4, feature="probe"):
     """Establish that the probe reads hot and cold, or refuse to continue.
 
     check(...) is the driver's own reporting function, passed in rather than imported:
     each driver counts into its own globals, and a control that reported into a different
     counter would be the one thing in this file that does not get counted.
+
+    `dead_addr` must be unmapped FOR THIS PROCESS -- use mapping_containing() to derive
+    it. Device.text_range() answers a different question and raises on anything that is
+    not the game engine.
 
     Returns True when the instrument is trustworthy. On False the caller MUST NOT print a
     summary of results -- every number below would be unmeasured, and a summary of
@@ -169,3 +210,18 @@ def probe_control(check, dev, pid, hot_addr, dead_addr, secs=4, feature="probe")
         check(feature, "the probe reads a KNOWN-DEAD address as 0", True,
               f"refused instead: {str(e).splitlines()[0][:46]}")
     return hot > 0
+
+
+def run_control(check, dev, pid, hot_addr, secs=4, feature="probe"):
+    """probe_control() with the cold address derived, which is the only correct way.
+
+    The whole control is one line at every call site once this exists, and the one thing
+    it can get wrong -- asking for the engine's geometry instead of this process's -- is
+    then impossible to write by accident.
+    """
+    lo, hi = mapping_containing(dev, pid, hot_addr)
+    if lo is None:
+        check(feature, "the hot address is inside a mapping of the target", False,
+              f"{hot_addr:#x} is in no mapping of pid {pid}")
+        return False
+    return probe_control(check, dev, pid, hot_addr, hi + 0x1000, secs, feature)

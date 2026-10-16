@@ -5112,9 +5112,13 @@ DRIVERS = ("tool_check.py", "tool_check2.py", "tool_check3.py", "tool_check4.py"
 
 
 def test_every_device_driver_proves_its_probe_before_reporting_results():
+    # Either spelling counts: probe_control() takes a dead address the caller chose,
+    # run_control() derives it from the target's own mapping -- which is the only correct
+    # way, since Device.text_range() answers for the game engine and every synthetic
+    # target is smaller than the engine's floor.
     for name in DRIVERS:
         src = pathlib.Path(name).read_text()
-        assert "probe_control(" in src, \
+        assert ("probe_control(" in src or "run_control(" in src), \
             f"{name} has no probe control -- a driver that cannot prove its probe reads " \
             f"a zero will report a broken harness as a finding about the target"
 
@@ -5129,12 +5133,32 @@ def test_a_driver_that_calls_the_control_must_also_refuse_to_summarise_without_i
     """
     for name in DRIVERS:
         src = pathlib.Path(name).read_text()
-        if "probe_control(" not in src:
+        if "probe_control(" not in src and "run_control(" not in src:
             continue
-        assert re.search(r"if not devexec\.probe_control\(", src) or \
+        assert re.search(r"if not devexec\.run_control\(", src) or \
+            re.search(r"if not devexec\.probe_control\(", src) or \
             re.search(r"if not _probe_ok:", src), \
-            f"{name} calls probe_control() but never checks what it returned, so a " \
+            f"{name} calls the probe control but never checks what it returned, so a " \
             f"failed control changes nothing"
+
+
+def test_no_driver_derives_a_cold_address_from_the_engine_mapping():
+    """Device.text_range() raises on anything under 16MB, which is every test target.
+
+    It is the right answer to "where is the game's engine" and the wrong answer to "where
+    does this process's code end". All five drivers had this wrong; it only surfaced when
+    the control ran against pt_spin and died with "no executable mapping over 16MB in
+    pid 20343" -- which reads as a broken device and is not one.
+    """
+    for name in DRIVERS:
+        src = pathlib.Path(name).read_text()
+        for line in src.splitlines():
+            if "text_range(" in line and not line.strip().startswith("#"):
+                raise AssertionError(
+                    f"{name} calls text_range() at: {line.strip()}\n"
+                    f"  That is the game's ENGINE mapping, required to be over 16MB, and "
+                    f"every target here is smaller. Use devexec.mapping_containing(), "
+                    f"which is what run_control() calls.")
 
 
 def test_the_control_checks_both_a_hot_and_a_cold_address():
@@ -5165,3 +5189,141 @@ def test_devexec_probe_raises_instead_of_returning_zero():
     assert "ParseError" in src, "it must raise instead"
     # ...and "refused" is still a measurement, so the tuple survives for that case.
     assert '"REFUSED", 0' in src
+
+
+# ===========================================================================
+# A driver's check() must accept what the shared control passes it.
+#
+# parser_device_check.py had a three-argument check() while the shared probe_control()
+# calls it with four. The control therefore raised TypeError on the device -- the first
+# time it ran against that file -- and the control had been committed without ever
+# executing. Source inspection catches this class; execution is how it was found.
+# ===========================================================================
+
+import ast
+import inspect
+import pathlib
+import re
+
+
+def _check_params(path):
+    tree = ast.parse(pathlib.Path(path).read_text())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "check":
+            a = node.args
+            n = len(a.posonlyargs) + len(a.args)
+            return n - len(a.defaults), n
+    return None
+
+
+def test_every_driver_check_accepts_the_four_arguments_the_shared_control_passes():
+    """probe_control() calls check(feature, label, ok, detail) -- four positional args.
+
+    Any driver whose check() takes three dies the moment the control runs, which is on
+    the device and nowhere else. This is the cheapest possible place to find that.
+
+    Both a 4-parameter declaration and a *args shim count -- but they are checked
+    DIFFERENTLY. A declaration is read from the signature; a shim has to be EXECUTED,
+    because `def check(*args)` accepts anything and is therefore only correct if it
+    validates. A shim that swallowed four args without reporting them would be exactly
+    the bug this test exists to catch, so the shim path calls it.
+    """
+    import importlib.util
+    for name in DRIVERS:
+        got = _check_params(name)
+        assert got is not None, f"{name} has no check()"
+        required, total = got
+        if total >= 4:
+            continue
+        spec = importlib.util.spec_from_file_location(f"_drv_{name[:-3]}", name)
+        mod = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(mod)   # main() is under __main__, so this is safe
+        except Exception as e:
+            raise AssertionError(f"{name} would not import to test its check(): {e}")
+        assert callable(getattr(mod, "check", None)), f"{name} has no check()"
+        try:
+            mod.check("feature", "label", True, "detail")
+        except TypeError as e:
+            raise AssertionError(
+                f"{name}'s check() rejects the 4-argument call the shared control makes: "
+                f"{e}")
+
+
+def test_the_shared_control_passes_exactly_four():
+    """...and the other half: the contract is four, so a driver taking five still works."""
+    from hooker import devexec
+    src = inspect.getsource(devexec.probe_control)
+    calls = [l.strip() for l in src.splitlines()
+             if l.strip().startswith("check(feature")]
+    assert calls, "probe_control() should report through check()"
+    for c in calls:
+        assert c.count(",") >= 3, f"a control check call passes fewer than 4 args: {c}"
+
+
+def test_no_driver_reads_a_field_with_a_numeric_getattr_default():
+    """getattr(obj, name, 0) == 0 is 0 == 0 when the name is wrong.
+
+    Found by running, not by reading. tool_check2 asserted `lost == 0` through
+    getattr(res, "n_lost", 0) -- and the field is named `lost`, so every run compared
+    zero to zero and reported green. The only evidence it had never fired was its own
+    detail column: `lost=? lapped=?` printed beside an `ok`. A check whose own output
+    contradicts its verdict is the shape of every unrunnable check in this project.
+
+    The ban is on the NUMERIC default specifically: it manufactures a passing comparison
+    out of a missing field. getattr with a sentinel default (None, "?", ...) is fine and
+    is how a check reports absence honestly.
+    """
+    import re as _re
+    pat = _re.compile(r"""getattr\s*\([^,]+,[^,]+,\s*(0|0\.0|\[\]|\{\}|''|"")\s*\)""")
+    for name in DRIVERS:
+        src = pathlib.Path(name).read_text()
+        for i, line in enumerate(src.splitlines(), 1):
+            if line.strip().startswith("#"):
+                continue
+            if pat.search(line):
+                raise AssertionError(
+                    f"{name}:{i} uses getattr with a falsy default:\n"
+                    f"    {line.strip()}\n"
+                    f"  A missing field then compares equal to that same default and the "
+                    f"check passes without having tested anything. Use the field directly "
+                    f"(raising if it is absent), or getattr with a sentinel that cannot "
+                    f"compare equal to the value under test.")
+
+
+def test_the_dead_address_control_in_tool_check_reads_a_key_that_exists():
+    """Three wrong versions of one line, each green on every run.
+
+    tool_check.py's negative control -- the only thing distinguishing "a dead address is
+    quiet" from "the probe is not measuring" -- went through three forms:
+
+        getattr(got, "n_traps", 0)    n_traps is not a key, and getattr does not index
+                                      a dict, so this was always 0
+        getattr(got, "traps", 0)      same, `traps` is not in capture()'s dict either
+        got.get("traps")              None -> bool(None) is False, which is the right
+                                      ANSWER for the wrong reason
+
+    Only the third would fail on a dead address that DID fire. This asserts the key the
+    control reads is a key exit_at actually returns.
+    """
+    import ast as _ast
+    src = pathlib.Path("tool_check.py").read_text()
+    assert "exit_at on a DEAD address" in src
+
+    from hooker.exit import ExitHook
+    doc = (ExitHook.capture.__doc__ or "")
+    tree = _ast.parse(src)
+    # Collect every string subscript used on the exit_at result.
+    keys = set()
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.Subscript) and isinstance(node.slice, _ast.Constant):
+            keys.add(node.slice.value)
+    for banned in ("n_traps",):
+        assert banned not in keys, \
+            f"tool_check reads got[{banned!r}], which exit_at never returns"
+
+    # And the positive control on the same object must use a key that IS returned.
+    assert "enter" in keys, \
+        "the dead-address control should read capture()'s 'enter' key, which is " \
+        "present on both the fired and the quiet path"
+    del doc

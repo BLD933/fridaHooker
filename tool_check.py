@@ -120,8 +120,7 @@ def main():
     # mask, or a site that never armed would satisfy every such check. Eleven checks in
     # one session could not fail for exactly this reason.
     section("The probe proves itself before anything is measured")
-    _lo, _hi = dev.text_range(t.pid)
-    if not devexec.probe_control(check, dev, t.pid, t.entry, _hi + 0x1000):
+    if not devexec.run_control(check, dev, t.pid, t.entry):
         print("\nABORT: the probe did not prove it reads hot and cold, so no result "
               "below would be evidence of anything.")
         return 1
@@ -171,12 +170,29 @@ def main():
     dead = t.base + 0x40000000
     try:
         got = h.exit_at(dead, secs=2)
-        hit_dead = bool(got and getattr(got, "n_traps", 0))
+        # exit_at returns ExitHook.capture()'s dict -- keys 'enter', 'ret', 'missed',
+        # 'exit_addr', 'frames', 'decoded' -- and there is NO 'traps' key in it. So the
+        # negative control has to ask the question that dict can answer: did the entry
+        # fire at all?
+        #
+        # Three wrong versions of this line, each passing on every run:
+        #   getattr(got, "n_traps", 0)   -- n_traps was never a key, and getattr does
+        #                                   not index a dict, so this was always 0
+        #   getattr(got, "traps", 0)     -- same, `traps` is not in capture()'s dict
+        #   got.get("traps")             -- None, so bool(None) is False, which is the
+        #                                   right ANSWER for the wrong reason
+        #
+        # `enter` is the real signal and is present on both paths, so a missing key now
+        # raises through KeyError instead of comparing a default to itself.
+        hit_dead = bool(got["enter"]) if isinstance(got, dict) else None
+        if hit_dead is None:
+            raise AssertionError(
+                f"exit_at returned {type(got).__name__}, not a dict, so the dead-address "
+                f"control cannot be read at all")
+        detail = f"enter={got['enter']!r}"
     except Exception as e:
         hit_dead = False
         detail = type(e).__name__
-    else:
-        detail = ""
     check("Hook", "exit_at on a DEAD address reports no traps", hit_dead is False, detail)
 
     # exit_at returns a DICT, not an object with n_traps -- the first version of this

@@ -134,8 +134,7 @@ def main():
     # that always reports nonzero fails the cold case, and a probe that cannot read the
     # map at all fails by refusing rather than by answering.
     section("The probe proves itself before anything is measured")
-    lo, hi = dev.text_range(t.pid)
-    if not devexec.probe_control(check, dev, t.pid, t.entry, hi + 0x1000):
+    if not devexec.run_control(check, dev, t.pid, t.entry):
         print("\nABORT: the probe did not prove it reads hot and cold, so no result "
               "below would be evidence of anything.")
         t.stop()
@@ -147,15 +146,34 @@ def main():
         w = hooker.Watch(device=dev)
         res_hot = w.trap(t.pid, t.entry, secs=4)
         check("Watch", "trap() on the HOT address reports traps",
-              getattr(res_hot, "traps", 0) > 0,
-              f"{getattr(res_hot, 'traps', '?')} traps")
+              res_hot.traps > 0,
+              f"{res_hot.traps} traps")
         res_dead = w.trap(t.pid, t.base + 0x30000000, secs=2)
         check("Watch", "trap() on a DEAD address reports ZERO",
-              getattr(res_dead, "traps", 0) == 0,
-              f"{getattr(res_dead, 'traps', '?')} traps")
+              res_dead.traps == 0,
+              f"{res_dead.traps} traps")
+        # THE FIELD IS NAMED `lost`, NOT `n_lost`. The old getattr defaulted to 0 for a
+        # name that does not exist, so this compared 0 == 0 and passed on every run --
+        # including the ones where the sample set was genuinely incomplete. The detail
+        # column was the only evidence it had never fired: `lost=? lapped=?` beside a
+        # green `ok`.
+        #
+        # getattrs with a numeric default are how this project's checks become unable to
+        # fail, and they are now banned by a test rather than left to review. Absence is
+        # an error here; the control at the top of this driver establishes that the probe
+        # works, so a missing field is a defect and not an expected absence.
         check("Watch", "lost==0 and lapped==0 on the hot address",
-              getattr(res_hot, "n_lost", 0) == 0 and getattr(res_hot, "n_lapped", 0) == 0,
-              f"lost={getattr(res_hot,'n_lost','?')} lapped={getattr(res_hot,'n_lapped','?')}")
+              hasattr(res_hot, "lost") and hasattr(res_hot, "lapped")
+              and res_hot.lost == 0 and res_hot.lapped == 0,
+              f"lost={getattr(res_hot, 'lost', 'FIELD MISSING')} "
+              f"lapped={getattr(res_hot, 'lapped', 'FIELD MISSING')}")
+
+        # ...and the other half: the sample set was COMPLETE, not merely small. A tool
+        # that reports no loss counters at all cannot be read as "lost 0" -- that is a
+        # claim about a tool it did not come from.
+        check("Watch", "the hot run reports loss counters at all",
+              getattr(res_hot, "reports_losses", None) is True,
+              f"reports_losses={getattr(res_hot, 'reports_losses', 'FIELD MISSING')}")
     except Exception as e:
         check("Watch", "trap()", False, f"{type(e).__name__}: {e}"[:90])
 

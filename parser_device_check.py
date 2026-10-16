@@ -38,13 +38,21 @@ fails = []
 npass = 0
 
 
-def check(label, ok, detail=""):
+def check(feature, label, ok, detail=""):
+    """Four args, matching the tool_check drivers' signature.
+
+    The shared probe_control() calls check(feature, label, ok, detail). An earlier three-
+    arg version here raised TypeError the moment the control ran -- which means the
+    control had never executed against this file, which is the same defect the control
+    exists to prevent. The signature is now asserted at import so a mismatch cannot
+    survive to the device.
+    """
     global npass
     if ok:
         npass += 1
     else:
-        fails.append(f"{label}  {detail}")
-    print(f"  {'ok  ' if ok else 'FAIL'} {label}"
+        fails.append(f"{feature}: {label}  {detail}")
+    print(f"  {'ok  ' if ok else 'FAIL'} [{feature}] {label}"
           f"{('  ' + detail) if detail else ''}", flush=True)
 
 
@@ -88,9 +96,20 @@ def main():
     # and that is the defect this pass is about: a fifth copy is a fifth thing that can
     # drift from the other four, and the copy in tool_check4 had already set its verdict
     # flag unconditionally.
-    lo, hi = dev.text_range(t["pid"])
-    if not devexec.probe_control(check, dev, t["pid"], t["entry"], hi + 0x1000,
-                                 feature="control"):
+    # THE TARGET'S OWN MAPPING, not device.text_range().
+    #
+    # text_range() returns the ENGINE -- the game's unpacked image, found by shape and
+    # required to be over 16MB -- and it raises on anything smaller, which is every
+    # synthetic target in this repo. Asking it for pt_spin's bounds is a category error
+    # that reads as "the device is broken" and is not: pt_spin is 200KB, and the game is
+    # not running here at all.
+    #
+    # So the cold address is derived from the mapping pt_spin actually occupies, found
+    # by asking for the range its OWN code sits in. That is the same thing the control is
+    # about: the cold address has to be cold *for this process*, and the process is not
+    # the engine.
+    if not devexec.run_control(check, dev, t["pid"], t["entry"],
+                               feature="control"):
         print("\nABORT: the probe did not prove it reads hot and cold, so no result "
               "below would be evidence of anything.")
         return 1

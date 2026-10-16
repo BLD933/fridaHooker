@@ -93,8 +93,7 @@ def main():
     # from, so it goes first and everything else reads its result.
     global _probe_ok
     if t.get("entry"):
-        _lo, _hi = dev.text_range(t["pid"])
-        _probe_ok = devexec.probe_control(check, dev, t.pid, t["entry"], _hi + 0x1000)
+        _probe_ok = devexec.run_control(check, dev, t["pid"], t["entry"])
     if not _probe_ok:
         print("\nABORT: the probe did not prove it can read hot and cold, so no result "
               "below would be evidence of anything.")
@@ -135,6 +134,14 @@ def main():
         # broken, which was the test missing two arguments.
         gh = hooker.Hook("pt_spin", serial=DEV)
         gh.tid = t.get("pid")
+        # memory MUST be bound before is_held(). It used not to have to be: is_held()
+        # caught every exception and returned False, so an unbound Memory produced the
+        # same answer as a gate that is not held. That catch was removed (a crash and a
+        # dropped gate must not look alike), and this line is what it was hiding.
+        #
+        # A good demonstration of why the removal was right: the bug here was invisible
+        # for as long as the catch existed, and surfaced the moment it did not.
+        gh.memory.bind(t.get("pid"))
         g = hooker.Gate(gh, t["entry"])
         check("Gate", "is_held() is False before the gate is taken",
               g.is_held() is False, f"is_held()={g.is_held()}")
@@ -180,7 +187,7 @@ def main():
             check("WatchResult", "reports_losses is a bool field",
                   isinstance(r.reports_losses, bool), str(r.reports_losses))
             check("WatchResult", "traps > 0 on the hot address",
-                  getattr(r, "traps", 0) > 0, f"{getattr(r,'traps','?')} traps")
+                  r.traps > 0, f"{r.traps} traps")
             check("WatchResult", "regs is a list of register dicts",
                   isinstance(r.regs, list), f"{type(r.regs).__name__} len={len(r.regs)}")
             check("WatchResult", "every sample carries the named registers",
@@ -229,11 +236,10 @@ def main():
             # first version looked for samples, found none, and reported the feature as
             # capturing nothing -- while obs.regs held the whole capture.
             check("Method", "the Observation carries regs",
-                  bool(getattr(obs, "regs", None)),
-                  f"{len(getattr(obs, 'regs', []) or [])} regs, "
-                  f"traps={getattr(obs, 'traps', '?')}")
+                  bool(obs.regs),
+                  f"{len(obs.regs)} regs, traps={obs.traps}")
             check("Method", "the Observation reports traps > 0 on a hot address",
-                  getattr(obs, "traps", 0) > 0, str(getattr(obs, "traps", "?")))
+                  obs.traps > 0, str(obs.traps))
             # The control Method is designed around: a DEAD address must report a miss
             # rather than an empty success, because "no data" and "nothing happened"
             # are the two failures this class of tool keeps confusing.

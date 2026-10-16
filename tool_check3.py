@@ -32,13 +32,35 @@ fails = []
 npass = 0
 
 
-def check(label, ok, detail=""):
+def check(*args, **kw):
+    """Accept BOTH the 3-arg and 4-arg forms.
+
+    The shared devexec.probe_control() calls check(feature, label, ok, detail) -- four
+    positional args -- while every check in this file was written as check(label, ok,
+    detail) -- three. That mismatch raised TypeError the first time the control ran here,
+    on the device, which is exactly the failure the control exists to prevent.
+
+    So both shapes are accepted rather than nine call sites being rewritten: the control
+    passes its feature through, and this driver's own calls keep the label they have
+    always shown. A real arity error still raises, because anything outside these two
+    shapes is a mistake rather than a variant.
+    """
     global npass
+    if len(args) == 4:
+        feature, label, ok, detail = args
+    elif len(args) == 3:
+        feature, label, ok, detail = "PtraceLeave", args[0], args[1], args[2]
+    elif len(args) == 2:
+        feature, label, ok, detail = "PtraceLeave", args[0], args[1], ""
+    else:
+        raise TypeError(
+            f"check() takes (label, ok, detail) or (feature, label, ok, detail); got "
+            f"{len(args)} positional args")
     if ok:
         npass += 1
     else:
-        fails.append(f"{label}  {detail}")
-    print(f"  {'ok  ' if ok else 'FAIL'} [PtraceLeave] {label}"
+        fails.append(f"{feature}: {label}  {detail}")
+    print(f"  {'ok  ' if ok else 'FAIL'} [{feature}] {label}"
           f"{('  ' + detail) if detail else ''}", flush=True)
 
 
@@ -83,8 +105,7 @@ def main():
     if not _pid:
         print("  pt_spin never started; every check below would be void")
         return 1
-    _lo, _hi = dev.text_range(_pid)
-    if not devexec.probe_control(check, dev, _pid, _entry, _hi + 0x1000):
+    if not devexec.run_control(check, dev, _pid, _entry):
         print("\nABORT: the probe did not prove it reads hot and cold, so no result "
               "below would be evidence of anything.")
         devexec.sh("pkill -9 -f pt_spin")
