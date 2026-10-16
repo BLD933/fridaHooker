@@ -169,6 +169,10 @@ class WatchResult:
     # read it as "this code never runs" when it meant "you are pointing at last
     # launch's addresses" -- four separate times.
     mapped: bool | None = None
+    # Why `mapped` is None when it is. Populated only by the unreadable-map path, so
+    # None is never silent: either nobody asked, or the question could not be asked, and
+    # this says which.
+    mapped_why: str = ""
     # True when this was parsed from a recording rather than from a live device.
     #
     # A recording is the analysis code's input, not a measurement. It cannot say whether
@@ -646,10 +650,18 @@ class Watch:
             pid = res.tid
         try:
             res.mapped = self.device.is_mapped(pid, addr, need="x")
-        except Exception:
-            # A failed check must not turn a silent probe into an error. "Unknown" is a
-            # legitimate answer and the caller still has traps=0 to reason about.
+        except ParseError as e:
+            # The map could not be read, so "is this address stale?" is UNKNOWN rather
+            # than answered. `mapped` stays None and the caller can see that -- which is
+            # the legitimate third answer the old code's comment described.
+            #
+            # NARROWED TO ParseError, deliberately. The bare `except Exception` it
+            # replaced also swallowed a genuine bug -- an AttributeError from a renamed
+            # field, a TypeError from a changed signature -- and reported it as "unknown",
+            # which is exactly the silent-fallback shape this pass exists to remove. If
+            # is_mapped() is broken, that is a fact about the tool and it propagates.
             res.mapped = None
+            res.mapped_why = str(e).splitlines()[0]
         return res
 
     def _parse(self, out: str, tid, addr: int, require_summary: bool = True) -> WatchResult:

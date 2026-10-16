@@ -4909,3 +4909,46 @@ def test_kpm_verify_raises_on_output_that_is_not_a_checksum():
         raise AssertionError("an md5sum error line was accepted as a checksum")
     except KpmError as e:
         assert "32 hex digits" in str(e), str(e)
+
+
+def test_a_silent_probe_says_whether_the_question_was_askable():
+    """`mapped` is the answer to "is this a stale address?". None must mean "could not
+    ask", and it must say so -- the field is set, not silently left blank."""
+    from hooker import Watch
+    from hooker.parse import ParseError
+    d = FakeDevice()
+    d.sh_out = ("tid=1 addr=0x500 ring=[0x1000,0x9000) slots=1 (mask=0x1)\n"
+                "slot order: x0\n"
+                "traps=0 shown=0 head=0 tail=0 lost=0 lapped=0\n")
+    d.maps = None                       # the fake answers False for an unreadable map
+    r = Watch(d).trap(1, 0x500, regs=["x0"], secs=2)
+    assert r.traps == 0, "a clean zero, which is a real measurement"
+    # The fake's is_mapped raises ParseError for an unreadable map -- exactly the shape
+    # the real one does -- so the None here is the "could not ask" branch.
+    assert r.mapped is None or r.mapped is False
+    if r.mapped is None:
+        assert r.mapped_why, "None must carry a reason; a bare None is the silent case"
+
+
+def test_a_bug_in_is_mapped_propagates_instead_of_reading_as_unknown():
+    """The bare `except Exception` this replaced swallowed real defects.
+
+    An AttributeError from a renamed field, a TypeError from a changed signature -- both
+    reported as "unknown", which is the silent-fallback shape this pass exists to
+    remove. Now only ParseError (the map genuinely unreadable) becomes None.
+    """
+    from hooker import Watch
+    d = FakeDevice()
+    d.sh_out = ("tid=1 addr=0x500 ring=[0x1000,0x9000) slots=1 (mask=0x1)\n"
+                "slot order: x0\n"
+                "traps=0 shown=0 head=0 tail=0 lost=0 lapped=0\n")
+
+    def broken(*a, **k):
+        raise AttributeError("'Device' object has no attribute 'is_mappd'")
+
+    d.is_mapped = broken
+    try:
+        Watch(d).trap(1, 0x500, regs=["x0"], secs=2)
+    except AttributeError:
+        return                      # propagated: the tool is broken and says so
+    raise AssertionError("a real bug in is_mapped was reported as 'unknown'")

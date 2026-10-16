@@ -245,10 +245,16 @@ class Hook:
             return []
         counts = self.device.probe(tid, addrs, secs=secs)
 
-        # An address the device did not answer for is a ZERO, not a missing key: the
-        # probesites output is one line per address, and a line that failed to parse
-        # would otherwise silently drop the candidate and make "did not answer" look
-        # identical to "was not asked".
+        # The default here is now DEAD, and deliberately so. The comment used to justify
+        # it -- "an address the device did not answer for is a ZERO, not a missing key"
+        # -- described a real ambiguity, and the fix was to remove the ambiguity rather
+        # than pick a side: Device.probe() now raises when any requested site has no
+        # ADDR line, so every key in `counts` came from a line the device actually
+        # printed. Verified by asking for two sites and answering one; the call raises
+        # before this comprehension is reached.
+        #
+        # So a zero read here is always a MEASURED zero, and `.get(a, 0)` says only
+        # "measured as zero", never "was not asked".
         return [(a, counts.get(a, 0)) for a in addrs if counts.get(a, 0) > 0]
 
     def _branch_targets(self, data: bytes, start: int) -> dict:
