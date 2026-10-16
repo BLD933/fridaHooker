@@ -32,13 +32,27 @@ class Device:
 
     With two or more devices attached and a dead serial, it stays an error: picking one
     would be a guess, and the guess would be wrong silently.
+
+    `check_device=False` skips that whole probe. It exists for TESTS, and for one real
+    reason: the probe shells out to `adb`, so a test constructing `Device(serial="test")`
+    depends on how many phones happen to be plugged in. With one attached the
+    constructor fell through to it and the tests passed; with two it raised, and 14
+    tests errored at fixture setup on a machine where nothing had changed:
+
+        285 passed, 14 errors
+
+    A suite whose result depends on the hardware topology is not hermetic, and the fix
+    is not to weaken the guard -- refusing to guess is right -- but to let a caller say
+    it does not want the probe at all. The flag is deliberately NOT the default: a
+    script that forgets to pass it gets the honest behaviour.
     """
 
-    def __init__(self, serial: str | None = None, sukey: str | None = None):
+    def __init__(self, serial: str | None = None, sukey: str | None = None,
+                 check_device: bool = True):
         self.serial = serial or os.environ.get("ADB_DEV", "")
         self.sukey = sukey or P.SUKEY
         self._adb = ["adb", "-s", self.serial] if self.serial else ["adb"]
-        if self.serial and not self._reachable(self.serial):
+        if check_device and self.serial and not self._reachable(self.serial):
             attached = self._attached()
             if len(attached) == 1:
                 print(f"[hooker] {self.serial} is not attached; using {attached[0]}",

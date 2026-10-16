@@ -2524,8 +2524,15 @@ TID 400 ERROR No such process
 
 @pytest.fixture
 def scan_dev(dev):
-    """Device with the FakeDevice's shell behind it. Records commands like `dev` does."""
-    d = Device(serial="test")
+    """Device with the FakeDevice's shell behind it. Records commands like `dev` does.
+
+    check_device=False because `serial="test"` is not a real phone. Without it the
+    constructor probes `adb`, finds the serial unreachable, and -- with two or more
+    devices attached -- raises for picking one at random. So the suite's result
+    depended on how many phones were plugged in: one attached and these passed, two
+    attached and 14 errored at setup on a machine where nothing else had changed.
+    """
+    d = Device(serial="test", check_device=False)
     d.sh = dev.sh
     return d
 
@@ -2781,7 +2788,9 @@ IS_MAPPED_MAPS = """02000000-1a000000 rw-p 00000000 00:00 0
 
 @pytest.fixture
 def maps_dev(dev):
-    d = Device(serial="test")
+    # check_device=False: same reason as scan_dev -- `serial="test"` is not a real
+    # phone, and probing adb for it makes the suite depend on the device count.
+    d = Device(serial="test", check_device=False)
     d.sh = dev.sh
     return d
 

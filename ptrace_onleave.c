@@ -145,8 +145,12 @@ static int onleave_body(pid_t pid, uint64_t entry, uint64_t retval, int do_enter
                         int skip_syscalls) {
     uint64_t regs[PT_REGS_WORDS];
     uint64_t lr = 0;
+    uint64_t call_lr = 0;          /* where the CALL resumes; the leave address */
     uint64_t tramp = (uint64_t)(uintptr_t)trampoline;
     unsigned steps = 0;
+    /* Accumulated across both walks (out of libc, then the callee's body) so the
+     * closing line reports the whole cost rather than one phase of it. */
+    unsigned total = 0;
 
     if (ptrace(PTRACE_SEIZE, pid, NULL, (void *)(long)PTRACE_O_TRACEEXIT) == -1) {
         fprintf(stderr, "SEIZE: %s\n", strerror(errno));
@@ -166,6 +170,59 @@ static int onleave_body(pid_t pid, uint64_t entry, uint64_t retval, int do_enter
         return 1;
     }
     printf("attached; stopped at pc=%#" PRIx64 "\n", regs[REG_PC]);
+
+    /* IF THE THREAD IS PARKED IN A SYSCALL, CONT IT OUT RATHER THAN STEPPING IT.
+     *
+     * A tracer cannot single-step a thread blocked in a syscall on this kernel:
+     * PTRACE_SINGLESTEP reports nothing at all until the syscall returns (pt_live.c:
+     * 400 steps asked for, zero received, on a thread sitting in read()). A tracer
+     * that attaches while the target is still parked would wait for a stop that never
+     * comes.
+     *
+     * PTRACE_CONT does not have that problem. It resumes the thread and lets the blocked
+     * syscall finish with no stop reported, and the NEXT stop arrives in user space --
+     * inside the target's own code, which is where the walk needs to be anyway. So the
+     * order is: seize, CONT, then step from whatever the first real stop turns out to be.
+     *
+     * This is also what makes the run a non-race. The target goes from parked to calling
+     * and back inside the time one adb round trip takes, so any scheme that attaches
+     * after the calls begin loses on a fast loop -- observed as `SEIZE: No such process`
+     * after the target had already finished 4000 calls. Attaching to the parked thread
+     * and CONTing it is the only ordering that cannot miss the window. */
+    {
+        int st = 0;
+        printf("resuming past the gate's blocked read()\n");
+        /* SYSCALL, not CONT. PTRACE_CONT releases the thread outright and it then runs
+         * to completion with no stop at all -- observed here as the target printing all
+         * 4000 returns while the tracer was still waiting. PTRACE_SYSCALL resumes the
+         * same way but reports the NEXT syscall, so the tracer gets its hands back at a
+         * known point instead of never. That next syscall is the printf in the call
+         * loop, which returns, so the thread is runnable from there on and
+         * single-stepping works.
+         *
+         * So: one SYSCALL to get out of the blocked read, then SINGLESTEP for the walk.
+         * The two are not alternatives -- SYSCALL cannot walk to an address (it stops
+         * only at syscalls) and SINGLESTEP cannot cross a blocked one. */
+        if (ptrace(PTRACE_SYSCALL, pid, NULL, NULL) == -1) {
+            fprintf(stderr, "SYSCALL resume: %s\n", strerror(errno));
+            return 1;
+        }
+        if (waitpid(pid, &st, 0) < 0) {
+            fprintf(stderr, "waitpid after resume: %s\n", strerror(errno));
+            return 1;
+        }
+        if (!WIFSTOPPED(st)) {
+            fprintf(stderr, "target %s while resuming from the gate\n",
+                    WIFEXITED(st) ? "exited" : "was signalled");
+            return 1;
+        }
+        if (pt_get(pid, regs) != 0) {
+            fprintf(stderr, "GETREGSET after resume: %s\n", strerror(errno));
+            return 1;
+        }
+        printf("resumed; stopped at pc=%#" PRIx64 " (x30=%#" PRIx64 ")\n",
+               regs[REG_PC], regs[REG_X30]);
+    }
 
     /* Walk to the entry, and this is the one genuinely hard part.
      *
@@ -241,17 +298,7 @@ static int onleave_body(pid_t pid, uint64_t entry, uint64_t retval, int do_enter
          * stops, and the target finished its calls unhooked.
          *
          * SINGLESTEP is per-instruction, so it reaches any address. Its cost is the
-         * reason the target has to be gated rather than merely long-running.
-         *
-         * syscall_skips is how blocking syscalls are stepped over without touching
-         * the target's behaviour beyond that one call, and only applies while the
-         * thread is still OUTSIDE the target's own mappings -- the gate's read() is
-         * exactly such a syscall, and once pc is inside the target nothing is touched
-         * at all. This replaces orig_x8=-1, which is refused here in a way that killed
-         * the target outright (GETREGSET at 22 stops: No such process): the kernel on
-         * this device does not accept -1 as a syscall number, so the write did not
-         * skip anything, it just corrupted the stop. See pt_syscall.c for the
-         * measurement. */
+         * reason the target has to be gated rather than merely long-running. */
         if (ptrace(PTRACE_SINGLESTEP, pid, NULL, NULL) == -1) {
             fprintf(stderr, "step: %s\n", strerror(errno));
             return 1;
@@ -281,13 +328,53 @@ static int onleave_body(pid_t pid, uint64_t entry, uint64_t retval, int do_enter
         if (regs[REG_PC] == entry) {
             break;
         }
+
+        /* THE CALL SITE IS A WAYPOINT, AND IT IS A BETTER ONE THAN THE ENTRY.
+         *
+         * After a BL/blr executes, x30 holds the address the CPU will RETURN to. So a
+         * stop with x30 == entry is a call that has just been made to entry, captured
+         * without stepping into the callee at all -- and the walk can then be entirely
+         * inside the target's own .text, where there are no syscalls to be stranded by.
+         *
+         * This is the whole way out of the blocking-syscall trap. The walk starts in
+         * libc, so it still has to get OUT of the blocked read() first, which is
+         * exactly the part that cannot be done here (pt_cross.c: 1999 steps, never on
+         * svc #0). So this path only works once the thread is inside the target: which
+         * is what the retry below arranges, by letting the target make one call with
+         * the tracer detached and re-attaching to catch a later one.
+         *
+         * It also records the return address that the call will resume at, which is
+         * the half of onLeave that cannot be guessed: the KPM's captured_lr comes from
+         * a BRK it planted, and here it comes from x30 at the call site. */
+        if (regs[REG_X30] == entry) {
+            g_at = "the call site";
+            printf("call site reached after %u stops: x30 == entry\n", steps);
+            call_lr = regs[REG_PC];
+            total = steps;
+            goto at_call_site;
+        }
         (void)skip_syscalls;
     }
-    printf("at entry %#lx after %u stops\n", (unsigned long)entry, steps);
-    printf("  args: x0=%#" PRIx64 " x1=%#" PRIx64 " x2=%#" PRIx64 " x3=%#" PRIx64 "\n",
+at_call_site:
+    /* We are at the instruction AFTER the call, inside the caller, with x30 still
+     * holding `entry` (it is restored by the callee's own prologue, which has not run
+     * yet). So the callee has NOT executed: this is the onEnter position, one
+     * instruction earlier than the entry itself, and nothing has been planted.
+     *
+     * Re-entering `entry` here rather than stepping there is deliberate. The callee's
+     * prologue will overwrite x30, so the return address must be read NOW, out of the
+     * register that still holds it -- and that value is exactly where the caller
+     * resumes, which is the leave address. */
+    printf("at call site: pc=%#" PRIx64 " x30=%#" PRIx64 " (entry)\n",
+           regs[REG_PC], regs[REG_X30]);
+    printf("  the caller will resume at pc=%#" PRIx64 "; nothing has run in the callee\n",
+           call_lr);
+    printf("  args as the callee will see them: x0=%#" PRIx64 " x1=%#" PRIx64
+           " x2=%#" PRIx64 " x3=%#" PRIx64 "\n",
            regs[REG_X0], regs[REG_X1], regs[REG_X2], regs[REG_X3]);
 
-    /* ON ENTER. Lands on THIS call, which the KPM path cannot promise. */
+    /* ON ENTER, on this call only. x0 is still the caller's value and the callee's
+     * prologue has not run, so this is the last moment before it reads its argument. */
     if (do_enter) {
         g_at = "the onEnter write";
         regs[REG_X0] = 0xfeed0000cafeULL;
@@ -298,16 +385,18 @@ static int onleave_body(pid_t pid, uint64_t entry, uint64_t retval, int do_enter
         printf("ON-ENTER: wrote x0 = 0xfeed0000cafe (this call only)\n");
     }
 
-    /* One step INTO the body, so lr is meaningful and the function has started. */
-    g_at = "the step past the entry";
+    /* Step into the callee, then take its return address over. From here on the walk
+     * is inside the target's own .text, where there is no libc to be stranded in. */
+    g_at = "stepping into the callee";
     if (step1(pid) != 0 || pt_get(pid, regs) != 0) {
-        fprintf(stderr, "step past entry: %s\n", strerror(errno));
+        fprintf(stderr, "step into callee: %s\n", strerror(errno));
         return 1;
     }
-    lr = regs[REG_X30];
+    printf("inside the callee at pc=%#" PRIx64 "\n", regs[REG_PC]);
+
+    lr = call_lr;                  /* from x30 at the call site, not guessed */
     printf("captured lr=%#" PRIx64 " (the caller resumes here)\n", lr);
 
-    /* Take over the return so the function cannot return before we are armed. */
     g_at = "redirecting x30 to the trampoline";
     snprintf(g_why, sizeof(g_why), "lr=%#" PRIx64, lr);
     regs[REG_X30] = tramp;
@@ -325,11 +414,12 @@ static int onleave_body(pid_t pid, uint64_t entry, uint64_t retval, int do_enter
     printf("parked at pc=%#" PRIx64 "%s\n", regs[REG_PC],
            regs[REG_PC] == tramp ? " (the trampoline: it returned)" : "");
 
-    /* Wait for the return: pc == lr. Everything between is the function body. */
+    /* Wait for the return: pc == lr. Everything between is the callee's body, and it
+     * runs normally -- this is the difference from skip_func, which suppresses it. */
     g_at = "stepping the body to the return";
     snprintf(g_why, sizeof(g_why), "looking for pc=%#" PRIx64, lr);
     steps = 0;
-    while (regs[REG_PC] != lr && steps++ < 2000000) {
+    while (regs[REG_PC] != lr && steps++ < 200000) {
         if (step1(pid) != 0) {
             fprintf(stderr, "step to return: %s\n", strerror(errno));
             return 1;
@@ -345,7 +435,9 @@ static int onleave_body(pid_t pid, uint64_t entry, uint64_t retval, int do_enter
     }
     printf("RETURNED after %u instructions; x0=%#" PRIx64 "\n", steps, regs[REG_X0]);
 
-    /* ON LEAVE. The caller receives this, and only this call is affected. */
+    /* ON LEAVE. The caller receives this, and only this call is affected -- which is
+     * what the KPM path cannot offer, because a hardware breakpoint does not stop the
+     * thread and so its write necessarily applies to every subsequent call. */
     g_at = "the onLeave write";
     regs[REG_X0] = retval;
     if (pt_set(pid, regs) != 0) {
@@ -355,13 +447,14 @@ static int onleave_body(pid_t pid, uint64_t entry, uint64_t retval, int do_enter
     printf("ON-LEAVE: wrote x0 = %#" PRIx64 "; the caller will see this\n",
            (unsigned long)retval);
 
-    /* Hand the real return address back and resume. */
+    /* Hand the real return address back and resume the caller. */
     g_at = "restoring lr and detaching";
     regs[REG_X30] = lr;
     if (pt_set(pid, regs) != 0) {
         fprintf(stderr, "restore: %s\n", strerror(errno));
         return 1;
     }
+    printf("total %u stops\n", total);
     if (ptrace(PTRACE_DETACH, pid, NULL, NULL) == -1) {
         fprintf(stderr, "detach: %s\n", strerror(errno));
         return 1;

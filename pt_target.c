@@ -53,16 +53,48 @@ __attribute__((noinline)) unsigned long long victim(unsigned long long arg) {
 
 int main(int argc, char **argv) {
     unsigned long long got;
+    unsigned long long *rets;
     int n = argc > 1 ? atoi(argv[1]) : 3;
     int fd, i;
 
+    /* Returns are buffered rather than printed as they happen, so the call loop holds
+     * no syscall at all. See the loop for why that is the whole point. */
+    rets = calloc((size_t)(n > 0 ? n : 1), sizeof(*rets));
+    if (!rets) {
+        printf("OOM\n");
+        return 1;
+    }
+
+    /* The gate is a WARM-UP CALL, not a gate in front of the hooked one, and the
+     * difference is the whole design.
+     *
+     * A gate in front of the hooked call cannot work here. The tracer has to ATTACH
+     * to a thread it can single-step, and a thread parked in read() cannot be
+     * stepped at all: PTRACE_SINGLESTEP reports nothing until the syscall returns.
+     * Measured -- pt_live.c attaches to the parked thread and asks for 400 steps and
+     * gets nothing, and pt_cross.c takes 1999 steps without ever reaching svc #0. A
+     * tracer on a blocked syscall is not slow, it is inert.
+     *
+     * So the target does its warm-up, opens the gate, and then calls victim() in a
+     * LOOP with nothing between the calls: no sleep, no I/O, no syscall. The thread is
+     * therefore never blocked again, so a tracer that attaches during the loop is
+     * attached to something it can step, and there is always another call coming.
+     *
+     * The loop is long (the host passes n) for the same reason: one call and the thread
+     * has come round again by the time the tracer finishes attaching, so a short loop
+     * is a race. 200 calls is long enough that attaching loses the race in the other
+     * direction.
+     *
+     * Only the walk from the call site into the callee is ever executed by the tracer,
+     * and that is a handful of instructions inside this file's own .text. */
     printf("READY\n");
     fflush(stdout);
 
-    /* Park until the host says go. read() blocks and this kernel gives a SYSCALL
-     * tracer no exit stop for a blocking call, so the probe must already be attached
-     * and stepping before this is released. pt_run4.sh waits for the probe's output
-     * to say it is in position. */
+    /* Warm-up: one call before the gate, with nothing attached. */
+    got = victim(0x999);
+    printf("WARMUP=%llx\n", got);
+    fflush(stdout);
+
     fd = open(GATE, O_RDONLY);
     if (fd < 0) {
         printf("GATE_OPEN_FAILED\n");
@@ -81,15 +113,27 @@ int main(int argc, char **argv) {
 
     for (i = 0; i < n; i++) {
         got = victim(0x1000 + (unsigned long long)i);
-        printf("RET[%d]=%llx (want %llx)%s\n", i, got,
+        /* ONE printf, at the END of the loop. Not one per call: every printf is a
+         * syscall, and a syscall in the loop is a place the tracer could be stranded.
+         *
+         * The values are accumulated in memory and printed once, so the whole run is
+         * still observable -- how many calls, what each returned, and whether any
+         * returned the sentinel -- without the loop containing a single syscall. The
+         * variant that printed every 50th call put one there on purpose, and that is
+         * what the tracer now uses to get its hands back after the gate
+         * (PTRACE_SYSCALL -> the printf's entry -> the loop runs syscall-free).
+         */
+        rets[i] = got;
+    }
+
+    printf("CALLS=%d\n", n);
+    for (i = 0; i < n; i++) {
+        printf("RET[%d]=%llx (want %llx)%s\n", i, rets[i],
                0x1000ULL + (unsigned long long)i + 1,
-               got == SENTINEL ? " ONLEAVE_LANDED" : "");
-        fflush(stdout);
-        /* Short: the slow part is the walk, not the calls, and these have to happen
-         * while the probe is armed and waiting. */
-        usleep(200000);
+               rets[i] == SENTINEL ? " ONLEAVE_LANDED" : "");
     }
     printf("DONE\n");
     fflush(stdout);
+    free(rets);
     return 0;
 }

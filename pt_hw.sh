@@ -1,6 +1,6 @@
 #!/bin/sh
 # Does ptrace let this device program the arm64 debug registers?
-DEV=R9YRB07CKZH
+DEV=172.32.1.94:5555
 . ./devenv.sh
 BIN=/data/local/tmp/pt_target
 PROBE=/data/local/tmp/pt_hwbreak

@@ -24,3 +24,5 @@ __pycache__/
 # specific run and they are large; the finding that cites them is what belongs in the
 # history, not the megabytes behind it.
 captures/
+pt_resume
+pt_live

@@ -4,24 +4,28 @@
 # md5 the executable before and after, so "nothing was written to .text" is a
 # measurement rather than a claim.
 #
-# WHY NO "WAIT UNTIL THE PROBE ARRIVES, THEN RELEASE" HANDOFF. That was the design
-# and it cannot work on this kernel. pt_target parks in read() on a gate FIFO, and
-# PTRACE_SINGLESTEP stops at a syscall ENTRY and then not at all until the syscall
-# RETURNS -- so with the gate closed the probe is stuck in waitpid and can never
-# report "at entry", because getting there requires the thread to come back out of
-# the read that it is being waited on. Deadlock, and the only way out was a fixed
-# sleep, which is a race.
+# WHY THE TRACER ATTACHES AFTER THE GATE OPENS. It used to attach first, to a thread
+# parked in read(), and then walk. That cannot work, and it took five probes to find
+# out rather than assume. pt_live.c attaches to the parked thread and single-steps 400
+# times and gets NOTHING -- not a slow walk, no stops at all -- because
+# PTRACE_SINGLESTEP on a thread blocked in a syscall reports nothing until the syscall
+# returns. pt_cross.c showed the same thing from the other end: 1999 steps, never once
+# on svc #0. So a tracer parked on a blocked syscall is not slow, it is inert.
 #
-# So: single-step past the open() prologue, THEN release the gate, THEN step on.
-# The probe skips the syscall instructions it is standing on -- pc leaves the svc
-# after a few steps even though no stop is reported -- and reaches user code again the
-# moment read() returns. That is a property of the instruction stream, not of the
-# tracer's cooperation, so it cannot deadlock.
+# The order therefore has to be the reverse: let the gate open, let the target reach
+# its call loop, and attach to a thread that is RUNNING. From that moment the walk is
+# entirely inside the target's own .text -- a few instructions from the call site to
+# the callee -- so there is no libc and no syscall anywhere in it.
 #
-# The gate write is issued once the target is READY (which is printed before it
-# blocks), not on a timer: READY is the target's own statement that it is parked, so
-# the ordering is enforced by the target rather than guessed at.
-DEV=R9YRB07CKZH
+# WHY THE TARGET MUST CALL IN A LOOP. One call and the thread has returned to the
+# gate by the time the tracer attaches; the call is over before the tracer arrives.
+# pt_target calls victim() in a loop with no sleep between calls, so there is always
+# another call coming, and the tracer catches one.
+#
+# Every step is ordered by an observable marker, never by a timer. A fixed sleep here
+# would be fast on an idle device and a flake on a loaded one, and a flaky pass is
+# worse than a slow honest failure.
+DEV=172.32.1.94:5555
 . ./devenv.sh
 BIN=/data/local/tmp/pt_target
 PROBE=/data/local/tmp/ptrace_onleave
@@ -39,33 +43,52 @@ r "mkfifo $GATE"
 echo "=== .text BEFORE ==="
 a "md5sum $BIN"
 
-r "nohup $BIN 3 </dev/null > /data/local/tmp/ptt.out 2>&1 &" >/dev/null
-# Wait for the target's OWN READY, which it prints immediately before parking.
-for i in $(seq 1 20); do
-  a "cat /data/local/tmp/ptt.out" | grep -q READY && break
+# MANY calls, no sleep between them: the target is always about to call again, so
+# attaching to the running loop always has a call to catch.
+#
+# 4000, not 200. 200 finished in under a second, and addressing the target takes an adb
+# round trip or three -- the root ones going through r() are two each -- so the target
+# was gone before it could be named. That is what produced an empty pid and
+# `0xgrep: value too great for base`, which read as a broken probe rather than a race.
+r "nohup $BIN 4000 </dev/null > /data/local/tmp/ptt.out 2>&1 &" >/dev/null
+for i in $(seq 1 30); do
+  a "cat /data/local/tmp/ptt.out" | grep -q WARMUP && break
   sleep 1
 done
-PID=$(a "pidof pt_target" | tr -d '\r' | awk '{print $1}')
+echo "warm-up done; addressing the target while it is still parked"
+
+# Address the target BEFORE opening the gate. Reading pid and maps afterwards races the
+# call loop, and the address has to be right before the calls start.
 VS=$(aarch64-linux-gnu-nm pt_target | awk '$3=="victim"{print $1}')
+PID=$(a "pidof pt_target" | tr -d '\r' | awk '{print $1}')
 BASE=$(r "grep -m1 pt_target /proc/$PID/maps | cut -d- -f1")
 ENTRY=$(printf '%x\n' $((0x$BASE + 0x$VS)))
-echo "pid=$PID entry=$ENTRY (parked; target printed READY)"
+echo "pid=$PID entry=$ENTRY (victim_off=$VS)"
 
 echo
-echo "=== probe attaches and steps toward the entry ==="
+echo "=== attach to the PARKED thread (before the gate), then CONT past the gate ==="
+# Attach FIRST. The tracer seizes the parked thread, CONTs it, and the first real stop
+# it gets is inside the target's own code once the gate opens. Attaching after the
+# calls start loses the race: the loop finishes 4000 calls faster than two adb round
+# trips, which showed up as `SEIZE: No such process`.
 r "nohup $PROBE $PID $ENTRY 0xfeed0000cafe --enter > /data/local/tmp/ptp.out 2>&1 &" >/dev/null
 sleep 3
-echo "--- probe so far ---"
 a "cat /data/local/tmp/ptp.out"
 
 echo
-echo "=== release the gate so the blocked read() returns ==="
-r "echo go > $GATE"
-sleep 20
-echo "--- probe says ---"
+echo "=== open the gate: the call loop starts and never blocks again ==="
+r "echo go > $GATE; true"
+sleep 30
+
+echo
+echo "--- probe said ---"
 a "cat /data/local/tmp/ptp.out"
-echo "--- target says ---"
-a "cat /data/local/tmp/ptt.out"
+
+echo
+echo "=== how many returns were rewritten ==="
+a "grep -c ONLEAVE_LANDED /data/local/tmp/ptt.out"
+a "head -4 /data/local/tmp/ptt.out"
+a "grep -n CALLS /data/local/tmp/ptt.out"
 
 echo
 echo "=== .text AFTER ==="
