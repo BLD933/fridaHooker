@@ -13,6 +13,7 @@ import re
 from dataclasses import dataclass, field
 
 from .device import Device
+from .parse import ParseError, require
 from .regions import looks_like_text
 from .types import ArgSpec
 
@@ -443,13 +444,17 @@ class Sample:
 
     __slots__ = ("addr", "tid", "regs", "samples", "elapsed", "every",
                  "traps_total", "rate", "distinct", "mins", "maxs",
-                 "bounded", "raw", "slot_order")
+                 "bounded", "raw", "slot_order", "no_samples")
 
     def __init__(self, **kw):
         for k in self.__slots__:
             setattr(self, k, kw.get(k))
 
     def __repr__(self):
+        # A run that collected nothing is NAMED, because "<Sample 0>" is exactly what a
+        # broken probe used to render as -- same text, opposite meaning.
+        if self.no_samples:
+            return f"<Sample NO SAMPLES in {self.elapsed:g}s>"
         return (f"<Sample {self.samples} samples, {self.traps_total} traps, "
                 f"{self.rate:.1f}/s>" if self.rate else f"<Sample {self.samples}>")
 
@@ -522,10 +527,47 @@ class Watch:
         s.slot_order = []
         s.distinct, s.mins, s.maxs, s.bounded = {}, {}, {}, {}
 
-        m = re.search(r"samples=(\d+)\s+elapsed=([\d.]+)s\s+every=(\d+)", out)
-        if m:
-            s.samples, s.elapsed, s.every = int(m.group(1)), float(m.group(2)), \
-                int(m.group(3))
+        # rdsample prints EXACTLY ONE of two terminal lines (rdsample.c:339, :348), and
+        # which one it is tells you what happened:
+        #
+        #   "samples=%d elapsed=%.2fs every=%d"    the ring produced samples
+        #   "NO SAMPLES -- the breakpoint did not fire in %d seconds"   it did not
+        #
+        # Both are complete answers. Neither is "the probe broke", so neither is allowed
+        # to fall through to a default -- which is precisely what the `if m:` form did.
+        # Every field below is a __slots__ default of 0, so a probe that never printed
+        # either line came back as samples=0, elapsed=0.0, rate=0.0: a real measurement
+        # of silence, from a probe that had said nothing at all. `__repr__` renders that
+        # as "<Sample 0>" because rate is falsy, which is indistinguishable from the
+        # genuine empty distribution.
+        #
+        # So the marker is required, and both branches are parsed rather than assumed.
+        if "NO SAMPLES" in out:
+            m = re.search(r"NO SAMPLES -- the breakpoint did not fire in (\d+) seconds",
+                          out)
+            if not m:
+                raise ParseError("rdsample", out,
+                                 expected="'NO SAMPLES -- the breakpoint did not fire "
+                                          "in <n> seconds'",
+                                 got=f"'NO SAMPLES' present but not in that grammar "
+                                     f"(near: {out[:120]!r})")
+            # The window is real information and is kept: "did not fire in 12 seconds" and
+            # "did not fire in 2 seconds" are different findings about a hot loop.
+            s.samples, s.elapsed, s.every = 0, float(m.group(1)), 0
+            s.no_samples = True
+        else:
+            m = re.search(r"samples=(\d+)\s+elapsed=([\d.]+)s\s+every=(\d+)", out)
+            if not m:
+                raise ParseError("rdsample", out,
+                                 expected="'samples=<n> elapsed=<n>s every=<n>' or "
+                                          "'NO SAMPLES -- the breakpoint did not fire in "
+                                          "<n> seconds'",
+                                 got="neither terminal line is present, so the run did "
+                                     "not finish")
+            s.samples, s.elapsed, s.every = (int(m.group(1)), float(m.group(2)),
+                                             int(m.group(3)))
+            s.no_samples = False
+
         m = re.search(r"traps_total=(\d+)", out)
         if m:
             s.traps_total = int(m.group(1))
@@ -610,13 +652,17 @@ class Watch:
             res.mapped = None
         return res
 
-    def _parse(self, out: str, tid, addr: int) -> WatchResult:
+    def _parse(self, out: str, tid, addr: int, require_summary: bool = True) -> WatchResult:
         """Turn raw tool output into a WatchResult.
 
         One parser for rdwatch, rdwatchd and rdbt rather than three. The register
         parsing here has been wrong twice -- once when the banner's `addr=` was mistaken
         for a sample field, once when `ip` was discarded outright -- and a second copy
         of it is a third chance at the same bug.
+
+        `require_summary` is False only for a re-parse of output that was ALREADY gated
+        by an outer call, or for a block extracted from a multi-site run whose summary
+        belongs to a different site. Everywhere else it stays on.
         """
         res = WatchResult(addr=addr, tid=str(tid), raw=out)
 
@@ -625,11 +671,48 @@ class Watch:
                 res.slot_order = line.split(":", 1)[1].split()
                 break
 
-        if "traps=" in out:
-            try:
-                res.traps = int(out.split("traps=")[1].split()[0])
-            except (IndexError, ValueError):
-                res.traps = -1
+        # THE COMPLETION MARKER, REQUIRED. rdwatch, rdwatchd, rdbt and rdmulti all print
+        # `traps=<n> shown=<n>` as their last stdout line, and only after the collection
+        # window has closed. Its absence means the tool never got there.
+        #
+        # The alternative this replaces was `if "traps=" in out: ... else traps = 0`, and
+        # that `else` is the single most expensive line in this file. It made all of the
+        # following into "zero hits occurred":
+        #
+        #   * `timeout` killed the probe mid-window (the tool is still waiting on its
+        #     ring, so the summary is never reached);
+        #   * the site was refused and the refusal went to stderr;
+        #   * the binary was the wrong architecture and never ran;
+        #   * the thread exited and the tool took an early path.
+        #
+        # Each of those is a fact about the harness. Each was read as a fact about the
+        # target's code, which is the defect this project has paid for most often -- most
+        # expensively when it reported a whole 66MB engine as never executing.
+        #
+        # A clean run that found nothing still prints `traps=0`, so the finding this
+        # function exists to report survives intact.
+        #
+        # A site refused before the ring existed (rdmulti prints `not armed` and NO
+        # summary for it) is a real, distinguishable outcome, not a parse failure: the
+        # caller gets armed=False and traps left at -1 rather than an exception, because
+        # "this site had no comparator" is a finding about the pool, not about the output.
+        if require_summary:
+            if not re.search(r"\btraps=(\d+)\s+shown=", out):
+                # Distinguish "refused, so never armed" from "ran and printed nothing".
+                # Only the former is a legitimate absence of a summary line.
+                if re.search(r"^\s*not armed\s*$", out, re.M):
+                    res.traps = -1
+                    res.armed = False
+                    return res
+                raise ParseError(
+                    "rdwatch/rdwatchd/rdbt/rdmulti", out,
+                    expected="'traps=<n> shown=<n>' as the terminal summary line, or "
+                             "'not armed' for a site the device refused",
+                    got=f"no terminal summary line; the run did not finish "
+                        f"({'traps=' in out and 'traps= is present but malformed' or 'no traps= at all'})")
+        m = re.search(r"\btraps=(\d+)\s+shown=", out)
+        if m:
+            res.traps = int(m.group(1))
 
         # lost= / lapped= are how the device says its sample set is INCOMPLETE.
         #
@@ -639,24 +722,32 @@ class Watch:
         # one that saw a quiet target. That makes `traps` a lower bound rather than a
         # count, and a caller that reads traps without this has no way to know.
         #
-        # Defaults are 0, not None, and that is the point: 0 means "nothing was lost",
-        # which is the ordinary case and needs no interpretation. A device that does
-        # not report the field at all also reads 0, which is a small lie in the
-        # other direction -- an older binary, not a lossy one. `reports_losses`
-        # distinguishes them, and `complete` is the one a caller should branch on.
+        # WHICH TOOLS REPORT THEM, and the absence is now an error rather than a zero:
+        # rdwatch, rdbt and rdmulti print `lost=` and `lapped=` on their summary line.
+        # rdwatchd does NOT -- its summary is `traps=%d shown=%d head=%llu tail=%llu`
+        # with no loss fields at all, so a watchpoint run cannot be lossy and cannot be
+        # incomplete in the ring sense.
+        #
+        # So the default to 0 has to be scoped to the tool that can actually report it.
+        # Reading a missing `lost=` as 0 for an execute probe would be claiming the
+        # sample set was complete when the tool was never asked -- and the caller, who
+        # branches on `complete`, has no way to see the difference.
+        #
+        # The presence of the marker already tells us which tool this is, and the marker
+        # is now required above, so this is a fact about the format rather than a guess.
+        reports_loss = "lapped=" in out
         res.lost = 0
         res.lapped = 0
-        res.reports_losses = False
-        if "lost=" in out:
+        res.reports_losses = reports_loss
+        if reports_loss:
             m = re.search(r"\blost=(\d+)", out)
-            if m:
-                res.lost = int(m.group(1))
-                res.reports_losses = True
-        if "lapped=" in out:
-            m = re.search(r"\blapped=(\d+)", out)
-            if m:
-                res.lapped = int(m.group(1))
-                res.reports_losses = True
+            if not m:
+                raise ParseError(
+                    "rdwatch/rdbt/rdmulti", out,
+                    expected="'lost=<n>' alongside 'lapped=' on the summary line",
+                    got="the summary reports 'lapped=' but has no 'lost='")
+            res.lost = int(m.group(1))
+            res.lapped = int(re.search(r"\blapped=(\d+)", out).group(1))
 
         for line in out.splitlines():
             if "ip=" not in line:
@@ -804,6 +895,26 @@ class Watch:
             f"timeout {secs + 5} {RDMULTI} {tid} {len(addrs)} {addrs_x} "
             f"{mask_for(regs):#x} {secs} {n_want} {depth} 2>&1", timeout=secs + 25)
 
+        # The run as a whole must have reached its summary. `_parse_multi` gates each
+        # BLOCK, but a `timeout`-killed sweep still prints every per-site header it
+        # managed before the cut -- so without this, a run that died after site 2 of 6
+        # comes back with two real results and four entries holding the refusal or no
+        # data at all, which is the same silence this is meant to remove. rdmulti prints
+        # its summary inside every armed site's block, so one is enough.
+        #
+        # EVERY SITE REFUSED is a complete run that legitimately has no summary anywhere:
+        # rdmulti prints `not armed` and skips the block body for each one, so the output
+        # is all headers and refusals. That is a real finding -- no comparator was
+        # available -- and it is what _parse_multi's per-site path is for. Only a run with
+        # NEITHER a summary NOR a refusal is a run that died.
+        every_site_refused = (len(re.findall(r"^\s*not armed\s*$", out, re.M))
+                              >= len(addrs))
+        if not re.search(r"\btraps=(\d+)\s+shown=", out) and not every_site_refused:
+            raise ParseError("rdmulti", out,
+                             expected="'traps=<n> shown=<n>' in at least one site block, "
+                                      "or 'not armed' for every site",
+                             got="the multi-site run produced no summary at all, so it "
+                                 "did not finish")
         results = self._parse_multi(out, tid, addrs)
         # Per site, and only for the silent ones. A multi-site run is exactly where this
         # matters most: one address stale after a restart and another genuinely dead
@@ -877,8 +988,16 @@ class Watch:
                 res.armed = False
                 results[want] = res
                 continue
-            res = self._parse("\n".join(body), tid, want)
+            res = self._parse("\n".join(body), tid, want, require_summary=False)
             res.armed = "not armed" not in "\n".join(body).lower()
+            if not res.armed:
+                # A REFUSED site has no trap count at all -- the device never programmed a
+                # comparator, so no count exists to report. traps defaults to 0, which is
+                # the one value that must not survive here: 0 means "armed, and the code
+                # did not run", which is the opposite finding, and `fired` reads it as a
+                # measurement. -1 is what the no-block case above already used for exactly
+                # this, so the two refusals are reported the same way.
+                res.traps = -1
             results[want] = res
 
         return results

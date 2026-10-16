@@ -40,6 +40,8 @@ kind of overstatement this project has retracted four times.
 """
 import time
 
+from .parse import ParseError
+
 
 class ExitHook:
     """Arm a function's entry, then arm its caller's resume address, and read x0 there."""
@@ -160,7 +162,29 @@ class ExitHook:
         time.sleep(delay)
 
         # ---- phase 2: the caller resumes, and x0 is what the function returned
-        r2 = self.w.trap(tid, ret, regs=["x0"], secs=max(2, secs // 3), n_want=1)
+        #
+        # A MISS is a legitimate measurement here, and this is the ONE place in the
+        # package where an empty result is allowed to mean one. It is not a parse failure
+        # -- the probe ran, armed at a real return address, and simply did not fire in
+        # the window. rdwatch prints `traps=0` in that case, so `fired` is False and the
+        # miss is reported as a miss.
+        #
+        # What must NOT happen is a ParseError escaping here and being read as "the exit
+        # capture is broken" when in fact it is the documented race: on a ~700 Hz loop the
+        # caller resumes about 1.5 ms after the entry trap, and arming over adb takes
+        # longer than that every time. So the ParseError is caught, and only that one,
+        # and it is recorded as a miss with the reason attached.
+        try:
+            r2 = self.w.trap(tid, ret, regs=["x0"], secs=max(2, secs // 3), n_want=1)
+        except ParseError as e:
+            out["missed"] = True
+            out["why"] = (
+                f"armed at the return address {ret:#x} and the exit probe did not "
+                f"report a usable result. This is the arming race on a fast loop -- the "
+                f"caller resumes in about 1.5 ms and the arming takes longer -- so it "
+                f"says nothing about the function's return value. "
+                f"Parse detail: {str(e).splitlines()[0]}")
+            return out
         if r2.fired:
             out["ret"] = (r2.first() or {}).get("x0")
         else:

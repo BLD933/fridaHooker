@@ -141,11 +141,17 @@ def test_mask_is_arithmetic_not_recalled():
 
 # -------------------------------------------------------- rdwatch parsing
 
+# The summary line is EXACTLY what rdwatch prints: "traps=%llu shown=%d head=%llu
+# tail=%llu lost=%llu lapped=%llu" (rdwatch.c:287). A fixture with a bare `traps=160`
+# never existed on the device -- it was hand-written, and the parser accepted it, so the
+# one line that proves the run FINISHED was the one line never exercised. Both fields
+# and the loss counters are load-bearing: `traps` alone cannot be told apart from a
+# truncated probe, and `lost=`/`lapped=` are what say the sample set was complete.
 SAMPLE = """tid=21751 addr=0x74ccf2cf50 ring=[0x1000,0x9000) slots=3 (mask=0x4400100)
 slot order: x8 x22 x26
   ip=0x74ccf2cf50 x8=0x748ea32880 x22=0x74f25d7068 x26=0x753be1ab30
   ip=0x74ccf2cf50 x8=0x748ea32880 x22=0x74f25d7068 x26=0
-traps=160
+traps=160 shown=2 head=2048 tail=0 lost=0 lapped=0
 """
 
 
@@ -174,10 +180,13 @@ def test_ip_is_not_a_register_but_is_kept_as_the_writer(dev):
 
 # ------------------------------------------------------- data watchpoints
 
+# rdwatchd's summary has NO lost=/lapped= fields at all (rdwatchd.c:259) -- it is a
+# different program with a different footer, and the parser has to tell the two apart
+# rather than default the missing ones to zero.
 WATCH_SAMPLE = """tid=17633 addr=0x6426b50b68 len=8 mode=w ring=[0x1000,0x9000) slots=1 (mask=0x1)
 slot order: x0
   ip=0x6426b4e8b0 mem=0x2 x0=0x30000200000009
-traps=3
+traps=3 shown=1 head=64 tail=0
 """
 
 
@@ -2037,16 +2046,45 @@ def test_exit_capture_walks_then_arms_the_return_address():
     assert len(r["frames"]) == 2
 
 
+# What a MISSED exit actually looks like on the device: rdwatch ran, armed at a real
+# return address, and the site never executed in the window -- so it prints a COMPLETE
+# summary with traps=0. There is no such thing as an empty output for "it did not fire",
+# and this fixture was empty, which is why the parser's old default-to-zero was
+# invisible here: the test asserted the right conclusion about the wrong bytes.
+OUT_EXIT_MISSED = """tid=7443 addr=0x7f0000000700 ring=[0x1000,0x9000) slots=1 (mask=0x1)
+slot order: x0
+traps=0 shown=0 head=0 tail=0 lost=0 lapped=0
+"""
+
+
 def test_a_missed_exit_is_reported_not_reported_as_zero():
     """The case that matters. `missed` says the caller had already returned,
     which says nothing about the function. Reported as ret=0 it would read as
     'this function returns zero' -- a finding about the game that is not true."""
-    w = _w(OUT_OK)                       # phase 2 never fires
+    w = _w((OUT_OK, OUT_EXIT_MISSED))     # phase 2 ran and found nothing
     r = ExitHook(w).capture(7443, 0x7F0000000500, regs=HOST_REGS, secs=6,
                             delay=0.1, want_exit=False)
     assert r["ret"] is None
     assert r["missed"] is True
     assert "already returned" in r["why"]
+
+
+def test_an_unreadable_exit_probe_is_a_miss_with_a_reason_not_an_exception():
+    """Phase 2 whose output cannot be read is still a miss, and says why.
+
+    Distinct from the case above on purpose. A clean traps=0 is a measurement: the probe
+    ran and the site was quiet. Empty or unparseable output is a HARNESS failure, and
+    the one thing that must not happen is it propagating as an exception the caller
+    mistakes for "the exit hook is broken". It is reported as a miss carrying the parse
+    detail, because a miss is the honest reading either way and the detail is what says
+    which of the two happened.
+    """
+    w = _w((OUT_OK, "not executable: 64-bit ELF file"))   # the wrong-arch failure
+    r = ExitHook(w).capture(7443, 0x7F0000000500, regs=HOST_REGS, secs=6,
+                            delay=0.1, want_exit=False)
+    assert r["ret"] is None
+    assert r["missed"] is True
+    assert "Parse detail" in r["why"], r["why"]
 
 
 
@@ -2566,10 +2604,39 @@ def test_tid_scan_skips_error_lines_without_failing(scan_dev, dev):
     assert 100 not in got and 200 in got
 
 
-def test_tid_scan_with_nothing_armed_returns_empty(scan_dev, dev):
-    """Empty means the scan could not run. It is NOT the same as "no thread hit"."""
+def test_tid_scan_with_nothing_armed_is_named_rather_than_returned_empty(scan_dev, dev):
+    """REWRITTEN. This asserted `== {}`, which was wrong in a way that mattered.
+
+    The docstring's own reasoning was right -- "empty means the scan could not run, it is
+    NOT the same as no thread hit" -- and the assertion contradicted it anyway. An empty
+    dict is what "no thread reaches this address" looks like, so returning it for a scan
+    where the breakpoint was REFUSED states the opposite of what happened. The scan
+    could not run, and the refusal says why.
+
+    The two are now different return paths: {} is only ever a scan that ran and armed,
+    and a refusal raises with the device's own errno text.
+    """
+    from hooker.parse import ParseError
     dev.sh_out = "TID 100 ERROR Permission denied\n=== done 0 of 1 armed ===\n"
-    assert scan_dev.tid_scan(1234, 0xABC, tids=[100], secs=4) == {}
+    try:
+        got = scan_dev.tid_scan(1234, 0xABC, tids=[100], secs=4)
+        raise AssertionError(f"a scan that armed nothing returned {got!r}; that reads "
+                             f"as 'no thread runs this code'")
+    except ParseError as e:
+        assert "Permission denied" in str(e)
+
+
+def test_an_empty_tidscan_result_still_means_armed_and_quiet(scan_dev, dev):
+    """The other half: a scan that ARMED and found nothing is a real answer, and stays one.
+
+    This is what {} now means, exclusively -- so it must remain reachable, or the fix
+    above would just be a tool that refuses to report.
+    """
+    dev.sh_out = ("TID 100 HITS 0\nTID 200 HITS 0\n"
+                  "=== done 2 of 2 armed ===\n")
+    got = scan_dev.tid_scan(1234, 0xABC, tids=[100, 200], secs=4)
+    assert got == {100: 0, 200: 0}
+    assert scan_dev.threads_reaching(1234, 0xABC, secs=4) == []
 
 
 def test_tid_scan_with_no_threads_never_reaches_the_device(scan_dev, dev):
@@ -2588,7 +2655,12 @@ def test_threads_reaching_returns_only_live_tids_most_active_first(scan_dev, dev
 
 
 def test_threads_reaching_orders_by_count_not_by_list_order(scan_dev, dev):
-    dev.sh_out = ("TID 11 HITS 3\nTID 22 HITS 900\nTID 33 HITS 40\n")
+    # The footer is REQUIRED now, and this fixture is where that shows. Without it a
+    # scan killed by `timeout` mid-sweep looks identical to a complete one that simply
+    # found hits in fewer threads -- which is how a scan that died after thread 3 of 290
+    # becomes a claim about the other 287. tidscan prints it last (tidscan.c:160).
+    dev.sh_out = ("TID 11 HITS 3\nTID 22 HITS 900\nTID 33 HITS 40\n"
+                  "=== done 3 of 3 armed ===\n")
     assert scan_dev.threads_reaching(1234, 0xABC, secs=8) == [22, 33, 11]
 
 
@@ -2833,10 +2905,43 @@ def test_permission_filter_separates_code_from_guard_pages(maps_dev, dev):
     assert maps_dev.is_mapped(1234, code, need="x") is True
 
 
-def test_is_mapped_is_false_when_the_process_is_gone(maps_dev, dev):
-    """An empty read means no mapping table, which is not evidence the address is live."""
+def test_is_mapped_refuses_to_answer_when_there_is_no_mapping_table(maps_dev, dev):
+    """Empty output is NOT "not mapped". This test asserted the opposite for months.
+
+    The old contract returned False, and the docstring even said "False also covers the
+    process being gone, which is the honest answer". It is not. False is a claim about
+    an address space -- "this address is in no mapping" -- and returning it without
+    having read a single line of /proc/<pid>/maps is a claim made from nothing.
+
+    Three different things produce an empty read: the process is gone, /proc was
+    unreadable (permission denied without su), or the pid was recycled mid-command.
+    Only the first is a fact about the target, and it is a fact about the PROCESS, not
+    about the address. Collapsing them means a stale check during a restart reports "your
+    address is unmapped" and points at a fix -- rebase -- for what is actually a dead
+    process.
+    """
+    from hooker.parse import ParseError
     dev.sh_out = ""
-    assert maps_dev.is_mapped(1234, 0x1000, need="x") is False
+    try:
+        got = maps_dev.is_mapped(1234, 0x1000, need="x")
+    except ParseError as e:
+        assert "/proc/1234/maps" in str(e)
+        assert "no output at all" in str(e)
+        return
+    raise AssertionError(f"is_mapped returned {got!r} for an unreadable map; expected "
+                         f"a ParseError -- False here is an unearned claim about an "
+                         f"address space that was never read.")
+
+
+def test_is_mapped_or_gone_is_the_explicit_opt_out(maps_dev, dev):
+    """The caller that genuinely wants gone-means-unmapped asks for it BY NAME."""
+    dev.sh_out = ""
+    assert maps_dev.is_mapped_or_gone(1234, 0x1000, need="x") is False
+    # ...and it still answers normally when the map IS there, so it is not just a
+    # wrapper that swallows everything.
+    dev.sh_out = ("02000000-02100000 r-xp 00000000 00:00 0\n"
+                  "03000000-03100000 rw-p 00000000 00:00 0\n")
+    assert maps_dev.is_mapped_or_gone(1234, 0x02000010, need="x") is True
 
 
 def test_is_mapped_survives_a_malformed_row(maps_dev, dev):
@@ -3715,7 +3820,13 @@ def test_an_over_long_ret_is_not_parsed_as_a_frame():
 def test_valid_answers_rather_than_raising_on_a_wide_value():
     """Directly, with no regex involved: a rejected-frame entry can hold anything."""
     from hooker import Watch
-    r = Watch(FakeDevice()).trap(1, 0x500, regs=["x0"], secs=2)
+    d = FakeDevice()
+    # A real summary line, because the parser now REQUIRES one: this test is about
+    # valid()'s handling of a wide value, and it has no business depending on the
+    # trap count. The default FakeDevice returns "", which is no longer a legal rdwatch
+    # output -- it is a probe that never reported -- and valid() is never reached.
+    d.sh_out = "tid=1 addr=0x500 slots=1 (mask=0x1)\ntraps=1 shown=0 head=64 tail=0\n"
+    r = Watch(d).trap(1, 0x500, regs=["x0"], secs=2)
     r.rejected = [(0x7F0000000100, (1 << 200) + 7, "synthetic")]
     bad = r.valid()
     assert isinstance(bad, list)
@@ -4370,3 +4481,200 @@ def test_a_refusal_naming_the_wait_says_both_causes():
         "and the message must name the parameter that fixes a too-short wait"
     assert "genuinely not being called" in src, \
         "and the OTHER cause, so neither is presented as the answer"
+
+
+# ===========================================================================
+# THE INVARIANT: a failed parse and a measurement of zero are different things.
+#
+# Each test here fails if the default-to-zero behaviour is put back. They are the
+# reason this section exists: the suite was green for months while `traps` defaulted
+# to 0 on unparseable output, and no test could tell the difference because no test
+# ever fed the parser something the device cannot print.
+#
+# The fixtures are the real grammars, read off the C sources rather than invented --
+# rdwatch.c:287, rdsample.c:339/:348, tidscan.c:160, probesites.sh:26.
+# ===========================================================================
+
+def test_a_probe_that_never_reported_is_not_zero_traps():
+    """The core rule. Empty output is not a measurement of silence."""
+    from hooker import Watch
+    from hooker.parse import ParseError
+    d = FakeDevice()
+    d.sh_out = ""            # timeout killed it, or the binary never ran
+    try:
+        r = Watch(d).trap(1, 0x500, secs=2)
+    except ParseError as e:
+        assert "does not match the grammar" in str(e)
+        assert "not a statement about the target" in str(e).lower()
+        return
+    raise AssertionError(f"an unreadable probe reported traps={r.traps}; that is a "
+                         f"claim about the target's code made from no output.")
+
+
+def test_a_clean_zero_is_still_reported_as_zero():
+    """The other half, and the one that must not regress.
+
+    Raising on everything would satisfy the rule above by refusing to work. A probe that
+    ran, found the site quiet, and said so with a complete summary is the most ordinary
+    finding this package produces, and it has to survive the gate untouched.
+    """
+    from hooker import Watch
+    d = FakeDevice()
+    d.sh_out = ("tid=1 addr=0x500 ring=[0x1000,0x9000) slots=1 (mask=0x1)\n"
+                "slot order: x0\n"
+                "traps=0 shown=0 head=0 tail=0 lost=0 lapped=0\n")
+    r = Watch(d).trap(1, 0x500, regs=["x0"], secs=2)
+    assert r.traps == 0
+    assert r.fired is False
+
+
+def test_a_timeout_killed_probe_carries_its_own_text_into_the_error():
+    """The raw output travels with the error, because it is the only diagnostic.
+
+    'not executable: 64-bit ELF file' in here is the difference between an x86 build and
+    a kernel problem, and an error that dropped the text would collapse those two into
+    the same message.
+    """
+    from hooker import Watch
+    from hooker.parse import ParseError
+    d = FakeDevice()
+    d.sh_out = "not executable: 64-bit ELF file"
+    try:
+        Watch(d).trap(1, 0x500, secs=2)
+        raise AssertionError("a wrong-architecture binary must not parse as zero traps")
+    except ParseError as e:
+        assert "not executable: 64-bit ELF file" in str(e)
+        assert e.raw == "not executable: 64-bit ELF file"
+
+
+def test_a_refused_site_is_still_reported_as_unarmed_not_as_a_parse_failure():
+    """rdmulti prints `not armed` and NO summary for a site the device refused.
+
+    That is a real finding about the pool -- no comparator was available -- and it has
+    its own field. It must not become an exception, and it must not become a zero.
+    """
+    from hooker import Watch
+    d = FakeDevice()
+    d.sh_out = ("site 0x5fc51849d0\n"
+                "  not armed\n")
+    results = Watch(d).trap_multi(1, [0x5FC51849D0], secs=2)
+    r = results[0x5FC51849D0]
+    assert r.armed is False
+    assert r.traps == -1, "a refused site has no trap count at all, not a zero one"
+    assert r.fired is False
+
+
+def test_rdsample_reports_its_own_no_samples_line():
+    """rdsample prints one of two terminal lines, and both are complete answers.
+
+    Before, a missing `samples=` left every field at its 0 default and rendered as
+    "<Sample 0>" -- identical to a genuine empty distribution.
+    """
+    from hooker import Watch
+    d = FakeDevice()
+    d.sh_out = ("tid=1 addr=0x500 slots=1 every=1 n=512 secs=12\n"
+                "slot order: x0\n"
+                "samples=0 elapsed=12.00s every=1\n"
+                "traps_total=0\n"
+                "NO SAMPLES -- the breakpoint did not fire in 12 seconds\n")
+    s = Watch(d).sample(1, 0x500, secs=12)
+    assert s.no_samples is True
+    assert s.samples == 0
+    assert s.elapsed == 12.0, "the window is real information and is kept"
+    assert "NO SAMPLES" in repr(s), repr(s)
+
+
+def test_rdsample_that_printed_neither_terminal_line_raises():
+    from hooker import Watch
+    from hooker.parse import ParseError
+    d = FakeDevice()
+    d.sh_out = ("tid=1 addr=0x500 slots=1 every=1 n=512 secs=12\n"
+                "slot order: x0\n")
+    try:
+        Watch(d).sample(1, 0x500, secs=12)
+        raise AssertionError("an rdsample run with no terminal line is a parse failure")
+    except ParseError as e:
+        assert "NO SAMPLES" in str(e), "the message must name what was expected"
+
+
+def test_a_lost_counter_is_scoped_to_the_tool_that_prints_one():
+    """rdwatchd has no lost=/lapped= fields; rdwatch does.
+
+    Defaulting the missing ones to 0 for an execute probe would claim the sample set
+    was complete when the tool was never asked -- and `complete` is what a caller
+    branches on.
+    """
+    from hooker import Watch
+    d = FakeDevice()
+    d.sh_out = ("tid=1 addr=0x500 len=8 mode=w ring=[0x1000,0x9000) slots=1 (mask=0x1)\n"
+                "slot order: x0\n"
+                "  ip=0x500 mem=0x2 x0=0x11\n"
+                "traps=1 shown=1 head=64 tail=0\n")          # no lost=, no lapped=
+    r = Watch(d).trap(1, 0x500, regs=["x0"], secs=2, mode="w", length=8)
+    assert r.reports_losses is False, "rdwatchd cannot report loss, so it must not claim to"
+
+    d2 = FakeDevice()
+    d2.sh_out = ("tid=1 addr=0x500 ring=[0x1000,0x9000) slots=1 (mask=0x1)\n"
+                 "slot order: x0\n"
+                 "  ip=0x500 x0=0x11\n"
+                 "traps=900 shown=8 head=5760 tail=0 lost=880 lapped=0\n")
+    r2 = Watch(d2).trap(1, 0x500, regs=["x0"], secs=2)
+    assert r2.reports_losses is True
+    assert r2.lost == 880
+    assert r2.complete is False, "880 lost samples means traps=900 is a floor, not a count"
+
+
+def test_a_summary_claiming_lapped_but_not_lost_is_refused():
+    """Half a loss report is a broken tool, not a complete one."""
+    from hooker import Watch
+    from hooker.parse import ParseError
+    d = FakeDevice()
+    d.sh_out = ("tid=1 addr=0x500 ring=[0x1000,0x9000) slots=1 (mask=0x1)\n"
+                "slot order: x0\n"
+                "traps=5 shown=1 head=320 tail=0 lapped=0\n")
+    try:
+        Watch(d).trap(1, 0x500, regs=["x0"], secs=2)
+        raise AssertionError("lost= was assumed from the presence of lapped=")
+    except ParseError as e:
+        assert "lost=" in str(e)
+
+
+def test_a_tidscan_killed_mid_sweep_is_not_a_scan_of_every_thread(scan_dev, dev):
+    """The one that would have been read as a claim about ~280 threads.
+
+    A `timeout`-killed scan prints the TID lines it managed and then stops. Without the
+    footer gate that is a dict of the first few threads, and a caller reading it as a
+    complete scan concludes the rest never reach the address.
+    """
+    from hooker.parse import ParseError
+    dev.sh_out = "TID 100 HITS 5\nTID 200 HITS 0\n"      # no === done ===
+    try:
+        scan_dev.tid_scan(1234, 0xABC, tids=[100, 200], secs=4)
+        raise AssertionError("a scan with no footer must not return a result dict")
+    except ParseError as e:
+        assert "tidscan" in str(e)
+
+
+def test_a_tidscan_where_every_thread_was_refused_is_named_not_returned_empty(scan_dev, dev):
+    """An empty dict says 'no thread reaches this address'. That is the opposite."""
+    from hooker.parse import ParseError
+    dev.sh_out = ("TID 100 ERROR Permission denied\n"
+                  "TID 200 ERROR No space left on device\n"
+                  "=== done 0 of 2 armed ===\n")
+    try:
+        got = scan_dev.tid_scan(1234, 0xABC, tids=[100, 200], secs=4)
+        raise AssertionError(f"an all-refused scan returned {got!r}")
+    except ParseError as e:
+        assert "refused" in str(e)
+        assert "No space left on device" in str(e)
+
+
+def test_probesites_that_stopped_early_names_the_sites_it_never_measured(maps_dev, dev):
+    from hooker.parse import ParseError
+    dev.sh_out = ("ADDR 0xAAA TRAPS 4\n"
+                  "=== done ===\n")
+    try:
+        maps_dev.probe(1, [0xAAA, 0xBBB])
+        raise AssertionError("a site with no ADDR line was dropped silently")
+    except ParseError as e:
+        assert "0xbbb" in str(e)

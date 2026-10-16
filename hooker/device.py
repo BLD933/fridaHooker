@@ -14,6 +14,8 @@ import sys
 
 import predict_shot as P
 
+from .parse import ParseError, require
+
 
 class Device:
     """One attached Android device, reachable as root.
@@ -393,11 +395,26 @@ class Device:
         args = " ".join(hex(a) for a in addrs)
         out = self.sh(f"sh /data/local/tmp/probesites.sh {tid} {secs} {args}",
                       timeout=len(addrs) * (secs + 8) + 30)
+        # probesites.sh ends every run with "=== done ===", and the script exits 2 on a
+        # bad tid before printing anything. Without this gate a run that died on the first
+        # site returns {} for every address, and {} is also what a run where nothing fired
+        # returns -- so the caller cannot tell a broken sweep from a quiet one. It is the
+        # same collapse as the trap-count default, one layer down, in a shell script.
+        require("=== done ===", out, "probesites.sh",
+                "a terminal '=== done ===' line, one 'ADDR <addr> TRAPS <n>' per site")
         got = {}
         for line in out.splitlines():
             p = line.split()
             if len(p) == 4 and p[0] == "ADDR":
                 got[int(p[1], 16)] = int(p[3])
+        # Every address asked for must come back. A site the loop skipped has no
+        # ADDR line at all, and dropping the key would leave the caller unable to say
+        # which address was never measured.
+        missing = [a for a in addrs if a not in got]
+        if missing:
+            raise ParseError("probesites.sh", out,
+                             expected=f"an ADDR line for each of {len(addrs)} sites",
+                             got="no ADDR line for " + ", ".join(hex(a) for a in missing))
         return got
 
     def is_mapped(self, pid, addr: int, need: str = "") -> bool:
@@ -423,7 +440,24 @@ class Device:
         """
         maps = self.sh(f"cat /proc/{pid}/maps")
         if not maps:
-            return False
+            # NOT "False". This is the one place in the package where a failed fetch and a
+            # real answer look identical by construction, because the caller is asking a
+            # question about an address space and the answer to "no mapping" is False.
+            #
+            # Empty output here has exactly one cause that is not a finding: the process
+            # is gone, or /proc/<pid>/maps was unreadable (permission denied without su,
+            # a pid recycled mid-command). Every line of this function's own docstring is
+            # about not confusing a stale address with a dead one, and returning False
+            # here quietly inserts a THIRD state -- "could not ask" -- into a function
+            # whose type only has two.
+            #
+            # A live target does not vanish between the launch and the check, so this
+            # raises. The caller that genuinely wants "gone counts as unmapped" asks with
+            # is_mapped_or_gone(), which says so in its name.
+            raise ParseError(
+                f"/proc/{pid}/maps", "",
+                expected="the target's memory map",
+                got="(nothing -- no output at all)")
         # The range is the FIRST FIELD, and it is glued to the permission flags with no
         # space: "788ec8a000-7892f7c000 r-xp ...". Splitting on whitespace and taking
         # field[0] is right, but splitting the range itself must use '-', and splitting
@@ -445,6 +479,19 @@ class Device:
                         return False    # inside a region, but not one with that access
                 return True
         return False
+
+    def is_mapped_or_gone(self, pid, addr: int, need: str = "") -> bool:
+        """is_mapped(), but a vanished process answers False instead of raising.
+
+        For the caller that genuinely wants to treat "the target died" as "not mapped" --
+        a teardown check, a session's last assertion. is_mapped() raises there on purpose,
+        because everywhere else a False would be a claim about an address space that was
+        never read.
+        """
+        try:
+            return self.is_mapped(pid, addr, need)
+        except ParseError:
+            return False
 
     def nearest_mapping(self, pid, addr: int):
         """The mapping whose range is closest to `addr`, as (lo, hi, perms) or None.
@@ -507,12 +554,43 @@ class Device:
         args = " ".join(str(t) for t in tids)
         out = self.sh(f"timeout {secs + 5} /data/local/tmp/tidscan {addr:x} "
                       f"{secs} {args} 2>&1", timeout=secs + 30)
-        got = {}
+        # tidscan's own footer is `=== done <n> of <m> armed ===` (tidscan.c:160). It is
+        # the only evidence the scan completed: a `timeout`-killed scan prints the TID
+        # lines it managed and then stops, which used to come back as a dict containing
+        # only the threads scanned before the cut. A caller reading that as a complete
+        # scan concludes the remaining ~280 threads never reach the address, which is a
+        # conclusion about the whole process drawn from a scan that died early.
+        require("=== done ", out, "tidscan",
+                "a terminal '=== done <n> of <m> armed ===' line")
+        got, errs = {}, {}
         for line in out.splitlines():
             p = line.split()
             # TID <n> HITS <count>   |   TID <n> ERROR <why>
-            if len(p) == 4 and p[0] == "TID" and p[2] == "HITS":
+            #
+            # MATCHED ON THE KEYWORD, NOT ON A TOKEN COUNT. tidscan prints
+            # "TID %d ERROR %s" with strerror() as the reason (tidscan.c:137, :155), and
+            # strerror's length is the whole problem: "Permission denied" is four words
+            # and "No space left on device" is six, so the line is 7 or 9 tokens rather
+            # than a fixed 4. A `len(p) == 4` test therefore NEVER matched an ERROR line,
+            # every refusal was dropped on the floor, and a scan where all ~290 threads
+            # were refused returned {} -- which reads as "this code runs on no thread",
+            # the exact inverse of what happened.
+            #
+            # `p[:3]` is the fixed part of both shapes and the reason is free text.
+            if len(p) >= 4 and p[0] == "TID" and p[2] == "HITS":
                 got[int(p[1])] = int(p[3])
+            elif len(p) >= 3 and p[0] == "TID" and p[2] == "ERROR":
+                errs[int(p[1])] = line
+        # A scan that armed nothing at all is a failure, not a result. Every tid coming
+        # back ERROR means the breakpoint was refused on every thread, which is a fact
+        # about the address or the pool -- and an empty dict reads exactly like "this
+        # thread never runs that code". Named here rather than left to be inferred.
+        if not got and errs:
+            raise ParseError(
+                "tidscan", out,
+                expected="at least one 'TID <n> HITS <count>' line",
+                got=f"every thread was refused: " +
+                    "; ".join(errs[k] for k in list(errs)[:3]))
         return got
 
     def threads_reaching(self, pid, addr: int, secs: int = 8) -> list:
