@@ -4780,3 +4780,73 @@ def test_validate_filter_rejects_a_filter_that_agrees_with_nothing():
 
 
 import pytest   # noqa: E402  -- used by the tests above, imported late on purpose
+
+
+# ===========================================================================
+# EVERY EXPORT CARRIES A VERIFICATION TIER.
+#
+# Invariant 3. "Passes host unit tests" and "verified against a phone" are different
+# claims, and the difference has been the difference between a finding and a
+# non-finding four times in this project -- twice in my own favour, where I reported a
+# feature as working because a mock agreed with it.
+#
+# A table in a docstring is documentation, and documentation drifts. This makes it
+# checkable: a new export that nobody has classified is an unclassified export, and the
+# suite says so by name.
+# ===========================================================================
+
+TIERS = ("DEVICE-VERIFIED against a live multi-threaded target",
+         "DEVICE-VERIFIED against a single-threaded loop",
+         "HOST-UNIT-TESTED ONLY",
+         "NOT VERIFIED AT ANY TIER")
+
+
+def test_the_package_docstring_lists_every_verification_tier():
+    """A tier that is not spelled out cannot be assigned to anything."""
+    import hooker
+    doc = hooker.__doc__ or ""
+    for tier in TIERS:
+        assert tier in doc, f"the verification table has no {tier!r} row"
+
+
+def test_every_export_is_classified_somewhere():
+    """The check that makes the table true rather than decorative.
+
+    Names the unclassified ones. A new export added without a tier fails here, which is
+    the point: the question "which tier is this?" is asked at the moment someone adds the
+    export, while they still know, instead of months later when someone quotes it.
+    """
+    import hooker
+    doc = hooker.__doc__ or ""
+    tier_text = doc[doc.index("WHAT IS VERIFIED WHERE"):]
+    covered = set()
+    for tier in TIERS:
+        i = tier_text.find(tier)
+        later = [tier_text.find(t, i + len(tier)) for t in TIERS
+                 if tier_text.find(t, i + len(tier)) != -1]
+        end = min(later) if later else len(tier_text)
+        # Strip the punctuation a prose list carries. Without this, every name in a
+        # comma-separated row is "Hook," and matches nothing -- which reports all 29
+        # exports as unclassified while the table in front of it names every one.
+        covered |= {w.strip(".,;:()") for w in tier_text[i + len(tier):end].split()}
+    unclassified = [n for n in hooker.__all__ if n not in covered]
+    assert not unclassified, (
+        "these exports carry no verification tier: " + ", ".join(unclassified)
+        + "\nAdd them to the table in hooker/__init__.py. An unclassified export is "
+          "read as a verified one, which is the default this table exists to remove.")
+
+
+def test_the_fpsimd_gap_is_stated_as_a_gap_rather_than_a_claim():
+    """FP/SIMD is the one place this project retracted a claim.
+
+    The hooker package does not expose a float read. Saying so in the table means the
+    absence is documented; leaving it out means the next reader infers from the KPM
+    wording that a float is impossible, which is false -- ptrace's NT_PRFPREG carries one
+    (528 bytes, measured on this device).
+    """
+    import hooker
+    doc = hooker.__doc__ or ""
+    assert "NOT VERIFIED AT ANY TIER" in doc
+    assert "FP/SIMD" in doc or "float" in doc.lower()
+    assert "NT_PRFPREG" in doc, ("the retraction must name what IS reachable, or it "
+                                "reads as 'nothing is' -- which was the false claim.")

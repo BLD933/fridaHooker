@@ -31,6 +31,51 @@ To measure something honestly:
 
 The primitives wrap predict_shot.py and four device-side tools; they are not
 reimplemented here.
+
+
+WHAT IS VERIFIED WHERE
+======================
+
+Three tiers, and they are not interchangeable. A green unit suite proves the logic is
+self-consistent; it does not prove the logic is right about a phone. Everything below was
+run on a Samsung SM-A037G, kernel 4.19.191, and the tier is stated because the
+difference between "unit-tested" and "device-verified" has been the difference between a
+finding and a non-finding four times in this project.
+
+  DEVICE-VERIFIED against a live multi-threaded target (pt_spin)
+    Hook, Device, Memory, Watch, WatchResult, Gate, Method, Observation, Kpm,
+    StaleAddressError.
+    perf_event_open execute+data breakpoints read-only; the 6-slot pool; trap counts;
+    register capture by mask; x29 frame walks; hold_byte gating a live field; the KPM
+    write paths (write_reg, write_ret, spoof, skip) with the module loaded under the
+    correct superkey. PtraceLeave's .text-free write: mapped r-xp hashed byte-identical
+    on both sides, the target alive afterwards, the write landing on ONE call.
+
+  DEVICE-VERIFIED against a single-threaded loop (btshape, pt_spin)
+    Interceptor, Invocation, PtraceLeave, PtraceLeaveError.
+    Same probes, no thread contention and no packing. Everything in the row above was
+    true here first, and Interceptor's per-call shape was only exercised here.
+
+  HOST-UNIT-TESTED ONLY -- never run against a phone
+    SymbolTable, ModuleMap, RegionMap, mask_for, Violation, KpmError, capture_live,
+    replay, replay_multi, save_capture, load_capture, Resolver, LibSymbols, resolver.
+    The last four DID read a real mapped libc off the device (4168 symbols from the
+    game's own symtab), but only the lookup path -- no hook was ever built from a symbol
+    they resolved. RegionMap and ModuleMap classification edges are fixtures.
+
+  NOT VERIFIED AT ANY TIER
+    Reading FP/SIMD registers through the KPM. `struct pt_regs` has no d0/s0, so the
+    kernel-exception route cannot carry one -- but ptrace's NT_PRFPREG can (528 bytes,
+    measured). The hooker package does not yet expose the ptrace float read, so this is
+    a gap, not a claim.
+
+TWO THINGS THAT ARE MEASURED, NOT ASSUMED, and are load-bearing elsewhere in this repo:
+
+  NT_ARM_HW_BREAK returns ENOSPC on this device, and a valid address gives ENOSPC while
+  address 1 gives EINVAL -- so the kernel validates the address before consulting slots,
+  and the execute-breakpoint pool for ptrace is EMPTY, not contended. That is why
+  PtraceLeave single-steps NT_PRSTATUS instead.
+  ID_AA64DFR0_EL1.BRPs reads 6 on this device, which is where POOL_SIZE comes from.
 """
 from .device import Device
 from .gate import Gate
