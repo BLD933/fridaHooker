@@ -4952,3 +4952,35 @@ def test_a_bug_in_is_mapped_propagates_instead_of_reading_as_unknown():
     except AttributeError:
         return                      # propagated: the tool is broken and says so
     raise AssertionError("a real bug in is_mapped was reported as 'unknown'")
+
+
+def test_an_unreadable_ghidra_export_is_reported_not_silently_empty():
+    """`_ghidra_note` was assigned and never read.
+
+    So a Resolver whose corroboration source failed to load looked exactly like one
+    whose table simply did not contain the symbol -- both answer source=unresolved, and
+    the difference is the difference between "the engine has no such name" and "the file
+    I was going to check it against was never readable".
+    """
+    from hooker.resolver import Resolver
+    r = Resolver().load_ghidra("/definitely/not/here/symbols.json")
+    assert r.ghidra == {}
+    note = r.notes()
+    assert note, "an empty table from a failed load must say why"
+    assert "/definitely/not/here/symbols.json" in note
+
+
+def test_a_ghidra_export_that_loaded_leaves_no_note():
+    """...and the other half: a clean load says nothing, so notes() is not noise."""
+    import json as _json
+    import tempfile as _tf
+    import os as _os
+    with _tf.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+        _json.dump({"symbols": {"0x3a94dd4": "IntegrateBall"}}, f)
+        path = f.name
+    try:
+        r = Resolver().load_ghidra(path)
+        assert r.notes() == ""
+        assert r.ghidra[0x3A94DD4] == "IntegrateBall"
+    finally:
+        _os.unlink(path)

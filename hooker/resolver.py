@@ -229,6 +229,12 @@ class Resolver:
         0x3A94DD4 and the export writes 0x3a94dd4, and a string-keyed lookup reports all
         twelve curated entries as missing. That was a real bug and the symptom was a
         confident "0 of 12 corroborated".
+
+        An unreadable file leaves the table EMPTY and records why in `_ghidra_note`, which
+        `notes()` now returns. That field was previously written and never read, so a
+        caller whose corroboration source had failed to load saw only a resolve() that
+        quietly stopped corroborating -- indistinguishable from a symbol that simply is
+        not in the table.
         """
         try:
             with open(path) as f:
@@ -238,6 +244,16 @@ class Resolver:
             self.ghidra = {}
             self._ghidra_note = f"could not read {path}: {e}"
         return self
+
+    def notes(self) -> str:
+        """Why a corroboration source is empty, or '' when everything loaded.
+
+        A resolve() that reports source=unresolved is a legitimate answer. A resolve()
+        that reports source=unresolved BECAUSE the table that would have named it never
+        loaded is a different fact, and it used to be invisible: `_ghidra_note` was
+        assigned and never read anywhere in the package.
+        """
+        return getattr(self, "_ghidra_note", "")
 
     def set_device(self, device):
         self.device = device

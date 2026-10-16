@@ -57,11 +57,19 @@ class Gate:
         return self
 
     def is_held(self) -> bool:
-        """Still held? Cheap, and worth checking between phases."""
-        try:
-            return self.hook.memory.read_byte(self.addr) == self.value
-        except Exception:
-            return False
+        """Still held? Cheap, and worth checking between phases.
+
+        NO `except Exception: return False`. That branch made a CRASH and a DROPPED GATE
+        the same answer, and this method's job is to be the check that tells them apart.
+        A read that fails raises; the caller sees why. A read that succeeds and finds the
+        old value back says the gate dropped, which is a completely different problem
+        with a completely different fix.
+
+        The one exception swallowed is a read of an UNMAPPED address, because
+        Memory.read_byte returns None for that and `None == self.value` is already False
+        -- so it needs no branch and cannot be mistaken for a measurement.
+        """
+        return self.hook.memory.read_byte(self.addr) == self.value
 
     def require(self) -> None:
         """Raise unless still held. For use before a measurement.
@@ -81,6 +89,16 @@ class Gate:
             if self._saved is not None:
                 self.hook.memory.device.write_mem(self.hook.pid, self.addr, self._saved)
         except Exception:
+            # CORRECT, and the counterpart to the one removed from is_held().
+            #
+            # A restore that raises is a restore that gets interrupted, and interrupting
+            # it is how a live game is left holding a byte it did not ask for. The gate
+            # is the last thing standing between a failed experiment and a mutated
+            # target, so this path is allowed to fail silently and nowhere else is.
+            #
+            # The asymmetry is the point: is_held() exists to answer a question and a
+            # wrong answer there misleads; __exit__ exists to put the world back and a
+            # raised error there prevents that. Same exception, opposite requirement.
             pass
         self.held = False
         return False        # never swallow the exception that caused this

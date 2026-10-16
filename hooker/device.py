@@ -366,6 +366,12 @@ class Device:
             try:
                 self.sh("pkill -9 -f holdbyte")
             except Exception:
+                # CORRECT, same asymmetry as Gate.__exit__: this runs at atexit and from
+                # a signal handler, where raising does not get a second chance. Killing
+                # the holder is best-effort by construction -- the device-side SIGALRM is
+                # the real backstop -- and an exception here would only replace "the
+                # cleanup failed" with "the cleanup failed and the interpreter was
+                # mid-shutdown".
                 pass
 
         atexit.register(_cleanup)
