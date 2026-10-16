@@ -103,18 +103,37 @@ int main(void) {
      * really is syscall-free on the path that matters; in the unhooked run the poller
      * costs a couple of syscalls per pass and keeps the run finite.
      *
-     * The check is a compare, not a syscall, so the hooked path is the tight one. */
+     * The check is a compare, not a syscall, so the hooked path is the tight one.
+     *
+     * AND A MISS DOES NOT END THE PROCESS, which it used to, and that was a bug in the
+     * TEST rather than in the target. A run that ends is a run whose after-checks cannot
+     * run: the process is gone and /proc/PID/mem is unreadable, so
+     *
+     *     mapped r-xp AFTER: cannot open /proc/21810/mem: No such file or directory
+     *
+     * is what a finished target produces, and a MISSED HOOK gets reported as a DEAD
+     * PROCESS. So a miss prints, says so, and KEEPS SPINNING for the rest of the cap --
+     * long enough for the caller to read its own evidence afterwards. Only the stop file
+     * ends it, and that is the harness's decision. */
     for (i = 0; i < SPIN_CAP; i++) {
         got = victim(0x1000 + (unsigned long long)i);
         if (got == SENTINEL) {
             landed = i;
             break;
         }
+        /* Reported ONCE, then quiet: printing every pass would be a syscall in the loop
+         * and would put every tracer stop in bionic, which is the state this device
+         * cannot be stepped out of. */
         if ((i & 0xffff) == 0xffff) {
-            int fd = open("/data/local/tmp/pt_stop", O_RDONLY);
+            int fd;
+            if (i == 0xffff) {
+                printf("ONLEAVE_MISSED at call %ld (still spinning)\n", i);
+                fflush(stdout);
+            }
+            fd = open("/data/local/tmp/pt_stop", O_RDONLY);
             if (fd >= 0) {
                 close(fd);
-                printf("STOP_FILE at call %ld (never landed)\n", i);
+                printf("STOP_FILE at call %ld\n", i);
                 fflush(stdout);
                 return 1;
             }
@@ -124,9 +143,10 @@ int main(void) {
     if (landed >= 0) {
         printf("ONLEAVE_LANDED at call %ld: the CALLER received %#llx\n",
                landed, (unsigned long long)SENTINEL);
-    } else {
-        printf("ONLEAVE_MISSED: spun out without the sentinel\n");
+        fflush(stdout);
+        return 0;
     }
+    printf("ONLEAVE_MISSED: spun out without the sentinel\n");
     fflush(stdout);
-    return landed >= 0 ? 0 : 1;
+    return 1;
 }

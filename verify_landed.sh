@@ -17,7 +17,7 @@
 # and 8.3M stops at one bionic address, in separate runs), while a running thread reaches
 # the target in fourteen single-steps (pt_reach.c). So the target reports its own pid and
 # addresses, sleeps briefly, and then spins on calls until the hook lands.
-DEV=172.32.1.94:5555
+DEV=R9YRB07CKZH
 . ./devenv.sh
 BIN=/data/local/tmp/pt_spin
 PROBE=/data/local/tmp/onleave2

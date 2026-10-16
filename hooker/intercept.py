@@ -19,6 +19,17 @@ has no path that writes through it.
 So the honest summary is: read freely and stealthily; write with root and a kernel
 module, accepting four bytes of code are briefly not the original.
 
+SUPERSEDED IN PART, 2026-10-16. `ptraceleave.PtraceLeave` writes registers over
+PTRACE_SETREGSET(NT_PRSTATUS) and touches nothing: no instruction is patched, no code
+page is made writable, no kernel module is involved. Two things follow from that, and both
+are reasons to use it in preference to this:
+
+  - The write lands on THIS call. A hardware breakpoint does not stop the thread, so a
+    write through it applies to every SUBSEQUENT call, and the callback warning below is
+    not a caveat about this API -- it is a description of what this path is stuck with.
+  - FP/SIMD are still unreachable. `struct pt_regs` is `regs[31] + sp + pc + pstate`, so
+    that limit is not a limitation of the mechanism but of the handle.
+
     onEnter(args)    a BRK at the entry, BEFORE the first instruction. x0-x3 are the
                      arguments. Writing a register HERE (`set_arg`) changes what the
                      function sees.

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Shared device helpers. Sourced, not executed.
-DEV=172.32.1.94:5555
+DEV=R9YRB07CKZH
 
 # WHY su IS WRAPPED RATHER THAN CALLED INLINE. Three separate failures came from getting
 # one line of quoting wrong, so it lives in exactly one place:

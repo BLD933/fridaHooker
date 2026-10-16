@@ -25,7 +25,7 @@
 # arithmetic is done HERE because the device shell cannot: toybox $(( )) rejected
 # `0x5f0853f000 + 0000000000001a70`, `printf "%d" 0x5716bca000` truncated to 32 bits, and
 # bash on the host rejects `0x5dc750b000 + 0000000000001980` without the 0x.
-DEV=172.32.1.94:5555
+DEV=R9YRB07CKZH
 . ./devenv.sh
 BIN=/data/local/tmp/pt_spin
 PROBE=/data/local/tmp/onleave2

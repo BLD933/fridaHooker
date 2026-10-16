@@ -135,7 +135,18 @@ tidscan_arm64: tidscan.c
 tidscan: tidscan_arm64
 	cp $@ /data/local/tmp/tidscan 2>/dev/null || true
 
-arm64_bins: procwrite_arm64 procread_arm64 rdwatch_arm64 tidscan_arm64
+# The .text-free hook pair: onleave2 is the hook, pt_spin is the target it is verified
+# against. In the build for the same reason as rdwatch above -- a probe that is not built
+# by `make` is a probe whose binary is older than its source, and an older binary that
+# still works is indistinguishable from a correct one until it silently does not.
+onleave2: onleave2.c
+	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+pt_spin: pt_spin.c
+	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+pt_text: pt_text.c
+	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+
+arm64_bins: procwrite_arm64 procread_arm64 rdwatch_arm64 tidscan_arm64 onleave2 pt_spin pt_text
 else
 arm64_bins:
 	@echo "[!] NDK not found at $(NDK_BIN) — skipping arm64 userspace binaries"
@@ -143,7 +154,7 @@ arm64_bins:
 endif
 
 clean:
-	rm -f *.o *.kpm test_target kfrida_cli test_target_arm64 kfrida_cli_arm64 procwrite_arm64 procread_arm64 rdwatch_arm64
+	rm -f *.o *.kpm test_target kfrida_cli test_target_arm64 kfrida_cli_arm64 procwrite_arm64 procread_arm64 rdwatch_arm64 onleave2 pt_spin pt_text
 
 .PHONY: all clean arm64_bins
 

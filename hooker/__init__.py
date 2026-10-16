@@ -46,6 +46,7 @@ from .capture import save_capture, load_capture
 from .resolver import Resolver, LibSymbols, resolver
 from .kpm import Kpm, KpmError
 from .intercept import Interceptor, Invocation
+from .ptraceleave import PtraceLeave, PtraceLeaveError
 
 __all__ = [
     "Hook", "Device", "Memory", "Watch", "WatchResult", "Gate", "mask_for",
@@ -54,4 +55,5 @@ __all__ = [
     "SymbolTable", "ModuleMap", "RegionMap", "save_capture", "load_capture",
     "Resolver", "LibSymbols", "resolver",
     "Kpm", "KpmError", "Interceptor", "Invocation",
+    "PtraceLeave", "PtraceLeaveError",
 ]
