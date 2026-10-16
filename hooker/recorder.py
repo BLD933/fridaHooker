@@ -111,7 +111,20 @@ def replay_multi(rec, device=None) -> dict:
     if isinstance(rec, str):
         rec = load(rec)
     dev = device or Device()
-    addrs = rec.get("addrs") or []
+    # A multi-site recording without an address list cannot be replayed, and the old
+    # `rec.get("addrs") or []` returned {} -- which reads as "the recording contains no
+    # sites", the same answer as a recording whose sites all failed to parse. Two very
+    # different things about two different recordings, reported identically.
+    #
+    # The key is also stored as hex STRINGS by save_capture (`addr` is f"{addr:#x}"), so
+    # a list that arrived intact still has to be converted before it can key a dict.
+    if "addrs" not in rec or not rec["addrs"]:
+        raise ValueError(
+            f"this recording has no 'addrs' list, so its per-site blocks cannot be "
+            f"matched to the addresses they describe. replay_multi() needs one; "
+            f"replay() is for single-site recordings. Keys present: "
+            f"{sorted(rec)}.")
+    addrs = [int(a, 16) if isinstance(a, str) else int(a) for a in rec["addrs"]]
     return {a: _replayable(r)
             for a, r in Watch(dev)._parse_multi(rec["raw"], rec.get("tid", "0"),
                                                 addrs).items()}

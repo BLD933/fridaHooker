@@ -4850,3 +4850,30 @@ def test_the_fpsimd_gap_is_stated_as_a_gap_rather_than_a_claim():
     assert "FP/SIMD" in doc or "float" in doc.lower()
     assert "NT_PRFPREG" in doc, ("the retraction must name what IS reachable, or it "
                                 "reads as 'nothing is' -- which was the false claim.")
+
+
+def test_replay_multi_without_an_address_list_says_so_instead_of_returning_empty(dev):
+    """The case the old `rec.get("addrs") or []` turned into a silent {}.
+
+    A recording with no address list cannot have its blocks matched, and {} is what the
+    caller would read as "this recording has no sites" -- which is a claim about a
+    recording that in fact has two. Same collapse, different layer.
+    """
+    from hooker.recorder import replay_multi
+    dev.sh_out = MULTI
+    try:
+        got = replay_multi({"format": 1, "tool": "rdmulti", "raw": MULTI}, device=dev)
+        raise AssertionError(f"a recording with no addrs replayed as {got!r}")
+    except ValueError as e:
+        assert "addrs" in str(e)
+
+
+def test_replay_multi_accepts_the_hex_strings_save_capture_writes(dev):
+    """save_capture stores addresses as f"{addr:#x}", so a real round-trip hands
+    replay_multi strings. They must be converted before they can key a dict -- a string
+    key would simply not match the int the splitter produces."""
+    from hooker.recorder import replay_multi
+    dev.sh_out = MULTI
+    res = replay_multi({"format": 1, "tool": "rdmulti", "raw": MULTI,
+                        "addrs": ["0x5fc5184928", "0x5fc51848f8"]}, device=dev)
+    assert res[0x5FC5184928].traps == 60
