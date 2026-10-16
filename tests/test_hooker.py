@@ -5327,3 +5327,137 @@ def test_the_dead_address_control_in_tool_check_reads_a_key_that_exists():
         "the dead-address control should read capture()'s 'enter' key, which is " \
         "present on both the fired and the quiet path"
     del doc
+
+
+# ==========================================================================
+# Memory.read_region -- bulk reads for scanning, where a short read must fail loudly.
+# ==========================================================================
+
+def test_read_region_concatenates_chunks_and_returns_the_exact_bytes():
+    dev = FakeDevice()
+    mem = Memory(dev)
+    for i, b in enumerate(bytes(range(256)) * 16):        # 4096 bytes at 0x1000
+        dev.mem.setdefault("7", {})[0x1000 + i] = b
+    got = mem.read_region(0x1000, 4096, pid="7")
+    assert got == bytes(range(256)) * 16, "a multi-chunk read must reassemble the bytes"
+    assert len(got) == 4096
+
+
+def test_read_region_of_nothing_is_empty_not_none():
+    """n=0 is a valid request with an empty answer; conflating it with failure is the
+    bug this method exists to avoid."""
+    mem = Memory(FakeDevice())
+    assert mem.read_region(0x1000, 0, pid="7") == b""
+
+
+def test_read_region_returns_none_when_a_chunk_fails():
+    """Past the end of what was written, /proc/<pid>/mem gives nothing. The whole region
+    must be None -- NOT a buffer short at the end and NOT one padded with zeros, because
+    a padded buffer scans as real data and yields confident nonsense."""
+    dev = FakeDevice()
+    mem = Memory(dev)
+    dev.mem.setdefault("7", {}).update({0x1000 + i: 0xAA for i in range(4096)})
+    assert mem.read_region(0x1000, 8192, pid="7") is None, \
+        "a region that runs past the mapping must fail as a whole"
+
+
+def test_read_region_rejects_a_short_chunk_rather_than_returning_it():
+    """The device returning FEWER bytes than asked for is the case that silently scans as
+    'found nothing'. read_mem already distinguishes it, and read_region must not launder
+    it into a short buffer."""
+    class ShortRead(FakeDevice):
+        def read_mem(self, pid, addr, n):
+            b = super().read_mem(pid, addr, n)
+            if b is None:
+                return None
+            return b[:-1] if n > 1 else b       # one byte short, no exception
+
+    dev = ShortRead()
+    mem = Memory(dev)
+    dev.mem.setdefault("7", {}).update({0x1000 + i: 0x11 for i in range(8192)})
+    assert mem.read_region(0x1000, 8192, pid="7") is None, \
+        "a short chunk must be a failure, not a short buffer"
+
+
+# ==========================================================================
+# findpack: locate a racked set of balls by geometry.
+#
+# The control that matters is `test_a_block_of_zeros_is_not_a_rack`: three previous
+# versions of this scan accepted zero-step runs and reported 10.7 million "rows", every
+# one of them a run of zeros.
+# ==========================================================================
+
+from hooker.findpack import rack_rows, find_rack, equal_step, pack_floats
+
+
+def test_equal_step_accepts_a_straight_evenly_spaced_row():
+    pts = [(i * 0.05, 0.0) for i in range(6)]
+    assert equal_step(pts) is True
+
+
+def test_equal_step_rejects_a_row_whose_spacing_changes():
+    pts = [(0.0, 0.0), (0.05, 0.0), (0.4, 0.0), (0.45, 0.0)]
+    assert equal_step(pts) is False
+
+
+def test_equal_step_rejects_a_curve():
+    """Points on a circle are spaced evenly but are not collinear."""
+    import math
+    pts = [(math.cos(t * 0.3), math.sin(t * 0.3)) for t in range(6)]
+    assert equal_step(pts) is False
+
+
+def test_equal_step_rejects_a_zero_step_run():
+    """THE control. Identical points have step zero, which is trivially 'evenly spaced'.
+    Accepting that made every zero block in a 14.7MB heap look like a row of balls."""
+    assert equal_step([(0.0, 0.0)] * 8) is False
+    assert equal_step([(1.5, -1.5)] * 8) is False
+
+
+def test_rack_rows_finds_a_planted_rack_at_the_right_offset():
+    pitch = 0.05715                     # 2.25 inch / 39.37, in metres
+    row = [(pitch * i, 0.0) for i in range(6)]
+    buf = bytearray(4096)
+    planted = pack_floats(row, "<f", 12)
+    buf[1024:1024 + len(planted)] = planted
+    hits = list(rack_rows(bytes(buf), "<f", 12, need=5))
+    assert hits, "a planted rack must be found"
+    # A stride-12 float2 also reads correctly four bytes LATER (x from the previous
+    # element's slot), so the same geometric row legitimately matches at several offsets.
+    # What must hold is that the reported values were read AT the matched offset -- not
+    # reinterpreted -- and that one of them is the planted row itself.
+    assert any(abs(off - 1024) <= 8 for off, _ in hits), \
+        "the planted offset must be among the matches, got %r" % [o for o, _ in hits][:6]
+    assert any(pts[0] == row[0] for _, pts in hits), \
+        "at least one match must report the planted first element"
+    for _, pts in hits:
+        assert equal_step(pts), "every reported run must satisfy the test that found it"
+
+
+def test_rack_rows_ignores_a_plain_zero_block():
+    assert list(rack_rows(b"\x00" * 65536, "<f", 12, need=5)) == [], \
+        "64KB of zeros is not a rack"
+
+
+def test_rack_rows_finds_a_rack_under_float64_too():
+    pitch = 0.5
+    row = [(pitch * i, 1.0) for i in range(5)]
+    planted = pack_floats(row, "<d", 24)
+    buf = bytearray(4096)
+    buf[512:512 + len(planted)] = planted
+    hits = list(rack_rows(bytes(buf), "<d", 24, need=5))
+    assert hits, "a float64 rack must be found as well"
+
+
+def test_find_rack_reports_counts_so_a_lying_layout_is_visible():
+    """A layout that matches everywhere is not a layout. find_rack returns the per-layout
+    counts precisely so the caller can see a filter has stopped discriminating."""
+    pitch = 0.05715
+    row = [(pitch * i, 0.0) for i in range(6)]
+    buf = bytearray(8192)
+    planted = pack_floats(row, "<f", 12)
+    buf[2048:2048 + len(planted)] = planted
+    res = find_rack(bytes(buf), fmts=(("<f", 12), ("<f", 8)))
+    by_layout = {(f, s): n for f, s, n, _ in res}
+    assert by_layout[("<f", 12)] >= 1, "the right layout must find the rack"
+    assert by_layout[("<f", 8)] == 0, "the wrong layout must find nothing"

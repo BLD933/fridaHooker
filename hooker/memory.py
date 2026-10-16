@@ -70,6 +70,37 @@ class Memory:
     def read(self, addr: int, n: int, pid=None) -> bytes | None:
         return self.device.read_mem(self._pid(pid), addr, n)
 
+    def read_region(self, addr: int, n: int, pid=None, chunk: int = 1 << 20):
+        """Read a large region as bytes, in page-sized chunks. None if any chunk failed.
+
+        Scanning a heap means reading megabytes, and `read()` issues one adb round trip
+        per call -- 14.7MB is 3,600 round trips, which is why the scans that motivated
+        this were written against `dd` by hand and each one got the dd arithmetic wrong
+        (`bs=1M skip=addr/1MB` rounds; a silent short read then scans as "found nothing").
+
+        So this chunks by page, which is exact, and CONCATENATES rather than assuming
+        contiguity. Two properties it does not have:
+
+          * a short read returns None for the whole region, not a buffer padded with
+            zeros. A padded buffer scans as real data and produces confident nonsense.
+          * every chunk is verified against the size asked for, so a truncated pull is a
+            failure here rather than a discovery three steps later.
+        """
+        p = self._pid(pid)
+        if n <= 0:
+            return b""
+        page = 4096
+        out = bytearray()
+        done = 0
+        while done < n:
+            want = min(chunk, n - done)
+            b = self.device.read_mem(p, addr + done, want)
+            if b is None or len(b) != want:
+                return None
+            out += b
+            done += want
+        return bytes(out)
+
     def read_int32(self, addr: int, pid=None) -> int | None:
         b = self.read(addr, 4, pid)
         return struct.unpack("<i", b)[0] if b else None
