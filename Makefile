@@ -128,6 +128,37 @@ rdwatch_arm64: rdwatch.c
 rdwatch: rdwatch_arm64
 	cp $@ /data/local/tmp/rdwatch 2>/dev/null || true
 
+# These four were ALSO missing, which build_verify.sh is what made visible. Every one of
+# them is pushed to the device by a driver, and not one had a make target, so `make`
+# could not rebuild them and they could not be current by construction. The comment above
+# rdwatch says exactly why they must be in the build -- "a probe that is not built by
+# `make` is one whose binary can be older than its source, and an older binary that still
+# works is indistinguishable from a correct one" -- and it had been written about a
+# different probe than the four sitting next to it in the same directory.
+#
+# rdbt is the one that matters most: it walks the x29 frame chain inside the trap window,
+# which is the only place that walk can happen at all, and a stale rdbt reports a frame
+# chain from a version of the parser that no longer matches.
+rdbt_arm64: rdbt.c
+	${ANDROID_CC} -O2 -Wall -o $@ $<
+rdbt: rdbt_arm64
+	cp $@ /data/local/tmp/rdbt 2>/dev/null || true
+
+rdwatchd_arm64: rdwatchd.c
+	${ANDROID_CC} -O2 -Wall -o $@ $<
+rdwatchd: rdwatchd_arm64
+	cp $@ /data/local/tmp/rdwatchd 2>/dev/null || true
+
+rdmulti_arm64: rdmulti.c
+	${ANDROID_CC} -O2 -Wall -o $@ $<
+rdmulti: rdmulti_arm64
+	cp $@ /data/local/tmp/rdmulti 2>/dev/null || true
+
+rdsample_arm64: rdsample.c
+	${ANDROID_CC} -O2 -Wall -o $@ $<
+rdsample: rdsample_arm64
+	cp $@ /data/local/tmp/rdsample 2>/dev/null || true
+
 # The thread scanner: one breakpoint per thread, counted in the kernel. Same reasoning
 # as rdwatch above -- these drift if they are not in the build.
 tidscan_arm64: tidscan.c
@@ -146,7 +177,8 @@ pt_spin: pt_spin.c
 pt_text: pt_text.c
 	${ANDROID_CC} -O1 -g -Wall -o $@ $<
 
-arm64_bins: procwrite_arm64 procread_arm64 rdwatch_arm64 tidscan_arm64 onleave2 pt_spin pt_text
+arm64_bins: procwrite_arm64 procread_arm64 rdwatch_arm64 rdwatchd_arm64 rdbt_arm64 \
+            rdmulti_arm64 rdsample_arm64 tidscan_arm64 onleave2 pt_spin pt_text
 else
 arm64_bins:
 	@echo "[!] NDK not found at $(NDK_BIN) — skipping arm64 userspace binaries"
