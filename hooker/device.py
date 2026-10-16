@@ -173,17 +173,40 @@ class Device:
         # catch, and the guard passes the one id that would have recorded nothing.
         #
         # A single tid has one entry in its own task directory. A tgid has one per
-        # thread, and this game has ~280. So: more than one means it is a group.
+        # thread, and this game has ~280. So the count decides it -- and ZERO is not a
+        # tid either, it is a process that is not there:
+        #
+        #     require_tid(999999) -> '999999'      (what `> 1` returned)
+        #
+        # which then reaches perf_event_open, which ACCEPTS a dead tid, and records
+        # nothing: zero traps, no error, indistinguishable from code that never ran. The
+        # precise failure this guard exists to prevent, reached by asking for a process
+        # that is not running.
+        #
+        # Hence `!= 1` rather than `> 1`. Exactly one entry means exactly one thread,
+        # which is the only case where the value is certainly a tid.
         kids = self.sh(f"ls /proc/{p}/task 2>/dev/null | wc -l").strip()
-        return kids.isdigit() and int(kids) > 1
+        return kids.isdigit() and int(kids) != 1
 
     def require_tid(self, pid) -> str:
-        """The id, or a named error saying it is a tgid and what to do about it."""
+        """The id, or a named error saying why it cannot be one.
+
+        is_tgid() rejects BOTH a real thread group and a process that is not there,
+        because both reach perf_event_open and both record nothing. So the two errors
+        are told apart here rather than both being reported as "a tgid", which would
+        send someone looking for threads in a process that has none.
+        """
         if self.is_tgid(pid):
             tids = self.sh(f"ls /proc/{pid}/task 2>/dev/null").split()
+            if not tids:
+                raise RuntimeError(
+                    f"{pid} has no /proc entry, so it is not a running process at all. "
+                    f"A hardware breakpoint on a dead tid is ACCEPTED by "
+                    f"perf_event_open and records nothing -- zero traps, no error, "
+                    f"indistinguishable from code that never ran. Check the target is "
+                    f"still alive and that the pid is current.")
             hint = (f" It has {len(tids)} threads; use hook.thread_reaching(addr) to "
-                    f"find the one you want, or set hook.tid = {tids[0] if tids else '...'}"
-                    f".")
+                    f"find the one you want, or set hook.tid = {tids[0]}.")
             raise RuntimeError(
                 f"{pid} is a process id (thread group), and a hardware breakpoint needs a "
                 f"thread id. perf_event_open accepts a tgid and records nothing, so the "

@@ -3368,8 +3368,41 @@ def test_require_tid_names_the_fault_and_the_fix():
 
 
 def test_require_tid_passes_a_real_tid_through_unchanged():
-    d = _tid_dev(["1000", "1001", "1002"])
+    """A tid passes through unchanged.
+
+    The fixture used to list THREE threads and then assert 1001 was a tid -- but three
+    entries under /proc/<p>/task IS the tgid signature, the exact thing require_tid
+    exists to refuse. The test asserted the guard's opposite.
+
+    A single-threaded process has exactly ONE entry in its own task directory, and that
+    is the only shape where the id is certainly a tid rather than certainly not one.
+    """
+    d = _tid_dev(["1001"])
     assert d.require_tid(1001) == "1001"
+
+
+def test_require_tid_refuses_a_process_that_is_not_there():
+    """A pid with no /proc entry is not a tid, and must not pass through.
+
+    `wc -l` on /proc/999999/task returns 0. The old test was `int(kids) > 1`, so 0 was
+    "not a tgid" and require_tid returned the id -- which then reaches perf_event_open,
+    which ACCEPTS a dead tid and records nothing. Zero traps, no error, the same silence
+    as code that never ran. That is the failure this guard exists to prevent, reached by
+    asking for a process that is not running.
+
+    The fixture is one leader rather than an empty list because the fake indexes
+    tids[0] when answering for the leader, so an empty list raises inside the FIXTURE
+    -- which tests the stub instead of the guard, and a stub that raises is
+    indistinguishable from a guard that works.
+    """
+    d = _tid_dev(["1000"])
+    assert d.require_tid(1000) == "1000"       # the leader is certainly a tid
+    try:
+        got = d.require_tid(999999)
+        assert False, f"a dead pid was accepted as a tid: {got!r}"
+    except RuntimeError as e:
+        assert "999999" in str(e)
+        assert "not a running process" in str(e), "must say it is not running"
 
 
 def test_the_guard_reaches_every_call_site_that_arms():
