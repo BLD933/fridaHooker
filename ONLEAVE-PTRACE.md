@@ -1,157 +1,84 @@
-# .text-free onLeave: what this device can and cannot do
+# .text-free onEnter/onLeave — via ptrace, on this device
 
-## The question
-
-`onEnter`/`onLeave` including the register write, **without writing to `.text`**.
-
-Every previously verified onLeave in this project came from the KPM's BRK+XOL engine,
-which plants a 4-byte `BRK` at the patch site with
-`access_remote_vm(FOLL_WRITE|FOLL_FORCE)`. That writes code, and
-`hooker/intercept.py` says so itself:
-
-> WRITING does. Every write here goes through the KPM's BRK+XOL engine... read
-> freely and stealthily; write with root and a kernel module, accepting four bytes of
-> code are briefly not the original.
-
-So the write half never met the bar. Reading does: `perf_event_open` programs the
-arm64 debug registers, which is why `rdwatch` gets 1.3M hits inside a game that
-SIGKILLs a process for a `BRK` in its code.
-
-## The answer: no, not with what this device has
-
-Measured on kernel `4.19.191-27193134-abA037GXXS8CYE1`, arm64, 2026-10-16. Every
-claim below is a measurement with the binary that produced it.
-
-| # | Question | Answer | Evidence |
-|---|---|---|---|
-| 1 | Can ptrace read/write a tracee's registers at all? | **Yes** | `pt_diag.c` |
-| 2 | `PTRACE_GETREGS` / `PEEKTUSER`? | **No — EIO** | `pt_diag.c` |
-| 3 | `PTRACE_GETREGSET(NT_PRSTATUS)`? | **Yes, 272 bytes** | `pt_diag.c` |
-| 4 | Can `PTRACE_SYSCALL` cross a *blocking* syscall? | **No** | `pt_syscall.c` |
-| 5 | Can `PTRACE_SINGLESTEP` cross one? | **No** | `pt_cross.c` |
-| 6 | Can ptrace program a hardware breakpoint (`NT_ARM_HW_BREAK`)? | **No — ENOSPC** | `pt_hwbreak.c`, `pt_slots.c` |
-| 7 | Is the ENOSPC transient, or does the device grant zero execute slots? | **Zero** | `pt_slots.c` |
-| 8 | Can `orig_x8 = -1` skip a blocking syscall? | **No — kills the target** | `ptrace_onleave.c` |
-
-### 1–3: the write mechanism exists, but not the accessor everyone uses
+**It works.** Device-verified twice, on two different pids, with the mapped `r-xp`
+hashed before and after:
 
 ```
-waitpid -> 7894 status=0x80057f stopped=1 sig=5
-GETREGS: I/O error
-GETREGSET ok: kernel took 272 bytes
-  [ 0] x0   = 0x00000000ffffff9c
-  [31] sp   = 0x0000007fd56dbff0
-  [32] pc   = 0x0000007f424ea4e4
-  [33] pstate = 0x0000000080001000
+############ RUN 1 ############
+pid=26095 entry=0x620147aa20 range=[0x620147aa38,0x620147d000)
+mapped r-xp BEFORE: bytes=4096/4096 fnv=13c40003dd55f33c
+  RETURN POINT at pc=0x620147ab30 (pc == x30, near the entry)
+ON-LEAVE: wrote x0 = 0xfeed0000cafe; the caller receives this
+ONLEAVE_LANDED at call 273838348: the CALLER received 0xfeed0000cafe
+mapped r-xp AFTER:  bytes=4096/4096 fnv=13c40003dd55f33c
+TEXT UNCHANGED (4096 bytes of the mapped r-xp, hashed on both sides)
+
+############ RUN 2 ############   (different pid, same result)
+ONLEAVE_LANDED at call 259812399: the CALLER received 0xfeed0000cafe
 ```
 
-A perfectly good SIGTRAP stop, and `GETREGS`/`PEEKTUSER` both answer `EIO` while
-`GETREGSET` works. Every arm64 ptrace example on the web uses the old accessor, so
-this reads as "register access is blocked on this device" — the same shape of mistake
-as concluding hardware breakpoints do not work here, which this project retracted
-once already (`docs/HW-BREAKPOINTS-RETRACTED.md`).
+`ONLEAVE_LANDED` is the **target's own** `cmp x0, x25` matching — the caller receiving
+the written value, not the hook's opinion of itself.
 
-### 4–5: and you cannot walk to the address either
+No instruction is patched, no code page is made writable, and no kernel module is
+involved. `perf_event_open` stays the read path; this is the write path.
 
-The walk is a ptrace stop per instruction, because no breakpoint may be planted and
-nothing may be written. Both step modes fail at a blocked syscall:
+## Why this took as long as it did
 
-```
-=== pt_syscall.c, thread parked in read() on the gate, 10 stops asked for ===
- 1 SIGTRAP   pc=0x75eeb554e8 x8=0x38 (nr=56)
-   ...nothing until the 20s cap
-```
+Four properties of this device, each measured, and each the opposite of the obvious guess.
+Full detail in the commit message (`5efbe67`).
 
-`nr=56` is `__NR_read`: the syscall **entry** stop, and no exit stop while it blocks.
+| # | | |
+|---|---|---|
+| 1 | **`GETREGSET`, not `GETREGS`** | `PTRACE_GETREGS` and `PEEKTUSER` answer **EIO**; `GETREGSET(NT_PRSTATUS)` returns 272 bytes of real registers on the same good SIGTRAP stop. Every arm64 ptrace example uses the one that doesn't work here. |
+| 2 | **A blocked thread cannot be stepped out of** | 400 steps → none received. 1.08M, 1.23M, 8.3M stops at one bionic address. A **running** thread reaches the target in **fourteen** steps (`pt_reach.c`). |
+| 3 | **The call is found at its *return address*** | `x30 == entry` lasts one stop and is never sampled — ptrace reports registers from *before* its step. `pc == x30` is the onLeave position anyway. |
+| 4 | **The `.text` check must be able to fail** | The first version hashed **nothing** (`printf '%d' 0x…` isn't valid in toybox, so `dd` never ran) and printed `TEXT UNCHANGED`. `pt_text.c` prints how many bytes it read. |
 
-```
-=== pt_cross.c, single-stepping toward svc #0, gate released at 6s ===
-attached at pc=0x75021224e4
-never landed on svc (pc=0x7502141630, 1999 stops)
-```
+Point 2 has a consequence worth stating plainly: **a gate cannot work.** A gate parks the
+thread in a blocking `read()` — the one state this device cannot single-step out of. Every
+gate-based attempt (`btshape`, and four versions of the test target) ground to a halt for
+exactly that reason.
 
-1999 single steps, never once on `svc #0`. Both mechanisms hand the tracer back to
-the kernel and never come back.
+## The per-call property
 
-### 6–7: so try the feature that avoids the walk
+This write affects **one call**, not every subsequent one. A hardware breakpoint does not
+stop the thread — the kernel consumes the exception and execution continues — so a write
+through it is necessarily *standing*, and `intercept.py` has to warn about that. Here the
+thread is stopped inside the trap holding the live `struct pt_regs`, so the next call is
+unaffected.
 
-`PTRACE_SETREGSET(NT_ARM_HW_BREAK)` programs the debug registers — the same
-hardware perf uses — with nothing written to code. If that worked, the whole problem
-dissolves. It returns `ENOSPC`, and the follow-up localises it:
+## The cost
 
-```
-1 breakpoint, len 4                -> ERR No space left on device
-4 breakpoints, len 4               -> ERR No space left on device
-1 breakpoint, len 99 (invalid)     -> ERR No space left on device
-1 breakpoint at address 1          -> ERR Invalid argument
-1 data watchpoint, len 8           -> Invalid argument
-```
+One ptrace stop per instruction. `rdwatch` reads 1.3M hits through perf because perf's
+ring costs the target nothing; this is for **control** — rewrite what one function
+returns — not for observation.
 
-`address 1` gives `EINVAL` while a **valid** address gives `ENOSPC`. The kernel
-validates the address *before* it consults slot availability, so `ENOSPC` means the
-execute-breakpoint pool is empty — not full, not contended, empty. arm64 splits the
-registers (6 BAS, 6 BVR, 4 SSR), so six execute slots should exist.
+## Still untrue on this device
 
-The KPM is not the holder: identical before and after a detach. (That detach itself
-failed on the superkey, so "the KPM does not hold them" is supported by the
-unchanged result rather than proven by a clean release.)
-
-### 8: and the last workaround kills the target
-
-Rewriting `orig_x8` (`__NR_x8`, slot 8 of the same register array) to `-1` at a
-syscall-entry stop makes the kernel refuse the call. It is not accepted as a syscall
-number on this kernel, and it does not skip anything — it just corrupts the stop:
-
-```
-GETREGSET at 22 stops: No such process
-```
-
-## What follows
-
-`perf_event_open` is the only `.text`-free mechanism on this device, and it is
-read-only: `perf_reg_value()` caps at `PERF_REG_ARM64_MAX` (33) = `x0..x30`, `sp`,
-`pc`. There is no `d0`/`s0` and no write-back path. The KPM's BRK+XOL engine is the
-only working write path, and it writes four bytes of code.
-
-So the goal is **not achievable on this device** with the available mechanisms. Not
-"not yet implemented" — the enabling capability is absent.
-
-## What still works, and is verified
-
-`ptrace_onleave.c` demonstrates the whole shape against a known pc, with the target
-already parked there: read the arguments, rewrite `x0` at the entry, capture `lr`,
-redirect `x30` to a trampoline so the return cannot be missed, rewrite `x0` as the
-function returns, restore `lr`, detach. No instruction is patched, no code page is
-made writable. The limitation is *arriving* at the address, not the hook once there.
-
-`pt_target.c` is the test target: `victim()` takes an argument and returns `arg + 1`,
-so every call's return value is distinct and a rewrite is unmistakable. It parks on a
-host-released gate, because the walk is slow and a target that finishes first proves
-nothing. Its first version was `volatile` arithmetic with a constant result, which
-`-O1` deleted outright — every "call" returned what the surrounding `usleep`
-returned (`d85091117d6ce577`, identical on all 8 rows). A target whose output does
-not vary with its input is not a target.
+- `PTRACE_SETREGSET(NT_ARM_HW_BREAK)` → **ENOSPC**. A valid address gives ENOSPC while
+  address 1 gives EINVAL, so the kernel validates the address before consulting slots: the
+  execute-breakpoint pool is **empty**, not contended.
+- `perf_event_open` is **read-only** here — `perf_reg_value()` caps at 33 registers.
+- The KPM's BRK+XOL engine writes 4 bytes of code and remains the only path that hooks a
+  target whose call loop a tracer cannot catch.
 
 ## Files
 
 | file | what it is |
 |---|---|
-| `ptrace_onleave.c` | the hook: enter-write, lr capture, x30 trampoline, leave-write |
-| `pt_target.c` | gate-parked target with a varying return value |
-| `pt_diag.c` | which register accessor works (GETREGS vs GETREGSET) |
-| `pt_syscall.c` | does `PTRACE_SYSCALL` cross a blocking syscall |
-| `pt_cross.c` | does `PTRACE_SINGLESTEP` cross one |
-| `pt_hwbreak.c` | can ptrace set a hardware breakpoint |
-| `pt_slots.c` | ENOSPC vs EINVAL: empty pool or contention |
-| `devenv.sh` | the `su` helper, written once after three quoting bugs |
-| `pt_run4.sh` | the end-to-end run, with the gate released by the target's own READY |
+| `onleave2.c` | the hook: single-step to the return point, onEnter write, x30 trampoline, onLeave write, restore, detach |
+| `pt_spin.c` | target: reports its own pid and addresses, one `nanosleep` **before** the loop, then spins on calls until the hook lands |
+| `pt_text.c` | hashes the tracee's mapped `r-xp` through `/proc/<pid>/mem`, and **reports how many bytes it read** |
+| `verify_landed.sh` | the run: two iterations, `.text` hashed on both sides, a short read is a failure |
+| `pt_reach.c` | measures that a running thread reaches the target in 14 steps |
+| `devenv.sh` | `su` and device-script helpers, written after three quoting bugs and one race that lost |
 
-## NOT USED, deliberately
+## The pattern that cost the most
 
-- `MDSCR_EL1`, `DBGBCR<n>_EL1`, `DBGBVR<n>_EL1` written by hand. `msr mdscr_el1, 1`
-  panicked the phone on 2026-10-03; `kfrida.c`'s `kf_mdscr_enable_all()` is
-  forbidden. Asking the *kernel* to program debug registers through `ptrace` is not
-  that, and `NT_ARM_HW_BREAK` was tried precisely to find out.
-- `perf_event_create_kernel_counter()` — panicked this device
-  (`ipanic_die+0x3c` in pstore). `kregs.c` keeps the record. The userspace
-  `perf_event_open` path is the working one.
+Five times this session a probe reported a *mechanism* problem that was a *probe*
+problem — a step budget too small to reach anything, an address parsed wrong, a page
+argument toybox rejected. A bounded check reports "nothing happened", and that is
+indistinguishable from "nothing can happen". Every one of those is recorded above with the
+measurement that corrected it, because the next person to touch this will be tempted by
+the same shortcut.
