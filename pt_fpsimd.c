@@ -49,11 +49,40 @@
 #define NT_PRFPREG 2
 #endif
 
-/* struct user_fpsimd_state: 32 x 16 bytes, then fpsr, fpcr. 528 bytes. */
+/* struct user_fpsimd_state: 32 x 16 bytes, then fpsr, fpcr. 528 bytes with padding. */
 #define FPSIMD_BYTES (32 * 16 + 8)
+
+/* NT_PRSTATUS, for the self-check. 272 bytes: 31 GPRs, sp, pc, pstate, and the rest. */
+static int pt_get(pid_t pid, uint64_t *r) {
+    struct iovec iov;
+    memset(r, 0, 272);
+    iov.iov_base = r;
+    iov.iov_len = 272;
+    return ptrace(PTRACE_GETREGSET, pid, (void *)(long)NT_PRSTATUS, &iov) == -1 ? -1 : 0;
+}
 
 int main(int argc, char **argv) {
     pid_t pid = (pid_t)atoi(argv[1]);
+    /* --hold <seconds>: stay in the ptrace stop for this long before detaching, so a
+     * reader can look at /proc WHILE the tracer is attached.
+     *
+     * WHY THIS FLAG EXISTS, and the claim it invalidated. The first version of this
+     * program seized, read, wrote and detached in milliseconds. The shell check then did
+     *
+     *     nohup pt_fpsimd $PID & ; sleep 1 ; grep TracerPid /proc/$PID/status
+     *
+     * and got `TracerPid: 0`, which was reported as "a ptrace attach is invisible on
+     * this device". That was sampling AFTER the detach: the tracer had already gone, so
+     * the thread was genuinely running and the number was genuinely zero, and the
+     * conclusion drew the right answer from a check that could not have detected the
+     * opposite.
+     *
+     * The only window that matters is the one while the stop is HELD, so the hold has to
+     * be long enough for a reader to get there. That makes the difference between "I
+     * looked and saw nothing" and "I looked while it was there", and this project has
+     * retracted four claims for failing to tell those apart. */
+    int hold = 0;
+    int do_write = 1;
     /* A distinctive d0 to write: 0x4000_0000_0000_0000 is 2.0 as a double and 0x40000000
      * as a float, so a caller that prints either one shows the change. */
     unsigned __int128 want = ((unsigned __int128)0x40000000ULL << 64) | 0x40000000ULL;
@@ -64,12 +93,52 @@ int main(int argc, char **argv) {
 
     setvbuf(stdout, NULL, _IONBF, 0);
 
+    /* From i = 2, not i = 1: argv[1] is the PID, and a loop that starts at 1 treats it as
+     * an unrecognised option and prints usage for every correctly-formed invocation.
+     * That is a loud failure, which is the good kind -- but it is worth naming because the
+     * quiet version of the same bug is in ptrace_onleave.c, where a positional max_hits
+     * slot used to be read with atoi() and a `--enter` flag silently became 0. */
+    for (i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--hold") == 0 && i + 1 < argc) {
+            hold = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--read-only") == 0) {
+            do_write = 0;
+        } else {
+            fprintf(stderr, "usage: %s <pid> [--hold <seconds>] [--read-only]\n", argv[0]);
+            return 2;
+        }
+    }
+
     if (ptrace(PTRACE_SEIZE, pid, NULL, (void *)(long)0) == -1) {
         printf("SEIZE: %s\n", strerror(errno));
         return 1;
     }
     ptrace(PTRACE_INTERRUPT, pid, NULL, NULL);
     waitpid(pid, &status, 0);
+
+    /* The hold, BEFORE anything else, so the reader has a window in which the thread is
+     * stopped AND still attached -- which is the state whose visibility is in question.
+     * Placed first so the answer does not depend on how long the rest of this takes.
+     *
+     * AND IT PROVES THE STOP FROM INSIDE, which matters because the /proc readings from
+     * outside keep saying `State: R (running)` and `TracerPid: 0` while this holds --
+     * including from /proc/PID/task/PID/status and from a non-root shell, which is where
+     * AppDome would look. All three cannot be describing a task the kernel has in
+     * TASK_TRACED, so either this process is not attached to the pid it thinks, or
+     * /proc is being intercepted. A readback the kernel itself serves settles which, and
+     * it is the same kind of evidence as reading a register back after writing it. */
+    if (hold > 0) {
+        uint64_t scratch[34];
+        printf("holding the stop for %d s; this tracer is pid %d\n", hold, (int)getpid());
+        printf("  self-check: PTRACE_GETREGSET on the target says ");
+        if (pt_get(pid, scratch) == 0) {
+            printf("YES -- pc=%#" PRIx64 ", so the attach is real\n", scratch[32]);
+        } else {
+            printf("NO -- %s\n", strerror(errno));
+        }
+        fflush(stdout);
+        sleep((unsigned)hold);
+    }
 
     /* GET, so we know the note type is served at all before writing to it. */
     memset(buf, 0, sizeof(buf));
@@ -97,7 +166,17 @@ int main(int argc, char **argv) {
 
     /* WRITE d0, then read it back through a second GET. Reading back matters: a SET that
      * answers 0 has not necessarily written anything, and that is exactly the kind of
-     * success this project has been taken in by. */
+     * success this project has been taken in by.
+     *
+     * --read-only skips it, which is what a reader should use when the question is
+     * "what can be SEEN" rather than "can a float be written": a program that rewrites a
+     * register it was only asked to observe is a program that changes the answer it is
+     * reporting about. */
+    if (!do_write) {
+        printf("read-only: not writing d0\n");
+        ptrace(PTRACE_DETACH, pid, NULL, NULL);
+        return 0;
+    }
     *(unsigned __int128 *)buf = want;
     iov.iov_base = buf;
     iov.iov_len = FPSIMD_BYTES;
