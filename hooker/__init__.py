@@ -84,6 +84,7 @@ from .device import Device
 from .gate import Gate
 from .hook import Hook, StaleAddressError
 from .memory import Memory, MemoryReadError
+from . import profile
 from .method import Method, Observation, Violation
 from .parse import ParseError
 from .recorder import capture_live, replay, replay_multi
