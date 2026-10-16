@@ -101,7 +101,26 @@ def main():
             push(os.path.join(HERE, b), r)
     devexec._kill_group()
 
-    dev = hooker.Device(serial=DEV)
+    # The superkey is predict_shot.py's, not the literal "su". With su the supercall
+    # answers errno=1 EPERM, which reads as "the module is not loaded" and is a wrong
+    # key. And a module that is not RESIDENT answers errno=2 until it is loaded --
+    # so both the key and a load are needed before any KPM path can run.
+    SUKEY = ""
+    for line in open(os.path.join(HERE, "predict_shot.py")):
+        if line.startswith("SUKEY"):
+            SUKEY = line.split('"')[1]
+            break
+    dev = hooker.Device(serial=DEV, sukey=SUKEY)
+
+    # Load it if it is not up. A push replaces the FILE and only a load replaces the
+    # MODULE, which is why `verify` and `deploy` both exist.
+    try:
+        dev.sh(f"KFRIDA_SUPERKEY={SUKEY} /data/local/tmp/kfrida_cli -m kfrida raw status")
+    except Exception:
+        print("=== loading kfrida.kpm (not resident) ===")
+        dev.sh(f"KFRIDA_SUPERKEY={SUKEY} /data/local/tmp/kfrida_cli load "
+               f"/data/local/tmp/kfrida.kpm")
+        time.sleep(2)
     t = Spin()
     if not t.start():
         print("pt_spin never started; every check below would be void")
@@ -222,8 +241,14 @@ def main():
         print("       ONLEAVE_MISSED here is expected and says nothing about the hook.")
         out = ""
     if kpm_up and landed:
+        # Show the LANDED line specifically. The target prints BOTH -- a MISSED while
+        # the tracer walks in, then the LANDED once it catches a call -- and the first
+        # version printed the first ONLEAVE it found, so a working hook displayed
+        #     ok   ... the caller got the value  ONLEAVE_MISSED at call 65535
+        # which is a label and a detail contradicting each other.
         check("Hook", "the target's OWN cmp confirms the caller got the value", True,
-              next((l.strip() for l in out.splitlines() if "ONLEAVE" in l), "")[:60])
+              next((l.strip() for l in out.splitlines() if "ONLEAVE_LANDED" in l),
+                   "(no LANDED line)")[:70])
     elif kpm_up:
         detail = next((l.strip() for l in out.splitlines() if "ONLEAVE" in l),
                       "(the target said nothing either way)")[:70]
@@ -231,12 +256,20 @@ def main():
 
     # ---------------------------------------------------------------- Memory
     section("Memory -- read, write, and read back")
+    # A FRESH target: the one above has been armed, written and detached by the KPM
+    # section, and the first version of this read /proc/<pid>/maps for the old pid
+    # and reported a ValueError from grep's error text -- a dead target's failure
+    # presented as a Memory failure.
+    t = Spin()
+    if not t.start():
+        check("Memory", "fresh target for the memory tests", False, "would not start")
     try:
         m = hooker.Memory(device=dev)
         # Somewhere in the target's own writable mapping.
         base = int(devexec.run(
             f"grep -m1 'rw-p' /proc/{t.pid}/maps | cut -d- -f1").strip() or "0", 16)
         addr = base + 0x100
+        print(f"  (writable mapping at {base:#x}, using {addr:#x})")
         # There is no read_u64/write_u64: the 64-bit accessors are read_ptr (unsigned)
         # and write_int64 (signed), and both go through the same /proc/<pid>/mem path.
         # read_ptr REFUSES values outside [min_pos, max_pos] on purpose -- a walker
@@ -273,6 +306,20 @@ def main():
               f == 3.5, f"wrote 3.5 read {f}")
     except Exception as e:
         check("Memory", "u64 round-trip", False, f"{type(e).__name__}: {e}"[:90])
+
+    # RELEASE THE KPM RULES. Leaving them armed costs two of the six execute
+    # breakpoints PER THREAD, and the next driver that needs to arm anything then
+    # reads NOT ARMED -- which is exactly how a leak became a long wrong answer once
+    # already. tool_check3 (PtraceLeave) failed exactly this way: it single-steps to
+    # the call site and needs those slots free.
+    #
+    #   HW 0: 0x5fa0f3aa48 hits=59142 spoof=0 skip=0 wmask=0x1
+    #   HW 1: 0x5fa0f3ab68 hits=1    spoof=0 skip=0 wmask=0x1
+    try:
+        rel = hooker.Kpm(device=dev).detach()
+        print("  (released the module's rules: " + rel.strip()[:50] + ")")
+    except Exception as e:
+        print("  (detach did not answer: " + str(e).splitlines()[0][:60] + ")")
 
     t.stop()
     print(f"\n{'ALL PASS' if not fails else str(len(fails)) + ' FAILED'}")
