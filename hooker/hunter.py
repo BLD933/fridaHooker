@@ -95,6 +95,32 @@ DEFAULT_EVENTS = ("cpu-cycles", "instructions")
 CLUSTER_BYTES = 256       # the engine's hot window is 312 bytes; this groups it
 
 
+
+
+def _cluster(hits, span=CLUSTER_BYTES):
+    """[[(addr, n), ...], ...] -- groups of addresses within `span` of each other.
+
+    Clustering is what turns 46 scattered addresses into "one region". Without it the
+    caller gets a flat list and has to decide what belongs together, and that decision is
+    not obvious: the engine's hot window is 312 bytes wide, and a libc address 4MB away
+    must never be part of the same finding.
+
+    Groups come back in ascending address order, each internally sorted, so "the first
+    element" means the same thing on every run.
+    """
+    if not hits:
+        return []
+    ordered = sorted(hits, key=lambda kv: kv[0])
+    out, cur = [], [ordered[0]]
+    for addr, n in ordered[1:]:
+        if addr - cur[-1][0] <= span:
+            cur.append((addr, n))
+        else:
+            out.append(cur)
+            cur = [(addr, n)]
+    out.append(cur)
+    return out
+
 class HotRegionHunter:
     """Profile across events, cluster, verify with breakpoints.
 
@@ -126,29 +152,6 @@ class HotRegionHunter:
                 best = (lo, hi, perms, name)
         return best
 
-    @staticmethod
-    def _cluster(hits, span=CLUSTER_BYTES):
-        """[(representative, [(addr, n), ...])] for addresses within `span` of each other.
-
-        Clustering is what turns 46 scattered addresses into "one region". Without it the
-        caller gets a list and has to decide what belongs together, and the answer to that
-        is not obvious -- which is why the engine's 312-byte window and a libc address
-        4MB away must not be one finding.
-        """
-        if not hits:
-            return []
-        ordered = sorted(hits, key=lambda kv: kv[0])
-        out, cur = [], [ordered[0]]
-        for addr, n in ordered[1:]:
-            if addr - cur[-1][0] <= span:
-                cur.append((addr, n))
-            else:
-                out.append(cur)
-                cur = [(addr, n)]
-        out.append(cur)
-        return out
-
-    # ---------------------------------------------------------------- hunt
 
     def hunt(self, events=None, secs=8, tid=None, minimum=30, top=1,
              control=None, verify=True, verify_secs=6) -> list:

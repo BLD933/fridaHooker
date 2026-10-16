@@ -157,14 +157,27 @@ class SymbolResolver:
             ph = f.read(e_phnum * e_phentsize)
         loads = []
         for i in range(e_phnum):
+            at = i * e_phentsize
+            if at + e_phentsize > len(ph):
+                # e_phnum claims more program headers than the file holds. A packer
+                # writes the count it wants, not the count it filled, and unpacking it
+                # crashed here with a bare struct.error -- a parse failure wearing an
+                # index-out-of-range's clothes, at a caller who did nothing wrong.
+                #
+                # So the shortfall is reported rather than raised: `phnum_usable` is what
+                # it is, and a caller that needs the missing segments can see they are
+                # missing instead of reading a traceback.
+                break
             p_type, p_flags, p_offset, p_vaddr, _pp, p_filesz, p_memsz, _al = \
-                struct.unpack_from("<IIQQQQQQ", ph, i * e_phentsize)
+                struct.unpack_from("<IIQQQQQQ", ph, at)
             loads.append({"type": p_type, "flags": p_flags, "offset": p_offset,
                           "vaddr": p_vaddr, "filesz": p_filesz, "memsz": p_memsz})
         exe = next((l for l in loads if l["type"] == 1 and l["flags"] == 5), None)
         return {
             "type": e_type, "machine": e_machine, "size": size,
             "phoff": e_phoff, "phnum": e_phnum,
+            "phnum_usable": len(loads),
+            "phnum_claimed": e_phnum,
             "shoff": e_shoff, "shnum": e_shnum, "shentsize": e_shentsize,
             "sections_usable": e_shoff + e_shnum * e_shentsize <= size,
             "loads": loads,
@@ -240,9 +253,20 @@ class SymbolResolver:
         return out
 
     def _word_at(self, offset):
-        with open(self.local, "rb") as f:
-            f.seek(offset)
-            b = f.read(4)
+        """One arm64 word from the dump, or None past its end.
+
+        An UNREADABLE FILE is a ResolveError, not a FileNotFoundError. The two mean
+        different things -- "the dump is gone" and "that address is past what we pulled"
+        -- and a raw OSError at a caller three frames up names neither.
+        """
+        try:
+            with open(self.local, "rb") as f:
+                f.seek(offset)
+                b = f.read(4)
+        except OSError as e:
+            raise ResolveError(
+                f"cannot read {self.local}, which dump() was supposed to have pulled. "
+                f"The scan is looking at a file that is not there: {e}")
         return int.from_bytes(b, "little") if len(b) == 4 else None
 
     def prologue_scan(self, addr, window=0x2000) -> dict:
