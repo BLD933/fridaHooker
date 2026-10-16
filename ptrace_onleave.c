@@ -189,40 +189,31 @@ static int onleave_body(pid_t pid, uint64_t entry, uint64_t retval, int do_enter
      * after the calls begin loses on a fast loop -- observed as `SEIZE: No such process`
      * after the target had already finished 4000 calls. Attaching to the parked thread
      * and CONTing it is the only ordering that cannot miss the window. */
-    {
-        int st = 0;
-        printf("resuming past the gate's blocked read()\n");
-        /* SYSCALL, not CONT. PTRACE_CONT releases the thread outright and it then runs
-         * to completion with no stop at all -- observed here as the target printing all
-         * 4000 returns while the tracer was still waiting. PTRACE_SYSCALL resumes the
-         * same way but reports the NEXT syscall, so the tracer gets its hands back at a
-         * known point instead of never. That next syscall is the printf in the call
-         * loop, which returns, so the thread is runnable from there on and
-         * single-stepping works.
-         *
-         * So: one SYSCALL to get out of the blocked read, then SINGLESTEP for the walk.
-         * The two are not alternatives -- SYSCALL cannot walk to an address (it stops
-         * only at syscalls) and SINGLESTEP cannot cross a blocked one. */
-        if (ptrace(PTRACE_SYSCALL, pid, NULL, NULL) == -1) {
-            fprintf(stderr, "SYSCALL resume: %s\n", strerror(errno));
-            return 1;
-        }
-        if (waitpid(pid, &st, 0) < 0) {
-            fprintf(stderr, "waitpid after resume: %s\n", strerror(errno));
-            return 1;
-        }
-        if (!WIFSTOPPED(st)) {
-            fprintf(stderr, "target %s while resuming from the gate\n",
-                    WIFEXITED(st) ? "exited" : "was signalled");
-            return 1;
-        }
-        if (pt_get(pid, regs) != 0) {
-            fprintf(stderr, "GETREGSET after resume: %s\n", strerror(errno));
-            return 1;
-        }
-        printf("resumed; stopped at pc=%#" PRIx64 " (x30=%#" PRIx64 ")\n",
-               regs[REG_PC], regs[REG_X30]);
-    }
+    /* IF THE THREAD IS PARKED IN A SYSCALL, STEP THROUGH IT RATHER THAN CONTING IT.
+     *
+     * PTRACE_CONT releases the thread outright and it then runs to completion with no
+     * stop at all -- observed here as the target printing all 4000 returns while the
+     * tracer waited, and the tracer got nothing back. That is unsteerable, and onLeave
+     * needs to be steerable: it has to catch the call, not run alongside it.
+     *
+     * PTRACE_SINGLESTEP does cross the syscall. This was misread twice before, from
+     * probes that asked for too few steps: pt_live.c (400) and pt_cross.c (1999) both
+     * concluded "stepping cannot cross a blocking syscall". pt_resume.c shows it walking
+     * the bionic read() prologue one instruction at a time --
+     *
+     *     STOP #1 pc=0x7b259464e8 x8=0x38 (nr=56)
+     *     STOP #3 pc=0x7b259464ec
+     *     STOP #5 pc=0x7b259464f4
+     *     STOP #601 pc=0x7b25965634 x8=0xfeb8cf9e6143939f
+     *
+     * -- pc advancing monotonically, and by stop 601 x8 is garbage instead of __NR_read,
+     * so the read returned and the thread is back in user space. 400 stops of bionic is
+     * not many, and five is a measurement of patience rather than of the mechanism.
+     *
+     * So no separate resume step is needed at all: the walk below simply starts from
+     * wherever the thread is and keeps stepping, and the blocked read is just more
+     * instructions to get through. */
+    (void)skip_syscalls;
 
     /* Walk to the entry, and this is the one genuinely hard part.
      *

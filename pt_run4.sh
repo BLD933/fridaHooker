@@ -66,19 +66,23 @@ ENTRY=$(printf '%x\n' $((0x$BASE + 0x$VS)))
 echo "pid=$PID entry=$ENTRY (victim_off=$VS)"
 
 echo
-echo "=== attach to the PARKED thread (before the gate), then CONT past the gate ==="
-# Attach FIRST. The tracer seizes the parked thread, CONTs it, and the first real stop
-# it gets is inside the target's own code once the gate opens. Attaching after the
-# calls start loses the race: the loop finishes 4000 calls faster than two adb round
-# trips, which showed up as `SEIZE: No such process`.
+echo "=== start the tracer on the parked thread, then IMMEDIATELY open the gate ==="
+# Both at once, because either order alone deadlocks:
+#
+#   attach after the gate  -> the target runs 4000 calls and exits before two adb
+#                             round trips can name the pid (`SEIZE: No such process`)
+#   gate after the tracer   -> the tracer is stepping a thread parked in read(), so it
+#                             never reaches a stop, and the tracer never reports back
+#                             so the gate never opens (observed: probe stuck at the
+#                             attach line, target stuck at WARMUP)
+#
+# So the tracer is launched and the gate is written within a second of it, with the
+# probe's own stepping carrying the thread through the blocked read -- which
+# pt_resume.c shows it does, one instruction per stop.
 r "nohup $PROBE $PID $ENTRY 0xfeed0000cafe --enter > /data/local/tmp/ptp.out 2>&1 &" >/dev/null
-sleep 3
-a "cat /data/local/tmp/ptp.out"
-
-echo
-echo "=== open the gate: the call loop starts and never blocks again ==="
+sleep 1
 r "echo go > $GATE; true"
-sleep 30
+sleep 60
 
 echo
 echo "--- probe said ---"

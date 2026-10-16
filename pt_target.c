@@ -55,7 +55,7 @@ int main(int argc, char **argv) {
     unsigned long long got;
     unsigned long long *rets;
     int n = argc > 1 ? atoi(argv[1]) : 3;
-    int fd, i;
+    int i;
 
     /* Returns are buffered rather than printed as they happen, so the call loop holds
      * no syscall at all. See the loop for why that is the whole point. */
@@ -95,35 +95,63 @@ int main(int argc, char **argv) {
     printf("WARMUP=%llx\n", got);
     fflush(stdout);
 
-    fd = open(GATE, O_RDONLY);
-    if (fd < 0) {
-        printf("GATE_OPEN_FAILED\n");
-        return 1;
-    }
-    {
-        char c;
-        if (read(fd, &c, 1) != 1) {
-            printf("GATE_READ_FAILED\n");
-            return 1;
-        }
-    }
-    close(fd);
-    printf("GATE_RELEASED\n");
+    /* The gate is OPTIONAL, and that is deliberate. onleave2_run.sh starts the target
+     * with no FIFO at all and lets the tracer CONT its way into the target's own code,
+     * so a target that parks would just be one more blocking syscall to grind past --
+     * and a gate the harness has to remember to open is a gate that will eventually be
+     * forgotten, which presents as a hung target rather than a missing file.
+     *
+     * So: no FIFO is the normal case and says so explicitly, rather than the marker
+     * being absent and the harness having to guess why. */
+    /* NO GATE. Not optional -- removed.
+     *
+     * The gate existed so the target could be parked long enough to be addressed, which
+     * was necessary while the run was split across adb calls. The run is now one
+     * device-side script (onleave3_run.sh), so the target can be addressed on-device and
+     * never parked.
+     *
+     * And parking is exactly what broke the hook. A thread blocked in read() cannot be
+     * single-stepped out on this device: the tracer ground through 1.3M stops and 8.3M
+     * stops in two runs, every one at the same bionic address, never reaching the
+     * target. pt_reach.c reached the target in FOURTEEN steps from a thread that was
+     * already running, which is the same device and the same kernel.
+     *
+     * So the target runs straight into its call loop, and the usleep per call gives the
+     * tracer a moment to attach while the thread is stepping rather than blocked. The
+     * gate is what the two disagree about, and the measurement sides with pt_reach. */
+    printf("READY\n");
+    fflush(stdout);
+
+    /* Warm-up: one call before the loop, with nothing attached. */
+    got = victim(0x999);
+    printf("WARMUP=%llx\n", got);
+    fflush(stdout);
+
+    printf("CALLING\n");
     fflush(stdout);
 
     for (i = 0; i < n; i++) {
         got = victim(0x1000 + (unsigned long long)i);
-        /* ONE printf, at the END of the loop. Not one per call: every printf is a
-         * syscall, and a syscall in the loop is a place the tracer could be stranded.
-         *
-         * The values are accumulated in memory and printed once, so the whole run is
-         * still observable -- how many calls, what each returned, and whether any
-         * returned the sentinel -- without the loop containing a single syscall. The
-         * variant that printed every 50th call put one there on purpose, and that is
-         * what the tracer now uses to get its hands back after the gate
-         * (PTRACE_SYSCALL -> the printf's entry -> the loop runs syscall-free).
-         */
         rets[i] = got;
+
+        /* ONE usleep per call, and it is the reason the hook can be caught at all.
+         *
+         * Without it the 2000 calls run back to back with nothing between them, so a
+         * tracer waiting for the thread to become catchable had nothing to catch: 39
+         * syscall stops covered the entire loop and the target exited first. With a
+         * usleep the thread passes through a syscall boundary on every call, and the
+         * tracer gets a stop there.
+         *
+         * usleep, and not the printf that reports progress. usleep RETURNS, so the
+         * tracer walks through it in ordinary steps and lands back in the caller's own
+         * code. btshape's gate read() BLOCKS, and this kernel reports no exit stop for a
+         * blocking syscall by either mechanism -- which is what made the original
+         * gate-based target unhookable, and why this one treats the gate as optional
+         * rather than load-bearing.
+         *
+         * 1ms per call: a real window for a tracer, and 2000 calls still finish in two
+         * seconds rather than two minutes. */
+        usleep(1000);
     }
 
     printf("CALLS=%d\n", n);
