@@ -3049,24 +3049,47 @@ def test_int32_array_reads_state_and_id_fields(dev):
     assert mem.read_int32_array(0x7000, 3) == [1, 4, 7]
 
 
-def test_typed_array_returns_none_for_an_unreadable_span(dev):
-    """Exactly n elements, all None. A short list would shift every later index, so the
-    caller would read field 2 as field 1's value instead of noticing the read failed."""
-    # A pid that was never written. The fake serves zeroes for any address it knows,
-    # so "never written" is not the same as "unreadable" -- only an unknown process is.
+def test_typed_array_raises_for_an_unreadable_span(dev):
+    """It USED to return [None] * n, and the guarantee behind that was right.
+
+    "A short list would shift every later index, so the caller would read field 2 as
+    field 1's value instead of noticing the read failed" -- that is exactly right, and a
+    short list is still not returned. What changed is that the caller does not have to
+    CHECK for the Nones.
+
+    [None] * n is a plausible wrong answer: every caller in this package validates a
+    value rather than displaying one, and a row of nulls passes straight through a
+    validator that only tests the fields it cares about. A caller who wants nulls now
+    catches the error and builds them, so the decision is explicit.
+    """
+    from hooker.memory import MemoryReadError
     mem = Memory(dev)
-    assert mem.read_float64_array(0x6000, 3, pid="nope") == [None, None, None]
-    assert mem.read_int32_array(0x6000, 2, pid="nope") == [None, None]
+    try:
+        mem.read_float64_array(0x6000, 3, pid="nope")
+        raise AssertionError("an unreadable span returned values")
+    except MemoryReadError as e:
+        assert "24 bytes" in str(e) or "3 <d> values" in str(e), str(e)
+    try:
+        mem.read_int32_array(0x6000, 2, pid="nope")
+        raise AssertionError("an unreadable span returned values")
+    except MemoryReadError:
+        pass
 
 
 def test_typed_array_treats_a_short_span_as_unreadable(dev):
     """Reading part of a span and reporting those values would hand back a struct that
-    looks complete and is not, so a short read is all-None like a missing one."""
+    looks complete and is not. Still true -- now a short read RAISES like a missing one
+    rather than becoming n nulls, so the two cannot be confused with a real zero."""
     import struct as _s
+    from hooker.memory import MemoryReadError
     dev.write_mem("1234", 0x6000, _s.pack("<d", 1.5))     # 8 bytes; 2 were asked for
     mem = Memory(dev).bind("1234")
-    assert mem.read_float64_array(0x6000, 2) == [None, None]
-    assert mem.read_float64_array(0x6000, 1) == [1.5]
+    try:
+        mem.read_float64_array(0x6000, 2)
+        raise AssertionError("a short span returned values as if it were complete")
+    except MemoryReadError:
+        pass
+    assert mem.read_float64_array(0x6000, 1) == [1.5]      # exactly what is there
 
 
 def test_typed_array_of_zero_is_empty_not_an_error(dev):
@@ -4984,3 +5007,85 @@ def test_a_ghidra_export_that_loaded_leaves_no_note():
         assert r.ghidra[0x3A94DD4] == "IntegrateBall"
     finally:
         _os.unlink(path)
+
+
+# ===========================================================================
+# memory.py: a read that did not happen is not a value that was zero.
+#
+# The protocol names memory.py explicitly. It was read in the first sweep and left
+# untouched, which was wrong -- three of its four silent defaults manufacture plausible
+# wrong data, and one of them silently shrinks the thing a snapshot exists to protect.
+# ===========================================================================
+
+def test_save_refuses_to_return_a_snapshot_that_is_missing_addresses(dev):
+    """THE WORST ONE, and the reason save() changed.
+
+    The old body skipped any address it could not read. So `save()` over sixteen ball
+    addresses could return fourteen entries with no error, and `restore()` would then
+    write back fourteen and report success -- because it counts what it was given, and
+    was given a dict that had quietly lost two on the way in.
+
+    The loss is invisible where it happens, invisible where it matters, and the one
+    guarantee a snapshot exists to provide is the thing that breaks.
+    """
+    from hooker.memory import Memory, MemoryReadError
+    import struct as _s
+    dev.write_mem("1234", 0x1000, _s.pack("<d", 1.0))
+    dev.write_mem("1234", 0x2000, _s.pack("<d", 2.0))
+    mem = Memory(dev).bind("1234")
+    # 0x3000 was never written, so its read fails.
+    try:
+        mem.save([0x1000, 0x2000, 0x3000], size=8)
+        raise AssertionError("save() returned a snapshot missing one of its addresses")
+    except MemoryReadError as e:
+        assert "0x3000" in str(e), str(e)
+        assert "3" in str(e), "the message must say how many were missed"
+
+
+def test_save_partial_returns_the_holes_rather_than_hiding_them(dev):
+    from hooker.memory import Memory
+    import struct as _s
+    dev.write_mem("1234", 0x1000, _s.pack("<d", 1.0))
+    mem = Memory(dev).bind("1234")
+    gold, missed = mem.save_partial([0x1000, 0x9000], size=8)
+    assert list(gold) == [0x1000]
+    assert missed == [0x9000], "the hole is in the caller's hands, not invisible"
+
+
+def test_read_ptr_raises_on_a_failed_read_but_not_on_an_out_of_range_value(dev):
+    """Two different findings, and the old code returned one None for both.
+
+    A null slot and an unreadable address both came back as None, and read_pointer_array
+    treats None as "end of array" -- so a failed read silently truncated the walk.
+    Sixteen balls became fourteen with nothing reporting an error.
+    """
+    from hooker.memory import Memory, MemoryReadError
+    mem = Memory(dev).bind("1234")
+    # A failed READ (the process is not in the fake's map).
+    try:
+        mem.read_ptr(0x6000, pid="never-written")
+        raise AssertionError("a failed read returned a value")
+    except MemoryReadError as e:
+        assert "failed read, not a null slot" in str(e), str(e)
+
+    # An out-of-range pointer IS a value that was read, and stays a plain None.
+    dev.write_mem("1234", 0x1000, (0x1000).to_bytes(8, "little"))
+    assert mem.read_ptr(0x1000) is None, "out of the heap range, which is not an error"
+
+    # ...and read_ptr_or_none keeps the walk's convenient shape.
+    assert mem.read_ptr_or_none(0x6000, pid="never-written") is None
+
+
+def test_a_good_snapshot_still_works_and_restores(dev):
+    """The other half: raising must not have broken the ordinary case."""
+    from hooker.memory import Memory
+    import struct as _s
+    dev.write_mem("1234", 0x1000, _s.pack("<d", 7.5))
+    mem = Memory(dev).bind("1234")
+    gold = mem.save([0x1000], size=8)
+    assert len(gold) == 1
+    dev.write_mem("1234", 0x1000, _s.pack("<d", 0.0))
+    assert mem.read_float64(0x1000) == 0.0
+    assert mem.restore(gold) == 1
+    assert mem.read_float64(0x1000) == 7.5
+    assert mem.verify(gold) == []

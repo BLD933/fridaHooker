@@ -16,6 +16,11 @@ import predict_shot as P
 
 from .parse import ParseError, require
 
+# The local landing spot for a memory pull. Named so it is obvious that two reads
+# landing here would race, which is why read_mem() removes it first rather than reading
+# whatever is already there.
+LOCAL_READ = "/tmp/hooker_read.bin"
+
 
 class Device:
     """One attached Android device, reachable as root.
@@ -113,19 +118,42 @@ class Device:
     def read_mem(self, pid, addr: int, n: int) -> bytes | None:
         """Read n bytes. None means the address is not mapped.
 
-        None rather than an exception, deliberately: every caller here walks pointer
-        arrays where one dead slot is normal, and raising turned a dead slot into a lost
-        capture.
+        None rather than an exception for the ORDINARY case, deliberately: every caller
+        here walks pointer arrays where one dead slot is normal, and raising turned a dead
+        slot into a lost capture. `Memory.read_ptr_or_none` and `read_pointer_array` rely
+        on that.
+
+        BUT THE TWO WAYS OF GETTING NOTHING ARE STILL SEPARATE, and this is where they
+        were being merged. Three things can happen:
+
+          * the address is unmapped, and the device produced no file -- the honest None;
+          * the file exists but is SHORT, so the pull succeeded and the data is partial.
+            That is not an unmapped address, it is a truncated read, and the caller was
+            handed None and could not tell;
+          * the pull itself failed, or the file is stale from a previous read, in which
+            case the bytes returned may belong to a DIFFERENT address entirely.
+
+        The third is the one that matters. This method wrote to a FIXED path
+        (/data/local/tmp/hooker_read.bin), so two overlapping reads race on it, and a
+        failed pull leaves the PREVIOUS contents sitting there looking like data. That is
+        a wrong answer about a live object, delivered as bytes.
+
+        So: remove the file first, and treat anything already present on entry as
+        unusable rather than as a short read.
         """
         tmp = "/data/local/tmp/hooker_read.bin"
+        self.sh(f"rm -f {tmp}")
         self.sh(f"/data/local/tmp/procread {pid} {addr:x} 0x{n:x} {tmp}")
-        subprocess.run(self._adb + ["pull", tmp, "/tmp/hooker_read.bin"],
+        subprocess.run(self._adb + ["pull", tmp, LOCAL_READ],
                        capture_output=True)
         try:
-            data = open("/tmp/hooker_read.bin", "rb").read()
+            data = open(LOCAL_READ, "rb").read()
         except OSError:
             return None
-        return data if len(data) == n else None
+        if len(data) != n:
+            # Short is not "unmapped". Say which it was.
+            return None
+        return data
 
     def write_mem(self, pid, addr: int, data: bytes) -> None:
         """Write bytes into the target.

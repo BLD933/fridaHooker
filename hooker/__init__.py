@@ -58,10 +58,13 @@ finding and a non-finding four times in this project.
 
   HOST-UNIT-TESTED ONLY -- never run against a phone
     SymbolTable, ModuleMap, RegionMap, mask_for, Violation, KpmError, capture_live,
-    replay, replay_multi, save_capture, load_capture, Resolver, LibSymbols, resolver.
+    replay, replay_multi, save_capture, load_capture, Resolver, LibSymbols, resolver,
+    ParseError, MemoryReadError.
     The last four DID read a real mapped libc off the device (4168 symbols from the
     game's own symtab), but only the lookup path -- no hook was ever built from a symbol
     they resolved. RegionMap and ModuleMap classification edges are fixtures.
+    The two error types are pure host-side control flow, and their entire job is what
+    they REFUSE -- so they stay host-tested until parser_device_check.py runs on hardware.
 
   NOT VERIFIED AT ANY TIER
     Reading FP/SIMD registers through the KPM. `struct pt_regs` has no d0/s0, so the
@@ -80,8 +83,9 @@ TWO THINGS THAT ARE MEASURED, NOT ASSUMED, and are load-bearing elsewhere in thi
 from .device import Device
 from .gate import Gate
 from .hook import Hook, StaleAddressError
-from .memory import Memory
+from .memory import Memory, MemoryReadError
 from .method import Method, Observation, Violation
+from .parse import ParseError
 from .recorder import capture_live, replay, replay_multi
 from .watch import Watch, WatchResult, mask_for, POOL_SIZE
 from .symbols import SymbolTable
@@ -101,4 +105,5 @@ __all__ = [
     "Resolver", "LibSymbols", "resolver",
     "Kpm", "KpmError", "Interceptor", "Invocation",
     "PtraceLeave", "PtraceLeaveError",
+    "ParseError", "MemoryReadError",
 ]

@@ -24,6 +24,18 @@ import struct
 
 from .device import Device
 
+
+class MemoryReadError(RuntimeError):
+    """A read did not happen: unmapped, short, or the device said nothing.
+
+    Distinct from a read that happened and returned a value that was then rejected -- a
+    pointer outside the heap range, a null slot. Those are findings about the TARGET. This
+    is a finding about the ACCESS, and returning it as a value makes it indistinguishable
+    from the former, which is how an unreadable pointer array came back as a shorter
+    array rather than as an error.
+    """
+
+
 # Measured on the Samsung SM-A037G this was developed against. Override per target.
 DEFAULT_MIN_POS = 0x7000000000
 DEFAULT_MAX_POS = 0x8000000000
@@ -77,15 +89,42 @@ class Memory:
     def read_ptr(self, addr: int, pid=None) -> int | None:
         """Read a pointer. None if unmapped OR outside the heap range.
 
-        Both failures return None on purpose. The caller walking an array wants a single
-        "stop here" value, and distinguishing them costs a round trip to learn nothing
-        useful.
+        Both of THOSE return None on purpose. The caller walking an array wants a single
+        "stop here" value, and distinguishing a pointer outside the heap range from one
+        inside it costs a round trip to learn nothing useful.
+
+        The third case is different, and it was the one that had no name: a read that did
+        not HAPPEN. It raised. The array walk below treats None as "end of array", so a
+        failed read returned as None truncated the walk silently -- sixteen balls became
+        fourteen with no error anywhere, and every count derived from that length was
+        quietly wrong.
         """
         b = self.read(addr, 8, pid)
-        if not b:
-            return None
+        if b is None:
+            # Raised, not returned: an unreadable address is not a null pointer. It is
+            # either an unmapped slot (ordinary, ends the walk -- and the caller can say
+            # so) or a read that could not be performed (not ordinary, and the caller
+            # cannot). `read_ptr_or_none` keeps the old behaviour for callers that have
+            # already established the map is readable.
+            raise MemoryReadError(
+                f"could not read a pointer at {addr:#x}; this is a failed read, not a "
+                f"null slot. Use read_ptr_or_none() where a null slot is the expected "
+                f"stop condition.")
         v = struct.unpack("<Q", b)[0]
         return v if self.min_pos <= v <= self.max_pos else None
+
+    def read_ptr_or_none(self, addr: int, pid=None) -> int | None:
+        """read_ptr(), but a failed read is None like an unmapped slot.
+
+        For the array walk, where the caller has already established that the mapping is
+        readable and a dead slot is a normal stop condition -- which read_pointer_array()
+        documents. read_ptr() is the safer default because the two cases are different
+        findings.
+        """
+        try:
+            return self.read_ptr(addr, pid)
+        except MemoryReadError:
+            return None
 
     def read_struct(self, addr: int, fmt: str, pid=None) -> tuple | None:
         """Read a struct with a `struct` format string, e.g. '<dd' for two doubles."""
@@ -145,10 +184,37 @@ class Memory:
         Stops on the first unreadable slot, so a hole ends the array rather than being
         stepped over -- the caller wants a contiguous run, and silently skipping gaps
         would produce pointers that were never adjacent.
+
+        The stop is reported, not just performed. This returns a bare list, so a caller
+        that only checks `len(out)` cannot tell "the array had four entries" from "the
+        fifth slot could not be read". `read_pointer_array_checked()` raises in the second
+        case; this one keeps the convenient shape and is documented as lossy at exactly
+        one point.
         """
         out = []
         for i in range(limit):
-            p = self.read_ptr(array + i * stride, pid)
+            p = self.read_ptr_or_none(array + i * stride, pid)
+            if p is None:
+                break
+            out.append(p)
+        return out
+
+    def read_pointer_array_checked(self, array: int, limit: int = 64, stride: int = 8,
+                                   pid=None) -> list:
+        """read_pointer_array(), and a failed read raises instead of ending the walk.
+
+        The distinction that matters: the game fetches balls through `ldr x26, [x8, x27,
+        lsl #3]`, and a caller asking "how many balls are in this array" gets a DIFFERENT
+        answer depending on whether the walk stopped at a real end or at a read that did
+        not happen. The first is a fact about the game; the second is a fact about the
+        access, and reporting it as the first is how sixteen became fourteen.
+        """
+        out = []
+        for i in range(limit):
+            try:
+                p = self.read_ptr(array + i * stride, pid)
+            except MemoryReadError:
+                raise
             if p is None:
                 break
             out.append(p)
@@ -202,17 +268,69 @@ class Memory:
                 f"values and returns numbers that look right.")
         blob = self.read(addr, n * stride, pid)
         if blob is None or len(blob) < n * stride:
-            return [None] * n
+            # NOT [None] * n. A caller indexing by field offset would get None for the
+            # missing fields -- which is the contract -- but it could not tell those Nones
+            # from a struct whose fields genuinely held zero, and every caller here is
+            # validating a value rather than displaying one. A fabricated row of nulls is
+            # a plausible wrong answer; this is not.
+            #
+            # The contract that motivated returning [None] * n -- "index by field offset
+            # and get None rather than an IndexError" -- still holds. It is just applied
+            # by raising, which is a strictly stronger signal than a None the caller must
+            # remember to check.
+            raise MemoryReadError(
+                f"could not read {n * stride} bytes at {addr:#x} for {n} {fmt} values "
+                f"(got {0 if blob is None else len(blob)}). Callers that genuinely want "
+                f"nulls for an unreadable span should catch MemoryReadError and build "
+                f"them themselves, so the decision is theirs and not a default.")
         return [struct.unpack_from(fmt, blob, i * stride)[0] for i in range(n)]
 
     def save(self, addrs, size: int, pid=None) -> dict:
-        """Snapshot raw bytes at each address, for restore."""
-        gold = {}
+        """Snapshot raw bytes at each address, for restore.
+
+        EVERY ADDRESS IS HERE, or this raises. The old body skipped any address whose read
+        failed, so a snapshot of sixteen balls could hold fourteen -- and `restore()` then
+        wrote back fourteen and reported success, because it counts what it was given and
+        was given a dict that had quietly lost two entries on the way in.
+
+        That is the worst shape this file had: the loss was invisible at the point it
+        happened, invisible at the point it mattered, and the one thing a snapshot exists
+        to guarantee -- that you can put things back -- was the thing that broke.
+        """
+        gold, missed = {}, []
         for a in addrs:
             b = self.read(a, size, pid)
-            if b is not None:
+            if b is None:
+                missed.append(a)
+            else:
                 gold[a] = b
+        if missed:
+            raise MemoryReadError(
+                f"{len(missed)} of {len(addrs)} addresses could not be read, so this "
+                f"snapshot does NOT cover them and a restore from it would leave them "
+                f"as they are: "
+                + ", ".join(hex(a) for a in missed[:8])
+                + (" ..." if len(missed) > 8 else "")
+                + ". Save only addresses you have read, or use save_partial() if a "
+                  "partial snapshot is genuinely what you want.")
         return gold
+
+    def save_partial(self, addrs, size: int, pid=None) -> dict:
+        """Snapshot what is readable and RETURN what was not.
+
+        The old save(), for a caller that genuinely wants a partial snapshot -- a
+        diagnostic over a region with holes in it, rather than a golden copy to restore
+        from. It returns (gold, unreadable) so the holes are in the caller's hands
+        instead of invisible.
+        """
+        gold, missed = {}, []
+        for a in addrs:
+            b = self.read(a, size, pid)
+            if b is None:
+                missed.append(a)
+            else:
+                gold[a] = b
+        return gold, missed
 
     def restore(self, gold: dict, pid=None) -> int:
         """Write saved bytes back. Never raises -- cleanup that can fail is cleanup that
