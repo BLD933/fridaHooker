@@ -162,8 +162,31 @@ class Kpm:
         # give about the file it was asked about.
         out = self.device.sh(f"md5sum {self.kpm_path}", timeout=30)
         if not out:
-            return False
-        return out.split()[0] == _md5(local_kpm)
+            # NOT False, and the comment above says why in its own words: "a shell that
+            # cannot read it returns an error rather than a checksum -- which this
+            # function would report as 'does not match', the one answer it must never
+            # give about the file it was asked about."
+            #
+            # The comment described the bug and then shipped it. False is the finding
+            # that matters most in this file -- the resident module is not the local
+            # build -- and it is also what a caller gets when md5sum failed for any
+            # reason at all: the file was never pushed, the path is wrong, the shell
+            # could not read it, the device said nothing.
+            #
+            # So an unreadable file raises, and False now means only what it claims: both
+            # checksums were obtained and they differ.
+            raise KpmError(
+                f"could not read {self.kpm_path} to checksum it, so whether the resident "
+                f"module matches {local_kpm} is UNKNOWN. Returning False here would be "
+                f"the one answer this must never give -- 'the file is the wrong build' is "
+                f"a finding, and a failed read is not that finding.\n"
+                f"device said: {out.strip() or '(nothing)'}")
+        parts = out.split()
+        if len(parts) < 2 or len(parts[0]) != 32:
+            raise KpmError(
+                f"md5sum on {self.kpm_path} did not return a checksum. Expected "
+                f"'<32 hex digits>  <path>', got: {out.strip()!r}")
+        return parts[0] == _md5(local_kpm)
 
     # ---------------------------------------------------------------- transport
 

@@ -4877,3 +4877,35 @@ def test_replay_multi_accepts_the_hex_strings_save_capture_writes(dev):
     res = replay_multi({"format": 1, "tool": "rdmulti", "raw": MULTI,
                         "addrs": ["0x5fc5184928", "0x5fc51848f8"]}, device=dev)
     assert res[0x5FC5184928].traps == 60
+
+
+def test_kpm_verify_never_reports_a_wrong_build_from_a_failed_read():
+    """False is the finding that matters most in kpm.py, so it must mean what it says.
+
+    The comment above that branch already stated the defect -- "a shell that cannot read
+    it returns an error rather than a checksum -- which this function would report as
+    'does not match', the one answer it must never give" -- and then returned False
+    anyway. The comment described the bug and shipped it.
+    """
+    from hooker.kpm import Kpm, KpmError
+    d = FakeDevice()
+    d.sh_out = ""                       # md5sum produced nothing at all
+    k = Kpm(device=d)
+    try:
+        got = k.verify("/tmp/whatever.kpm")
+        raise AssertionError(f"an unreadable .kpm verified as {got!r}; False means "
+                             f"'the resident module is not the local build'")
+    except KpmError as e:
+        assert "UNKNOWN" in str(e), str(e)
+
+
+def test_kpm_verify_raises_on_output_that_is_not_a_checksum():
+    from hooker.kpm import Kpm, KpmError
+    d = FakeDevice()
+    d.sh_out = "md5sum: /data/local/tmp/kfrida.kpm: No such file or directory"
+    k = Kpm(device=d)
+    try:
+        k.verify("/tmp/whatever.kpm")
+        raise AssertionError("an md5sum error line was accepted as a checksum")
+    except KpmError as e:
+        assert "32 hex digits" in str(e), str(e)
