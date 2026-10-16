@@ -482,13 +482,27 @@ def _records_chain(device, path, timeout=300):
                 frame[k] = v
             continue
         # not in a chain: leaf fields
+        #
+        # BUG, found on device, and it is the exact failure this package is built to
+        # prevent: `vaddr_in_file` was mirrored to a flat key but `file` and `symbol`
+        # were not. Every consumer of a chain-parsed record reads the FLAT keys --
+        # _bucket() does `r.get("file")`, callers_of() does `bases.get(r["file"])`, and
+        # _chain_for() keys frames the same way. So a chain recording produced 31107
+        # records that all looked file-less, callers_of() answered "samples: 0" for an
+        # address hot_pcs() counted at 433, and that zero read exactly like the
+        # documented "nothing calls this". The docstring on callers_of even names this
+        # failure mode and I still could not tell it from a real answer.
+        #
+        # Mirror all three. `leaf` stays for callers that want the grouped view.
         if k == "vaddr_in_file" and "vaddr_in_file" not in cur:
             cur["leaf"] = {"vaddr_in_file": v}
             cur["vaddr_in_file"] = v          # keep the flat key _bucket() reads
         elif k == "file" and "leaf" in cur:
             cur["leaf"]["file"] = v
+            cur["file"] = v                   # flat mirror: what the consumers read
         elif k == "symbol" and "leaf" in cur:
             cur["leaf"]["symbol"] = v
+            cur["symbol"] = v
         else:
             cur[k] = v
     if cur:

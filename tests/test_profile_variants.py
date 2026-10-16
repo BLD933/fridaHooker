@@ -366,45 +366,24 @@ def test_report_vaddr_does_not_use_stdio():
 # ==========================================================================
 
 def _parse_chain(text):
-    """The shape profile._records_chain() produces, reimplemented here against the same
-    fixture so the test does not import the thing it is testing."""
-    recs, cur, frame, in_chain = [], None, None, False
-    for line in text.splitlines():
-        s = line.strip()
-        if s == "sample:":
-            if cur:
-                recs.append(cur)
-            cur, frame, in_chain = {}, None, False
-            continue
-        if cur is None or ":" not in s:
-            continue
-        k, _, v = s.partition(":")
-        v = v.strip()
-        if k == "callchain":
-            in_chain = True
-            cur["callchain"] = []
-            continue
-        if k not in ("vaddr_in_file", "thread_id", "file", "thread_name", "symbol"):
-            continue
-        if in_chain:
-            if k == "vaddr_in_file":
-                frame = {"vaddr_in_file": v}
-                cur["callchain"].append(frame)
-            elif frame is not None:
-                frame[k] = v
-            continue
-        if k == "vaddr_in_file" and "vaddr_in_file" not in cur:
-            cur["leaf"] = {"vaddr_in_file": v}
-            cur["vaddr_in_file"] = v
-        elif k == "file" and "leaf" in cur:
-            cur["leaf"]["file"] = v
-        elif k == "symbol" and "leaf" in cur:
-            cur["leaf"]["symbol"] = v
-        else:
-            cur[k] = v
-    if cur:
-        recs.append(cur)
-    return recs
+    """The REAL parser, not a copy of it.
+
+    This used to be a reimplementation "so the test does not import the thing it is
+    testing", and it carried the identical defect: the leaf's `file` and `symbol` were
+    stored only under `rec["leaf"]`, never mirrored to the flat keys every consumer reads.
+    So the copy agreed with the buggy original, 41 tests passed, and the bug shipped.
+
+    A reimplementation is not independence. It is a second chance to be wrong in the same
+    way, which is what happened. This now calls profile._records_chain() through a fake
+    device and asserts on what the production code actually produces.
+    """
+    from hooker import profile as _p
+
+    class _Fake:
+        def sh(self, cmd, timeout=300):
+            return text
+
+    return _p._records_chain(_Fake(), "ignored")
 
 
 def test_callchain_frames_are_parsed_innermost_first():
@@ -414,6 +393,45 @@ def test_callchain_frames_are_parsed_innermost_first():
     assert [f["symbol"] for f in chain] == ["main", "__libc_init"], chain
     assert recs[0]["leaf"]["symbol"] == "victim", "the leaf keeps its own fields"
     assert recs[0]["thread_id"] == "10920", "the scalar fields still parse"
+
+
+def test_leaf_file_and_symbol_are_mirrored_to_the_flat_keys():
+    """The bug that shipped: only vaddr_in_file was mirrored to a flat key.
+
+    _bucket(), callers_of() and _chain_for() all read `rec["file"]`. With the mirror
+    missing, a chain recording gave 31107 records that looked file-less on the device,
+    and callers_of() answered samples=0 for an address hot_pcs() had counted at 433 --
+    a zero that reads exactly like the real answer.
+    """
+    recs = _parse_chain(SAMPLE_WITH_CHAIN)
+    leaf = recs[0]
+    assert leaf["file"] == "/data/local/tmp/pt_spin", (
+        "flat 'file' is what module_bases() and callers_of() look up; without it every "
+        "chain-parsed sample falls out of attribution")
+    assert leaf["symbol"] == "victim", "flat 'symbol' likewise"
+    assert leaf["leaf"]["file"] == leaf["file"], "the grouped view stays consistent"
+    assert leaf["vaddr_in_file"] == "1a58", "the flat offset was already mirrored"
+
+
+def test_a_chain_recording_attributes_samples_rather_than_reporting_none():
+    """End-to-end: a record must resolve through module_bases() to an address.
+
+    This is the control for the bug above. It is not enough that the parser returns the
+    right string -- the whole point is that some other function can USE it.
+    """
+    from hooker import profile as _p
+
+    class _Fake:
+        def sh(self, cmd, timeout=300):
+            return SAMPLE_WITH_CHAIN
+
+    recs = _p._records_chain(_Fake(), "ignored")
+    assert recs
+    bases = {"/data/local/tmp/pt_spin": 0x400000}
+    got = [bases[r["file"]] + int(r["vaddr_in_file"], 16) for r in recs
+           if r.get("file") in bases]
+    assert got == [0x400000 + 0x1A58], (
+        "no sample resolved to an address, which callers_of() reports as samples=0")
 
 
 def test_a_record_without_show_callchain_has_no_chain_key():
