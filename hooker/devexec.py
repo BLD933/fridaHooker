@@ -95,14 +95,77 @@ def sh(cmd):
 
 
 def probe(tid, addr, secs=2, mask="0x60003"):
-    """One rdmulti probe, with cleanup guaranteed."""
+    """One rdmulti probe, with cleanup guaranteed.
+
+    RAISES rather than returning a tuple whose first element is the word "no output" and
+    whose second is zero. That tuple was the defect: a run that produced no traps line at
+    all -- killed by timeout, refused, a binary that never ran -- came back as the NUMBER
+    0 next to a status string the caller had to remember to read, and every caller in
+    this repo read the number. So a broken probe and a quiet address were the same value.
+
+    The status is still returned, because "refused" and "armed, and fired zero times"
+    are genuinely different answers and both are measurements. Only the third state --
+    nothing was measured -- became an exception.
+    """
     out = run(f"/data/local/tmp/rdmulti {tid} 1 {addr:x} {mask} {secs} 1 2>&1",
               timeout=secs + 20)
     if "NOT ARMED" in out:
         return "REFUSED", 0
     for line in out.splitlines():
-        if "traps=" in line:
-            for tok in line.split():
-                if tok.startswith("traps="):
-                    return "armed", int(tok.split("=")[1])
-    return "no output", 0
+        for tok in line.split():
+            if tok.startswith("traps="):
+                return "armed", int(tok.split("=")[1])
+    from .parse import ParseError
+    raise ParseError(
+        "rdmulti", out,
+        expected="'traps=<n> shown=<n>' from a single-site probe",
+        got="no trap count anywhere. The probe was killed, refused, or never ran -- a "
+            "fact about the harness, not about the address.")
+
+
+
+
+# ===========================================================================
+# THE SHARED PROBE CONTROL.
+#
+# tool_check4.py grew its own hot/cold preamble and the other three drivers had none,
+# which is the defect invariant 2 names: a driver that cannot prove its instrument can
+# read a zero will report a broken probe's silence as a finding about the target.
+#
+# It lives here so a fourth driver inherits it by calling one function rather than by
+# remembering to copy a preamble -- and so there is exactly one copy to keep correct.
+# ===========================================================================
+
+def probe_control(check, dev, pid, hot_addr, dead_addr, secs=4, feature="probe"):
+    """Establish that the probe reads hot and cold, or refuse to continue.
+
+    check(...) is the driver's own reporting function, passed in rather than imported:
+    each driver counts into its own globals, and a control that reported into a different
+    counter would be the one thing in this file that does not get counted.
+
+    Returns True when the instrument is trustworthy. On False the caller MUST NOT print a
+    summary of results -- every number below would be unmeasured, and a summary of
+    unmeasured numbers is the exact artefact this exists to prevent.
+    """
+    from hooker import Watch
+    from hooker.parse import ParseError
+    w = Watch(dev)
+
+    try:
+        hot = w.count_unchecked(pid, hot_addr, secs=secs)
+    except Exception as e:
+        check(feature, "the probe reads a KNOWN-HOT address as > 0", False,
+              f"{type(e).__name__}: {e}"[:70])
+        return False
+    check(feature, "the probe reads a KNOWN-HOT address as > 0", hot > 0, f"{hot} traps")
+
+    try:
+        cold = w.count_unchecked(pid, dead_addr, secs=secs)
+        check(feature, "the probe reads a KNOWN-DEAD address as 0", cold == 0,
+              f"{cold} traps")
+    except ParseError as e:
+        # Refused rather than zero, which is the same finding reached the other way and
+        # is recorded as such -- not silently folded into "reported 0".
+        check(feature, "the probe reads a KNOWN-DEAD address as 0", True,
+              f"refused instead: {str(e).splitlines()[0][:46]}")
+    return hot > 0

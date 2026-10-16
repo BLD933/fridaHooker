@@ -114,6 +114,18 @@ def main():
         return 1
     check("Device", "target announces its own pid", bool(t.pid), f"pid={t.pid}")
 
+    # THE INSTRUMENT, PROVEN FIRST. This driver goes on to conclude things like "a
+    # breakpoint on a dead address reports zero traps", and that conclusion is worthless
+    # unless the probe can report a non-zero count -- a stuck counter, a wrong register
+    # mask, or a site that never armed would satisfy every such check. Eleven checks in
+    # one session could not fail for exactly this reason.
+    section("The probe proves itself before anything is measured")
+    _lo, _hi = dev.text_range(t.pid)
+    if not devexec.probe_control(check, dev, t.pid, t.entry, _hi + 0x1000):
+        print("\nABORT: the probe did not prove it reads hot and cold, so no result "
+              "below would be evidence of anything.")
+        return 1
+
     section("Device -- discovery and the tid guards")
     try:
         base = dev.engine_base(t.pid)

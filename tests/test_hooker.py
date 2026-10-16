@@ -5089,3 +5089,79 @@ def test_a_good_snapshot_still_works_and_restores(dev):
     assert mem.restore(gold) == 1
     assert mem.read_float64(0x1000) == 7.5
     assert mem.verify(gold) == []
+
+
+# ===========================================================================
+# EVERY DRIVER PROVES ITS INSTRUMENT BEFORE IT BELIEVES A RESULT.
+#
+# Invariant 2, applied to the four device drivers rather than to the library. A driver
+# that concludes "this did not fire" without proving its probe can report a non-zero
+# count cannot tell a broken harness from a quiet target -- and eleven checks in one
+# session could not fail for exactly that reason.
+#
+# Source inspection, because the alternative is running four drivers against a phone
+# that is not attached. It is weaker than executing them and says so; the shape it
+# catches is the one that actually happened, a driver edited without the control.
+# ===========================================================================
+
+import pathlib
+import re
+
+DRIVERS = ("tool_check.py", "tool_check2.py", "tool_check3.py", "tool_check4.py",
+           "parser_device_check.py")
+
+
+def test_every_device_driver_proves_its_probe_before_reporting_results():
+    for name in DRIVERS:
+        src = pathlib.Path(name).read_text()
+        assert "probe_control(" in src, \
+            f"{name} has no probe control -- a driver that cannot prove its probe reads " \
+            f"a zero will report a broken harness as a finding about the target"
+
+
+def test_a_driver_that_calls_the_control_must_also_refuse_to_summarise_without_it():
+    """Calling the control and ignoring its verdict is worse than not calling it.
+
+    It reads as though the check happened. The old tool_check4 copy did exactly this:
+    `_probe_ok = True` on the way out regardless of whether the hot-address check had
+    just failed, so a driver with a broken probe still printed a summary of unmeasured
+    results.
+    """
+    for name in DRIVERS:
+        src = pathlib.Path(name).read_text()
+        if "probe_control(" not in src:
+            continue
+        assert re.search(r"if not devexec\.probe_control\(", src) or \
+            re.search(r"if not _probe_ok:", src), \
+            f"{name} calls probe_control() but never checks what it returned, so a " \
+            f"failed control changes nothing"
+
+
+def test_the_control_checks_both_a_hot_and_a_cold_address():
+    """One half is not a control.
+
+    A probe stuck at zero passes a hot-only check; a probe that always reports nonzero
+    passes a cold-only one. Both must be present, and they are separate checks for that
+    reason.
+    """
+    src = pathlib.Path("hooker/devexec.py").read_text()
+    body = src[src.index("def probe_control("):]
+    assert "KNOWN-HOT" in body and "KNOWN-DEAD" in body, \
+        "the control must read a known-hot and a known-dead address"
+
+
+def test_devexec_probe_raises_instead_of_returning_zero():
+    """It returned ("no output", 0), and every caller read the 0.
+
+    A run that produced no traps line at all -- killed by timeout, refused, a binary
+    that never ran -- came back as the NUMBER 0 next to a status string the caller had
+    to remember to read. So a broken probe and a quiet address were the same value.
+    """
+    import inspect
+    from hooker import devexec
+    src = inspect.getsource(devexec.probe)
+    assert '"no output", 0' not in src, \
+        "probe() must not return a zero for a run that measured nothing"
+    assert "ParseError" in src, "it must raise instead"
+    # ...and "refused" is still a measurement, so the tuple survives for that case.
+    assert '"REFUSED", 0' in src

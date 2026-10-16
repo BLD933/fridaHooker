@@ -127,6 +127,20 @@ def main():
         return 1
     print(f"pt_spin pid={t.pid} base={t.base:#x} entry={t.entry:#x}", flush=True)
 
+    # THE INSTRUMENT, PROVEN BEFORE ANY RESULT IS BELIEVED. A driver that has not
+    # established its probe can read a zero reports a broken probe's silence as a finding
+    # about the target -- which is how a 66MB engine came to be reported as not
+    # executing. Both halves are needed: a probe stuck at zero fails the hot case, one
+    # that always reports nonzero fails the cold case, and a probe that cannot read the
+    # map at all fails by refusing rather than by answering.
+    section("The probe proves itself before anything is measured")
+    lo, hi = dev.text_range(t.pid)
+    if not devexec.probe_control(check, dev, t.pid, t.entry, hi + 0x1000):
+        print("\nABORT: the probe did not prove it reads hot and cold, so no result "
+              "below would be evidence of anything.")
+        t.stop()
+        return 1
+
     # ---------------------------------------------------------------- Watch
     section("Watch -- hardware breakpoints, hot vs dead")
     try:

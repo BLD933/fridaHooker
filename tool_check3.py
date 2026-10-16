@@ -57,6 +57,40 @@ def main():
     print("=== PtraceLeave -- the .text-free write, through the package API ===",
           flush=True)
 
+    # THE INSTRUMENT, PROVEN FIRST. For this driver the instrument is the tracer, and
+    # its failure mode is quieter than perf's: a SEIZE that is refused, or a single-step
+    # that cannot leave a blocked thread, produces NO REPORT AT ALL -- and "no report" is
+    # exactly what a failed hook looks like from below. So the control is a perf probe on
+    # the SAME tid and the SAME hot address the hook will walk to: if the target is not
+    # running that code, the hook was never going to land and every check below would be
+    # reading a void.
+    #
+    # PtraceLeave starts its own target, so this runs one here and stops it, rather than
+    # reaching into a class this file does not have.
+    devexec.sh("pkill -9 -f pt_spin")
+    devexec.sh("rm -f /data/local/tmp/ptt.out")
+    devexec.run("/data/local/tmp/pt_spin </dev/null > /data/local/tmp/ptt.out 2>&1 &")
+    _pid = _entry = None
+    for _ in range(25):
+        _o = devexec.run("cat /data/local/tmp/ptt.out")
+        for _l in _o.splitlines():
+            if "VICTIM=" in _l:
+                _pid = int(_l.split("PID=")[1].split()[0], 0)
+                _entry = int(_l.split("VICTIM=")[1].split()[0], 0)
+        if _pid:
+            break
+        time.sleep(1)
+    if not _pid:
+        print("  pt_spin never started; every check below would be void")
+        return 1
+    _lo, _hi = dev.text_range(_pid)
+    if not devexec.probe_control(check, dev, _pid, _entry, _hi + 0x1000):
+        print("\nABORT: the probe did not prove it reads hot and cold, so no result "
+              "below would be evidence of anything.")
+        devexec.sh("pkill -9 -f pt_spin")
+        return 1
+    devexec.sh("pkill -9 -f pt_spin")
+
     with hooker.PtraceLeave(device=dev, remote="/data/local/tmp/onleave2") as h:
         h.start_target(SPIN, "/data/local/tmp/pt_spin")
         print(f"  pid={h.pid} entry={h.entry:#x} base={h.base:#x}", flush=True)

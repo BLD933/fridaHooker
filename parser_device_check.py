@@ -84,16 +84,16 @@ def main():
     w = hooker.Watch(dev)
 
     print("\n=== 1/2. the control pair: the parser reads hot AND cold ===")
-    hot = w.count_unchecked(t["pid"], t["entry"], secs=4)
-    check("hot address reports > 0", hot > 0, f"{hot} traps")
-
+    # The shared control, the same one all four drivers call. It used to be inlined here
+    # and that is the defect this pass is about: a fifth copy is a fifth thing that can
+    # drift from the other four, and the copy in tool_check4 had already set its verdict
+    # flag unconditionally.
     lo, hi = dev.text_range(t["pid"])
-    try:
-        cold = w.count_unchecked(t["pid"], hi + 0x1000, secs=4)
-        check("cold address reports 0", cold == 0, f"{cold} traps")
-    except ParseError as e:
-        check("cold address reports 0 (refused instead)", True,
-              f"ParseError, which is also correct: {str(e).splitlines()[0][:50]}")
+    if not devexec.probe_control(check, dev, t["pid"], t["entry"], hi + 0x1000,
+                                 feature="control"):
+        print("\nABORT: the probe did not prove it reads hot and cold, so no result "
+              "below would be evidence of anything.")
+        return 1
 
     print("\n=== 3/4/5. a broken probe RAISES instead of reporting zero ===")
     # A real command the device cannot run. `rdwatch` with an unparsable mask exits on its
