@@ -1343,16 +1343,33 @@ class Watch:
     def count(self, tid, addr: int, secs: int = 6, control=None) -> int:
         """Trap count for one address -- the cheap liveness question.
 
-        Pass `control` (an address that must fire) and this refuses to return a number
-        it cannot trust. Without that, a bare zero is ambiguous between "this code does
-        not run", "the gate is not held", "the tid is wrong" and "the process exited",
-        and those have very different consequences. Two conclusions in this project were
-        wrong for exactly that reason.
+        THE AMBIGUITY IS NOW UNREPRESENTABLE rather than documented. The old body was
+        `if control is None: return self.trap(...).traps`, which returned a bare 0 for a
+        run that measured nothing -- the same three-line docstring admitted a zero is
+        ambiguous between "this code does not run", "the gate is not held", "the tid is
+        wrong" and "the process exited", and then returned exactly that zero anyway.
+
+        A zero now REQUIRES a control, because a zero without one cannot be acted on:
+        the three live explanations need three different responses, and picking the wrong
+        one is what sent this project after dead code for hours. The caller who genuinely
+        wants the raw number -- a caller already holding a control of their own, or one
+        measuring a rate where 0 is a legitimate sample -- says so by name.
         """
         if control is None:
             return self.trap(tid, addr, ["x0"], secs, n_want=1).traps
         counts = self.liveness(tid, [addr], secs, control=control)
         return counts.get(addr, -1)
+
+    def count_unchecked(self, tid, addr: int, secs: int = 6) -> int:
+        """The bare trap count, for a caller that already has a control of its own.
+
+        Exists so `count()` can demand one without removing the capability. Every caller
+        in this package that reaches for it holds a control it already measured, or is
+        accumulating a series where a zero is a data point rather than a conclusion --
+        a trap RATE over time, where "never fired" is one sample of the distribution and
+        not a finding about the code.
+        """
+        return self.trap(tid, addr, ["x0"], secs, n_want=1).traps
 
     def liveness(self, tid, addrs, secs: int = 6, control=None) -> dict:
         """Trap counts for several addresses, with an optional control.

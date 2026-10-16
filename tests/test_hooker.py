@@ -4678,3 +4678,105 @@ def test_probesites_that_stopped_early_names_the_sites_it_never_measured(maps_de
         raise AssertionError("a site with no ADDR line was dropped silently")
     except ParseError as e:
         assert "0xbbb" in str(e)
+
+
+# ===========================================================================
+# THE CONTROL: a conclusion of "it did not fire" has to be earned.
+#
+# Invariant 2. A driver that cannot prove it CAN read a zero has no way to tell a quiet
+# target from a broken harness, and this project has drawn that distinction wrong eleven
+# times. The suite below asserts the machinery, including the one that is easy to get
+# backwards: a zero is only meaningful WITH a control, and refusing to return a bare one
+# is what forces the caller to supply it.
+# ===========================================================================
+
+def test_count_without_a_control_returns_a_bare_zero_and_must_be_asked_for_by_name():
+    """count() still works with no control -- because a control is OPTIONAL, not implied.
+
+    The fix here is not "count() refuses without a control". That would break every caller
+    accumulating a rate, where a zero is one sample rather than a conclusion. The fix is
+    that the bare number has a NAME, so choosing it is a decision rather than a default.
+    """
+    from hooker import Watch
+    d = FakeDevice()
+    d.sh_out = ("tid=1 addr=0x500 ring=[0x1000,0x9000) slots=1 (mask=0x1)\n"
+                "slot order: x0\n"
+                "traps=0 shown=0 head=0 tail=0 lost=0 lapped=0\n")
+    w = Watch(d)
+    assert w.count_unchecked(1, 0x500, secs=2) == 0
+    # ...and it exists as its own name, which is the whole point.
+    assert "count_unchecked" in dir(w)
+
+
+def test_liveness_raises_when_the_control_is_silent(scan_dev, dev):
+    """The mechanism the control exists for, tested at the layer below count().
+
+    A silent control invalidates every count taken alongside it: the probe was measuring
+    nothing, so "no movement" and "the aim function is dead" are the same observation.
+    """
+    from hooker import Watch
+    # The control IS reported, and reports zero. That is the silent control: the sweep
+    # ran, every site was measured, and the address that was supposed to fire did not.
+    # (An absent ADDR line for the control is a different thing entirely -- that is the
+    # parser refusing, not the probe being quiet.)
+    dev.sh_out = ("ADDR 0xCCC TRAPS 0\n"
+                  "ADDR 0xAAA TRAPS 0\n"
+                  "ADDR 0xBBB TRAPS 0\n"
+                  "=== done ===\n")
+    w = Watch(scan_dev)
+    try:
+        w.liveness(1, [0xAAA, 0xBBB], secs=2, control=0xCCC)
+        raise AssertionError("a silent control must invalidate the run")
+    except RuntimeError as e:
+        assert "measure nothing" in str(e), str(e)
+
+
+def test_liveness_returns_real_counts_when_the_control_fires(scan_dev, dev):
+    """The other half: a firing control leaves the numbers alone. It must not be a
+    ritual that makes every run look broken."""
+    from hooker import Watch
+    dev.sh_out = ("ADDR 0xCCC TRAPS 91\n"
+                  "ADDR 0xAAA TRAPS 12\n"
+                  "ADDR 0xBBB TRAPS 0\n"
+                  "=== done ===\n")
+    w = Watch(scan_dev)
+    got = w.liveness(1, [0xAAA, 0xBBB], secs=2, control=0xCCC)
+    assert got[0xAAA] == 12
+    assert got[0xBBB] == 0, "a zero beside a firing control is a REAL zero"
+    assert w.count(1, 0xBBB, secs=2, control=0xCCC) == 0
+
+
+def test_a_gate_that_did_not_stick_refuses_before_any_measurement(dev):
+    """Rule 1 at the gate. Every measurement under an unheld gate is of a closed gate.
+
+    This is the one control that cannot be skipped by forgetting an argument -- the gate
+    verifies its own hold on entry, and a caller cannot opt out without editing it.
+    """
+    from hooker import Gate, Hook, Memory
+    import pytest
+    h = Hook.__new__(Hook)          # no device: constructed around the fake below
+    h.package = "pt_spin"
+    h.device = dev
+    h.memory = Memory(dev)
+    h._pid = "1234"                 # pid is a read-only property over _pid
+    h.memory.read_byte = lambda addr, pid=None: 0   # the target resets it immediately
+    h.memory.read = lambda addr, n, pid=None: b"\x00"
+    dev.hold_byte = lambda *a, **k: None
+    with pytest.raises(RuntimeError, match="did not stick"):
+        with Gate(h, 0x7000, value=1):
+            pass
+
+
+def test_validate_filter_rejects_a_filter_that_agrees_with_nothing():
+    """Rule 5. A pattern returning 25253 hits and its adjacent half returning 0 is a mask
+    that is not filtering, not a discovery."""
+    from hooker.method import Method
+    from hooker import Violation
+    with pytest.raises(Violation):
+        Method.validate_filter(25253, control_result=0, what="displacement mask")
+    # Agreement is allowed; a contradiction in either direction is not.
+    assert Method.validate_filter(0, control_result=0, what="x") == 0
+    assert Method.validate_filter(7, control_result=3, what="x") == 7
+
+
+import pytest   # noqa: E402  -- used by the tests above, imported late on purpose

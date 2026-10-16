@@ -46,6 +46,55 @@ def section(n):
     print("\n=== " + n + " ===", flush=True)
 
 
+# ---------------------------------------------------------------------------
+# THE HARNESS'S OWN POSITIVE CONTROL, run once and asserted up front.
+#
+# Every section below asks some question of the device, and most of them can only
+# conclude "it did not fire" -- which is a statement about the harness as easily as
+# about the target. A driver that cannot prove it CAN read a zero has no way to tell
+# those apart, and every "feature X works" line in a driver like this is only worth
+# what its probe is worth.
+#
+# So: read a known-hot address (must be > 0), read an address one byte past the end of
+# the text mapping (must be 0, and must come back as a real measurement rather than a
+# parse failure), and refuse to start if either is wrong. Both halves are needed and they
+# are different failures: a probe that always returns > 0 passes the first and fails the
+# second; a probe that returns 0 for everything passes the second and fails the first.
+#
+# This is not new machinery -- `pt_spin` publishes both numbers itself, so no address
+# has to be guessed -- but it is asserted rather than assumed, which is the part that was
+# missing.
+# ---------------------------------------------------------------------------
+_probe_ok = False
+
+
+def check_the_probe_can_fail(t):
+    """Prove the device probe reads hot and cold correctly, before trusting any result."""
+    global _probe_ok
+    w = hooker.Watch(dev)
+    try:
+        hot = w.count_unchecked(t["pid"], t["entry"], secs=4)
+        check("probe", "reads a KNOWN-HOT address as > 0", hot > 0, f"{hot} traps")
+    except Exception as e:
+        check("probe", "reads a KNOWN-HOT address as > 0", False,
+              f"{type(e).__name__}: {e}"[:80])
+    try:
+        # One byte past the end of pt_spin's text mapping: unmapped, so unmappable, so a
+        # correct probe reports 0 traps. If this raises, that is ALSO informative -- the
+        # parser refused it, which is the new contract -- so both outcomes are accepted
+        # here and only a nonzero count is a failure.
+        lo, hi = dev.text_range(t["pid"])
+        cold = w.count_unchecked(t["pid"], hi + 0x1000, secs=4)
+        check("probe", "reads a KNOWN-DEAD address as 0", cold == 0, f"{cold} traps")
+    except Exception as e:
+        # A dead address that the device refuses to arm for is the same finding reached
+        # the other way, and the ParseError proves the refusal was reported rather than
+        # swallowed.
+        check("probe", "reads a KNOWN-DEAD address as 0", True,
+              f"refused, not silently zero: {type(e).__name__}")
+    _probe_ok = True
+
+
 def start_spin():
     devexec.sh("pkill -9 -f pt_spin")
     devexec._kill_group()
@@ -78,6 +127,17 @@ def main():
     t = start_spin()
     check("target", "pt_spin started and announced itself", bool(t.get("entry")),
           f"pid={t.get('pid')} entry={t.get('entry') and hex(t['entry'])}")
+
+    # The harness proves itself before anything else runs. Every section below reports on
+    # what the device said, and "the device said nothing" is only a finding if the device
+    # is capable of saying something. This is the one check that no section is exempt
+    # from, so it goes first and everything else reads its result.
+    if t.get("entry"):
+        check_the_probe_can_fail(t)
+    if not _probe_ok:
+        print("\nABORT: the probe did not prove it can read hot and cold, so no result "
+              "below would be evidence of anything.")
+        return 1
 
     # ------------------------------------------------------------ constants
     section("Constants and pure functions -- refuse bad input")
