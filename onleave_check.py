@@ -74,7 +74,17 @@ def start(mode="exit"):
     ready = False
     for _ in range(40):
         out = sh("cat /data/local/tmp/bte.out")
-        if "GATE" in out and "RETADDR" not in out:
+        # The banner, NOT "GATE". btshape prints SHAPE/SIZE/OFFS/SET and then blocks
+        # in read() on the FIFO, and "GATE   released" is printed only AFTER that read
+        # returns. So waiting for "GATE" waited for the very event the gate exists to
+        # postpone -- the process sits there printing nothing, and the wait ran the full
+        # 20s and then declared the target dead. It was alive the whole time, parked.
+        #
+        # "and RETADDR not in out" was an attempt to catch that state from the other
+        # side, and it cannot work either: RETADDR is printed by run_exit, which is
+        # never reached until the gate opens. The banner is the only thing btshape
+        # prints before blocking, so it is the only honest readiness signal.
+        if "SHAPE" in out and "GATE" not in out and "RETADDR" not in out:
             ready = True
             break
         time.sleep(0.5)
