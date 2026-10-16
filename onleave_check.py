@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hooker import Hook
 
 FIFO = "/data/local/tmp/btg"
+BTE_OUT = "/data/local/tmp/bte.out"
 SENTINEL = 0x0000FEED0000CAFE
 CLI = "/data/local/tmp/kfrida_cli"
 
@@ -54,14 +55,40 @@ def start(mode="exit"):
     time.sleep(1)
     sh(f"rm -f {FIFO}")
     sh(f"mkfifo {FIFO}")
-    sh(f"nohup /data/local/tmp/btshape {mode} </dev/null > "
-       f"/data/local/tmp/bte.out 2>&1 &")
+    sh(f"nohup /data/local/tmp/btshape {mode} </dev/null > {BTE_OUT} 2>&1 &")
+    # The wait below was a bare `for ... break` with nothing after it, so a target
+    # that never reached the gate fell through SILENTLY and the next two lines
+    # raised on output that was never produced:
+    #
+    #   pid = sh("pidof btshape").split()[0]      -> IndexError
+    #   re.search(r"SHAPE\s+(0x[0-9a-f]+)", out)   -> AttributeError
+    #
+    # Both name neither the target nor the reason, so a btshape that died on startup
+    # -- a stale root-owned FIFO, a missing binary, a bad mode argument -- read as a
+    # hook failure. Seen exactly that: two runs reported an IndexError at line 64 and
+    # were diagnosed as "the target process isn't running", which was the symptom
+    # rather than the cause.
+    #
+    # So: ask whether the wait actually succeeded, and if it did not, hand back the
+    # device's own output, which is where the reason is.
+    ready = False
     for _ in range(40):
         out = sh("cat /data/local/tmp/bte.out")
         if "GATE" in out and "RETADDR" not in out:
+            ready = True
             break
         time.sleep(0.5)
-    pid = sh("pidof btshape").split()[0]
+    if not ready:
+        raise SystemExit(
+            f"btshape never reached its gate in 20s, so there is nothing to hook.\n"
+            f"mode={mode}  (run 'btshape' by hand for the usage)\n"
+            f"--- {BTE_OUT} says ---\n{(out or '(no output at all)').strip()[-1500:]}\n")
+    pids = sh("pidof btshape").split()
+    if not pids:
+        raise SystemExit(
+            f"btshape printed its gate but is not in pidof -- it exited between the\n"
+            f"two. Last output:\n{(out or '(empty)').strip()[-1500:]}\n")
+    pid = pids[0]
     shape = int(re.search(r"SHAPE\s+(0x[0-9a-f]+)", out).group(1), 16)
     return pid, shape, shape - nm_addr("g_shape") + nm_addr("oneshot")
 
@@ -110,14 +137,28 @@ print("  " + kpm.list_hooks().strip().replace("\n", "\n  "))
 # ---------------------------------------------------------------- and again
 print("\n=== a second call: the body runs, the caller gets our value ===")
 # oneshot is one-shot, so restart and let it be called again under the leave rule.
-# cleanup() BEFORE the kill, not after: the rules belong to the module and outlive the
-# process they were armed on, so a bare pkill leaves two of them live. Three phases do
-# that and the fourth attach then fails with "remote patch failed" -- which names
-# neither the pool nor the leak, and reads as a hardware problem.
+# start() calls cleanup() FIRST, before it arms anything, and the ordering matters
+# for the same reason the comment used to give -- the rules belong to the module and
+# outlive the process they were armed on, so a bare pkill leaves two of them live.
+#
+# This phase used to call cleanup() HERE as well, which was a double detach: start()
+# already does it, and the second one landed BETWEEN the arm at entry2 and the
+# write_ret a few lines below, so hw_rule_clear() had just zeroed captured_lr and the
+# rule with it. The refusal that followed --
+#
+#   ERR: hw address not hooked
+#
+# names an address, so it reads as "you armed at the wrong one". It was neither: the
+# rule was armed, and the return address that write_ret needs had been erased by our
+# own cleanup a moment earlier. Observed exactly that, twice.
 cleanup()
 sh("pkill -9 -f btshape")
 time.sleep(1)
 pid2, shape2, entry2 = start()
+# start() above already did this one, BEFORE it armed at entry2. See the note above:
+# a second detach here lands between the arm and the write_ret and erases
+# captured_lr, which is what produces the misleading "hw address not hooked".
+kpm.attach(int(pid2))
 kpm.attach(int(pid2))
 kpm.arm(int(pid2), f"0x{entry2:x}")
 
