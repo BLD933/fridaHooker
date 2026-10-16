@@ -56,10 +56,17 @@ finding and a non-finding four times in this project.
     Same probes, no thread contention and no packing. Everything in the row above was
     true here first, and Interceptor's per-call shape was only exercised here.
 
+  DEVICE-VERIFIED against the live game (com.miniclip.eightballpool, 374 threads)
+    HotRegionHunter, HotRegion, SymbolResolver.
+    profile/profile_variant/profile_thread/report_vaddr/callers_of all ran against
+    pid 18921 with the libc control firing 178830-196303 traps per run. The hunter's
+    hunt() found the 66MB engine mapping at 5676 samples and verified it by trap;
+    SymbolResolver dumped the image and disassembled the hot window to valid ARM64.
+
   HOST-UNIT-TESTED ONLY -- never run against a phone
     SymbolTable, ModuleMap, RegionMap, mask_for, Violation, KpmError, capture_live,
     replay, replay_multi, save_capture, load_capture, Resolver, LibSymbols, resolver,
-    ParseError, MemoryReadError.
+    ParseError, MemoryReadError, ResolveError.
     The last four DID read a real mapped libc off the device (4168 symbols from the
     game's own symtab), but only the lookup path -- no hook was ever built from a symbol
     they resolved. RegionMap and ModuleMap classification edges are fixtures.
@@ -83,6 +90,8 @@ TWO THINGS THAT ARE MEASURED, NOT ASSUMED, and are load-bearing elsewhere in thi
 from .device import Device
 from .gate import Gate
 from .hook import Hook, StaleAddressError
+from .hunter import HotRegion, HotRegionHunter
+from .symbol_resolve import SymbolResolver, ResolveError
 from .memory import Memory, MemoryReadError
 from . import profile
 from .method import Method, Observation, Violation
@@ -106,5 +115,6 @@ __all__ = [
     "Resolver", "LibSymbols", "resolver",
     "Kpm", "KpmError", "Interceptor", "Invocation",
     "PtraceLeave", "PtraceLeaveError",
+    "HotRegion", "HotRegionHunter", "SymbolResolver", "ResolveError",
     "ParseError", "MemoryReadError",
 ]

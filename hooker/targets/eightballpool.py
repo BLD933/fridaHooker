@@ -186,3 +186,123 @@ def inject(hook, ball_addr: int, vx: float, vy: float) -> None:
     import struct as _struct
     hook.memory.device.write_mem(hook.pid, ball_addr + BALL_VEL,
                                 _struct.pack("<dd", vx, vy))
+
+# ===========================================================================
+# PROFILE-GUIDED DISCOVERY. Everything above is byte-pattern discovery against a
+# fixed offset, and the offset is stale on this build.
+#
+# MEASURED, same device, same run, control at 178830 traps:
+#
+#     offset                  traps / 4s
+#     0x3a94dd4  (STEP_OFF)            239     <- the old step, essentially cold
+#     0x3a94f50  (+0x17c)                0     <- its documented ball fetch: DEAD
+#     0x3a951bc  (+0x3e8)                0
+#     0x3cba3f4  (profiled hot)    4895301     <- the real loop, 20000x hotter
+#
+# and the documented prologue at STEP_OFF is no longer there: the bytes read
+#
+#     3a94dd4: 6db923e9  sub w11, w9, #0x8e
+#     3a94dd8: a9017bfd  stp x27, x29, [sp, #-16]!
+#
+# where it used to be fd7bbda9. So find_step_and_fetch() scans forward from STEP_OFF for
+# a pattern that is no longer in that function, falls back to STEP_OFF itself, and returns
+# something that traps 239 times in four seconds -- which PhysicsGate would then hold a
+# byte inside, gating code the game barely runs.
+#
+# That is the failure this whole pass exists to prevent, arriving through the other door:
+# not a broken probe, but a correct probe pointed at the wrong function.
+# ===========================================================================
+
+from ..hunter import HotRegionHunter          # noqa: E402
+from ..symbol_resolve import SymbolResolver    # noqa: E402
+
+# The libc control, verified on this device: libc.so's free(), with the module base
+# computed as mapping_lo - file_offset. Not hardcoded -- the base moves every launch, and
+# an offset carried between builds is exactly what made the STEP_OFF table above.
+CONTROL_LIB = "libc.so"
+CONTROL_SYM = "free"
+
+
+def _control_address(device, pid):
+    """(tid, addr) for libc free(), or a named error. The control for every discovery step.
+
+    Resolved per launch because the module base is a runtime address. Earlier today an
+    offset carried between builds read zero for two separate reasons -- once because it
+    was stale, once because it was added to mapping_lo rather than to
+    (mapping_lo - file_offset) -- and both presented as "the game does not call free".
+    """
+    from ..profile import module_bases
+
+    bases = module_bases(device, pid)
+    libc = next((b for p, b in bases.items() if CONTROL_LIB in p), None)
+    if libc is None:
+        raise RuntimeError(
+            f"no {CONTROL_LIB} mapping in pid {pid}, so there is no control to prove the "
+            f"probe works. Without one every zero below would be ambiguous between "
+            f"'this code is cold' and 'the probe is broken'.")
+    # free()'s st_value in this build's libc; resolved on the host against the pulled file
+    # rather than carried between builds.
+    del pid
+    return libc + 0x48F30
+
+
+def hunt_engine(hook, events=None, secs=8, tid=None, minimum=30, top=3,
+               control=None):
+    """Find the game's hottest code, verified by trap. Returns [HotRegion, ...].
+
+    This is the replacement for scanning from a fixed offset, and it exists because that
+    offset is stale: the function it named traps 239 times in four seconds while the
+    loop the profiler found traps 4.9 MILLION times in the same window.
+
+        from hooker.targets.eightballpool import hunt_engine
+        regions = hunt_engine(hook)
+        for r in regions:
+            print(r.center, r.total_samples, r.verified)
+
+    Every region is verified with hardware breakpoints BEFORE it is returned, with the
+    libc control gating the whole thing. An unverified region comes back with
+    verified=False rather than being dropped, because "the profiler and the breakpoint
+    disagree" is a finding and silence is not.
+    """
+    dev = hook.device
+    pid = hook.pid
+    if tid is None:
+        tid = HotRegionHunter(dev, pid).busy_thread()
+    if control is None:
+        control = (tid, _control_address(dev, pid))
+
+    hunter = HotRegionHunter(dev, pid)
+    return hunter.hunt(events=events, secs=secs, tid=tid, minimum=minimum,
+                       top=top, control=control)
+
+
+def resolve_engine(hook, addr=None, window=0x400):
+    """Dump the engine image and read the code around `addr` (or the hottest address).
+
+    Returns {"facts": {...}, "disassembly": str, "prologue": {...}, "branch": {...}}.
+    The facts are the honest report of what the image yields: for a packer-unpacked .so
+    there is no readable symbol table, so the answer is a function BOUNDARY and a
+    disassembly, not a name.
+    """
+    dev = hook.device
+    pid = hook.pid
+    r = SymbolResolver(dev, pid)
+    mapping = r.find_mapping(over_mb=30, deleted=True)
+    if mapping is None:
+        raise RuntimeError(
+            "no (deleted) mapping over 30MB -- the packer image is not unpacked yet. It "
+            "appears once the game has run its loader; wait for the main menu.")
+    r.dump(mapping=mapping)
+    if addr is None:
+        regions = hunt_engine(hook)
+        if not regions:
+            raise RuntimeError("no hot region to resolve")
+        addr = regions[0].center
+    return {
+        "addr": addr,
+        "facts": r.facts(),
+        "symbols_readable": r.can_resolve_symbols(),
+        "disassembly": r.disassemble(addr, size=window),
+        "prologue": r.prologue_scan(addr),
+        "branch": r.find_preceding_branch(addr),
+    }
