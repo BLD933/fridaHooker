@@ -223,8 +223,24 @@ class Kpm:
         # KFRIDA_SUPERKEY is read by the CLI itself (kfrida_cli.c:892) and falls
         # back to "su", so the key is set here from the Device that already has
         # it rather than being asked for again.
+        #
+        # IT MUST BE `export`. A `VAR=value command` prefix does NOT reach the child
+        # on this device's shell:
+        #
+        #     KFRIDA_SUPERKEY=X sh -c 'echo [$KFRIDA_SUPERKEY]'   ->  []
+        #     export KFRIDA_SUPERKEY=X; sh -c 'echo [$KFRIDA_SUPERKEY]'  ->  [X]
+        #
+        # So with the prefix the CLI ran, was handed no key, fell back to "su", and
+        # every supercall came back errno=2 -- which the CLI annotates as "Ensure
+        # KernelPatch is active with superkey". The module was resident and the key was
+        # correct the whole time. The error text points at the superkey because that is
+        # what a missing key looks like from inside; it is not what was wrong.
+        #
+        # Confirmed by `load` answering errno=17 (File exists), which is the kernel
+        # refusing to load a module that is already there.
         out = self.device.sh(
-            f"KFRIDA_SUPERKEY={self.device.sukey} {cmdline}", timeout=self.timeout)
+            f"export KFRIDA_SUPERKEY={self.device.sukey}; {cmdline}",
+            timeout=self.timeout)
         if RESP_MARK not in out:
             # No response marker means the CLI died before the kernel spoke:
             # wrong superkey, module not loaded, a wrong-architecture binary, or

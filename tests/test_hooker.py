@@ -5572,3 +5572,79 @@ def test_require_tid_accepts_a_tid_and_still_refuses_a_leader():
         assert False, "the group leader must still be refused where a tid is required"
     except RuntimeError as e:
         assert "thread id" in str(e)
+
+
+# ==========================================================================
+# The superkey must be EXPORTED, not set as a command prefix.
+#
+# This shipped broken: the module was resident and the key was correct, and every
+# supercall came back errno=2 -- which the CLI annotates as "Ensure KernelPatch is
+# active with superkey". The module was never the problem.
+# ==========================================================================
+
+class EnvCheckingKpmDevice:
+    """Models the device shell's actual environment behaviour.
+
+    A `VAR=value command` prefix does NOT reach the child here; only `export` does.
+    Measured on device:
+
+        KFRIDA_SUPERKEY=X sh -c 'echo [$KFRIDA_SUPERKEY]'        ->  []
+        export KFRIDA_SUPERKEY=X; sh -c 'echo [$KFRIDA_SUPERKEY]'  ->  [X]
+    """
+
+    def __init__(self):
+        self.sukey = "bouloud2006"
+        self.cmds = []
+
+    def sh(self, cmd, timeout=60):
+        self.cmds.append(cmd)
+        env = ""
+        if cmd.lstrip().startswith("export "):
+            for part in cmd[len("export "):].split(";"):
+                if "=" in part and "KFRIDA_SUPERKEY" in part:
+                    k, _, v = part.strip().partition("=")
+                    env = v.strip()
+        # the CLI is a separate process: it only sees what was exported
+        if "kfrida_cli" in cmd and not env:
+            return "[!] supercall returned -1 (errno=2: No such file or directory)"
+        if "kfrida_cli" in cmd:
+            return ("[*] Sending to 'kfrida' module: status\n"
+                    "[+] Response:\nkFrida v2.8.6 (Online)\n  Target TGID: 0")
+        return ""
+
+
+def _env_kpm():
+    from hooker.kpm import Kpm
+    k = Kpm.__new__(Kpm)
+    k.device = EnvCheckingKpmDevice()
+    k.cli_path = "/data/local/tmp/kfrida_cli_arm64"
+    k.kpm_path = "/data/local/tmp/kfrida.kpm"
+    k.module = "kfrida"
+    k.timeout = 30
+    k.cli_local = None
+    return k
+
+
+def test_the_superkey_is_exported_so_the_cli_can_see_it():
+    """THE regression. With a command prefix the CLI ran keyless, fell back to "su",
+    and every supercall returned errno=2 -- reported as the module not being loaded."""
+    k = _env_kpm()
+    assert k.status().startswith("kFrida"), (
+        "status() must work: the key has to be in the CLI's environment")
+
+
+def test_the_key_is_passed_by_export_not_as_a_command_prefix():
+    k = _env_kpm()
+    k.status()
+    cmd = k.device.cmds[-1]
+    assert "export KFRIDA_SUPERKEY=" in cmd, (
+        "the key must be exported; a VAR=value prefix does not reach the child here")
+    assert not cmd.lstrip().startswith("KFRIDA_SUPERKEY="), (
+        "a command prefix silently drops the key on this shell")
+
+
+def test_the_device_supplied_key_is_the_one_exported():
+    k = _env_kpm()
+    k.status()
+    cmd = k.device.cmds[-1]
+    assert k.device.sukey in cmd, "the key must come from the Device, not be re-asked for"
