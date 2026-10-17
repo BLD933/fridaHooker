@@ -5461,3 +5461,49 @@ def test_find_rack_reports_counts_so_a_lying_layout_is_visible():
     by_layout = {(f, s): n for f, s, n, _ in res}
     assert by_layout[("<f", 12)] >= 1, "the right layout must find the rack"
     assert by_layout[("<f", 8)] == 0, "the wrong layout must find nothing"
+
+
+def test_equal_step_rejects_micro_jitter_below_the_ceiling():
+    """THE second control, found by running the scan on the real engine.
+
+    Alternating jitter like (0, 0.0002), (0.0002, 0), ... clears a 1e-4 floor and produced
+    201,062 reported "rows" in the engine's writable segment. A rack's pitch is a real
+    fraction of the table, so the step needs a ceiling as well as a floor."""
+    jitter = [(0.0, 0.0002) if i % 2 == 0 else (0.0002, 0.0) for i in range(8)]
+    # step is ~2.8e-4, below the 2e-3 floor, so this is rejected with no ceiling
+    assert equal_step(jitter) is False, \
+        "jitter must not qualify at the current floor"
+    assert equal_step(jitter, min_step=1e-4) is False, \
+        "and even at the old floor, the monotonicity check now rejects it"
+
+
+def test_rack_rows_ignores_jitter_blocks():
+    buf = bytearray(8192)
+    jitter = [(0.0, 0.0002) if i % 2 == 0 else (0.0002, 0.0) for i in range(200)]
+    blob = pack_floats(jitter, "<f", 12)
+    buf[256:256 + len(blob)] = blob
+    assert list(rack_rows(bytes(buf), "<f", 12, need=5)) == [], \
+        "a block of micro-jitter is not a rack"
+
+
+def test_rack_rows_still_finds_a_real_rack_with_the_ceiling_applied():
+    """The ceiling must not throw out the real thing: a 2.25in ball at 57mm pitch."""
+    pitch = 0.05715
+    buf = bytearray(8192)
+    blob = pack_floats([(pitch * i, 0.0) for i in range(6)], "<f", 12)
+    buf[512:512 + len(blob)] = blob
+    assert list(rack_rows(bytes(buf), "<f", 12, need=5, max_step=0.3)), \
+        "a real rack pitch must survive the ceiling"
+
+
+def test_equal_step_rejects_a_reversing_zigzag():
+    """THE third control, and the one that finally made the scan quiet on device.
+
+    A table stores its dimensions as (0.0007, 0), (0, 2.0), (0.0007, 0), ... with 2.0m
+    being half a 9ft table. That zigzag is collinear AND evenly spaced, so the first two
+    versions of this test accepted it -- 3,792 reported "rows" in the engine's writable
+    segment, every one a dimension constant. Balls in a rack do not reverse direction."""
+    zig = [(0.0, 0.0), (0.0, 2.0), (0.0, 0.0), (0.0, 2.0), (0.0, 0.0)]
+    assert equal_step(zig) is False, "a zigzag must not qualify as a rack row"
+    forward = [(0.0, 2.0 * i) for i in range(6)]
+    assert equal_step(forward) is True, "the same points in one direction must qualify"
