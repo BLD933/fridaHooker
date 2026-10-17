@@ -103,6 +103,60 @@ only while nothing else is armed on that thread.** Hit counts and liveness come 
 KPM's own `list_hw`, which costs nothing on the target. Probing it at the same time is what
 breaks it.
 
+## The arm alone does kill it too -- and the cause is in the trap path
+
+Correcting my own correction. Re-run with nothing else armed on the thread (no probe
+anywhere), taking liveness and hits only from the KPM's `list_hw`:
+
+```
+t+05s  alive=True   hits=12768
+t+10s  alive=True   hits=24912
+t+15s  alive=False  hits=28992
+```
+
+Still fatal. So there are two independent causes, and the probe contention was only the
+first. The second is in `kfrida.c`'s trap handler:
+
+```c
+r->hits++;
+push_func_enter(tgid, pc, x0, x1, x2, x3, lr, "call");   /* EVERY hit */
+```
+
+Every trap publishes an event into a 512-slot ring (`EVENT_RING_SIZE 512`, kfrida.c:261):
+
+```c
+static int kf_ring_claim(void) {
+    ...
+    if (next == tail) {
+        __atomic_store_n(&g_ev_ready[tail], 0, __ATOMIC_RELAXED);
+        kf_ring_set_tail((tail + 1) % EVENT_RING_SIZE);   /* overwrite the oldest */
+        ...
+```
+
+Nothing drains that ring during an armed run unless `poll_events` is called -- and
+`Kpm.poll()` exists and was never called. At ~2,500 hits/sec the ring turns over ~57 times
+in the 29,000 hits before the process dies, each pass a relaxed atomic store plus a CAS in
+the trap path of a live game thread.
+
+This is a cause with a fix, not a wall: call `Kpm.poll()` on an interval while the arm is
+live, so the ring is drained instead of lapped.
+
+## What is settled, and what is one line from settled
+
+Settled and measured:
+* the integrator is `engine+0x2C4856C`, address read from the engine's own `blr`
+* the gate byte at `[x22+0]` switches the whole body (fetch 0 -> 48 traps)
+* the ball array self-validates (16 pointers, 16 at `halfwidth == 136.0`)
+* the KPM arms there and writes `x0`, with the mask proving it (`wmask 0x0 -> 0x1`)
+* the engine dereferences what we write: `x0 = 0` kills it, a valid ball pointer does not
+
+One line from settled: **drain the ring while armed, then re-run the arm test.** If it
+survives, the single `write_reg` follows, with the control beside it.
+
+Prediction through the gate is already verified live and does not depend on any of this:
+`predict_open.py 0 250` moves the cue `(0.000, +38.521)` -- the injected direction exactly,
+computed by the game's own solver.
+
 ## The rule, restated for the trap-write route
 
 `hook_func <pid> <addr> 4` arms with `nargs=4`, so the module applies the `x0` write to
