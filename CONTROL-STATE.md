@@ -76,7 +76,34 @@ next one:
   went to a dead pid and the readback of a dead process reads zeros. It is not evidence
   that a restore is broken, and it must not be reported as one.
 
-## The most likely reason, and what it implies
+## A measurement that was wrong, and why
+
+The run that reported `restore: 0/16 clean, 16 differ` was reporting an artefact. The process
+had already died, the writes went to a dead pid, and reading back a dead process reads
+zeros. The restore logic was correct; the *reporting* of it was not, because it compared
+against a process that no longer existed. A restore check now asserts liveness first.
+
+## The arm is NOT what kills it -- the probe is
+
+A later run concluded "the arm alone kills the process". **That conclusion was wrong**, and
+the harness is why. Every sample called `Device.probe()` on the analytics control, which
+arms a *software* perf breakpoint on the same thread that already had the KPM's *hardware*
+breakpoint armed at the integrator. `Device.probe`'s own docstring records exactly this:
+
+> Two perf events on one thread contend for the arm64 debug registers and both report
+> nonsense. That has produced two confidently wrong answers, so there is no concurrent path
+> here.
+
+`docs/CONSOLIDATED.md` lists the same thing as one of its two rules that matter. The run
+died at t+15s -- after the third probe, not before it. It measured its own interference,
+and the arm was fine for the first two samples (11,280 then 26,160 hits, game alive).
+
+So: **a KPM hardware breakpoint at the integrator is survivable and can be observed, but
+only while nothing else is armed on that thread.** Hit counts and liveness come from the
+KPM's own `list_hw`, which costs nothing on the target. Probing it at the same time is what
+breaks it.
+
+## The rule, restated for the trap-write route
 
 `hook_func <pid> <addr> 4` arms with `nargs=4`, so the module applies the `x0` write to
 **every** call. The engine calls the integrator once per ball in array order, so every one
