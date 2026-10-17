@@ -75,18 +75,53 @@ traps in 4s looked like drift, but on an idle table the gate skips the body, so 
 entries and zero fetches is the designed state. The documented prologue `fd7bbda9` is
 genuinely not there; the entry is `stp d9, d8, [sp, #-112]!`.
 
-## Not yet pinned
+## PINNED: the per-ball integrator
 
-The per-ball integrator's **entry**. The `bl` target above (`engine+0x3cba390`) read 0 traps
-in one run — but the control in that same run also dropped from 36,810 to 7,766, so the zero
-is unconfirmed: it may be the wrong address or a state where it does not run. That
-distinction is exactly the one this project's rules exist to keep, and it is unresolved.
+```
+engine+0x2c4856c        IntegrateBall(ball, ctx)
+```
 
-To close it: hold the gate, confirm the control is in its usual range, then sweep the
-fetch's neighbourhood — every `bl` target within one function of `+0x3A94F50` — with the
-control attached, keeping only candidates that fire. The ball pointer is known now
-(`x26`, validated by `halfwidth`), so the winner's signature can be confirmed by checking
-that its `x1` reads back as a validated ball.
+Found by letting the engine name it. The fetch ends in an indirect call:
+
+```
+mov x8, x0          ; x8 = what the bl below returned
+mov x0, x26         ; arg 0 = the ball
+mov x1, x24         ; arg 1 = the context
+blr x8              ; <- the per-ball integrator
+```
+
+Reading `x8` at that point gives `0x774489756c` = **engine+0x2c4856c**, so the address comes
+from the target's own dispatch rather than from a guess about offsets.
+
+`Hook.find_by_probe` keeps it, with the control attached:
+
+```
+engine+0x2c4856c   144 traps     <-- the integrator
+engine+0x3a94f50    48 traps     <-- the fetch
+control          32,557 traps
+```
+
+**Signature confirmed from the register values, not assumed:**
+
+```
+x0 = 0x750210a088   halfwidth = 136.0        <-- a validated ball
+x1 = 0x7746a15d68   halfwidth = 2.53e-312    not a ball (the context)
+```
+
+So it is `IntegrateBall(ball*, ctx*)` — the ball is arg 0, which is what makes it
+callable: given a ball and a context, the whole per-ball integration runs on demand.
+
+This also refutes `engine+0x3cba390`, the `bl` target that looked like the integrator by
+eye. It read 0 traps. The `blr` is the real call, and `0x3a90fd8` (the documented
+`IntegrateBall`) is destructor epilogue in this build.
+
+### An ordering trap worth recording
+
+`Hook.thread_reaching(FETCH)` reports *"mapped and executable, but no thread reached it"*
+until the gate is held. That is not a dead address: the gate byte at `x22+0` is 0 on an
+idle table, so the physics body is skipped and the fetch never executes. Scanning for a
+thread that reaches a gated-off function cannot succeed. Hold the gate first, and the same
+call returns the physics thread immediately.
 
 ## Why this matters for driving the simulate
 
