@@ -5507,3 +5507,68 @@ def test_equal_step_rejects_a_reversing_zigzag():
     assert equal_step(zig) is False, "a zigzag must not qualify as a rack row"
     forward = [(0.0, 2.0 * i) for i in range(6)]
     assert equal_step(forward) is True, "the same points in one direction must qualify"
+
+
+# ==========================================================================
+# is_tgid must tell a TID from a TGID. The version that counted threads answered
+# True for every tid of a multi-threaded process, because /proc/<tid> lists the whole
+# group -- so it refused exactly the values that work.
+# ==========================================================================
+
+class _StatusDevice:
+    """Answers /proc/<p>/status Tgid, the way the kernel does."""
+
+    def __init__(self, tgid_of):
+        self.tgid_of = tgid_of          # {tid: tgid}
+
+    def sh(self, cmd, timeout=60):
+        import re as _re
+        m = _re.search(r"/proc/(\d+)/status", cmd)
+        if m:
+            t = m.group(1)
+            return ("Tgid:\t%d" % self.tgid_of[t]) if t in self.tgid_of else ""
+        m = _re.search(r"/proc/(\d+)/task", cmd)
+        if m:
+            t = m.group(1)
+            if t not in self.tgid_of:
+                return "0"
+            g = self.tgid_of[t]
+            return str(sum(1 for k in self.tgid_of if self.tgid_of[k] == g))
+        return ""
+
+
+def _status_dev(tgid_of):
+    d = Device.__new__(Device)
+    d.serial, d.sukey, d._adb = "", "su", ["adb"]
+    d.sh = _StatusDevice(tgid_of).sh
+    return d
+
+
+LIVE = {"21810": 21810, "22287": 21810, "23411": 21810, "999": 21810}
+
+
+def test_a_real_tid_of_a_multithreaded_process_is_not_a_tgid():
+    """THE regression. MCRenderer's tid 22287 has Tgid 21810 and a 297-entry task
+    directory, so a thread count calls it a tgid and every Hook call on it raises --
+    refusing the one value that works."""
+    assert _status_dev(LIVE).is_tgid("22287") is False
+    assert _status_dev(LIVE).is_tgid("23411") is False
+
+
+def test_the_group_leader_is_still_recognised_as_a_tgid():
+    d = _status_dev(LIVE)
+    assert d.is_tgid("21810") is True, "Tgid == pid means it IS the leader"
+    # 999 is in the fixture's Tgid map only to make it look alive to the COUNT branch;
+    # is_tgid() should still refuse to certify it. A process that is not running is not
+    # a tid, and require_tid() reports that separately with its own message.
+    assert d.is_tgid("999") is False, "a process that is not running is not a tid"
+
+
+def test_require_tid_accepts_a_tid_and_still_refuses_a_leader():
+    d = _status_dev({"21810": 21810, "22287": 21810})
+    assert d.require_tid("22287") == "22287"
+    try:
+        d.require_tid("21810")
+        assert False, "the group leader must still be refused where a tid is required"
+    except RuntimeError as e:
+        assert "thread id" in str(e)

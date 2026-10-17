@@ -216,7 +216,35 @@ class Device:
         # Hence `!= 1` rather than `> 1`. Exactly one entry means exactly one thread,
         # which is the only case where the value is certainly a tid.
         kids = self.sh(f"ls /proc/{p}/task 2>/dev/null | wc -l").strip()
-        return kids.isdigit() and int(kids) != 1
+        if not kids.isdigit():
+            return False                      # nothing there: not a tgid, not a tid either
+        if int(kids) == 1:
+            return False                      # certainly a tid
+        #
+        # THREAD COUNT IS NOT SUFFICIENT, and that is a bug this guard shipped with. It
+        # answers True for EVERY tid of a multi-threaded process, because /proc/<tid>
+        # lists the whole thread group -- 297 entries for this game's MCRenderer, whose
+        # Tgid is 21810 and whose own tid is 22287. So the guard refused the one value
+        # that WOULD have worked, and every Hook call on a real thread raised instead.
+        #
+        # Caught on the device: `is_tgid(22287) is True` while `comm` of 22287 read
+        # 'MCRenderer'. Both tests passed anyway, because both passed a TGID -- neither
+        # covered the case the guard has to get right.
+        #
+        # /proc/<pid>/status states Tgid: for every thread of a process. It equals the
+        # pid itself for the group leader, and differs for every other thread. So
+        # "is this the leader?" is exactly the question, and it is answered directly.
+        tgid = self.sh(f"grep -E '^Tgid:' /proc/{p}/status 2>/dev/null").strip()
+        if tgid:
+            for tok in tgid.split():
+                if tok.isdigit():
+                    # Tgid == pid  <=>  this id IS the group leader, which is what a
+                    # tgid is. Compare as INTEGERS: `p` is a string and `tok` is not,
+                    # and a string/int comparison is never equal -- so `==` against a
+                    # string would report the leader as a tid, letting through exactly
+                    # the value this guard exists to refuse.
+                    return int(tok) == int(p)
+        return True                          # could not read status: refuse, do not guess
 
     def require_tid(self, pid) -> str:
         """The id, or a named error saying why it cannot be one.
