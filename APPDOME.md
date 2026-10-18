@@ -70,10 +70,26 @@ ball map is an `unordered_map<int, ...>` — consistent with the hash lookup the
 doing (ENGINE-HOTLOOP.md), though that specific loop resolved analytics names.
 
 **The table is not a static record array in the image** — a search for 24-byte
-`{name*, format*, func*}` records found none, so it is built at runtime. Finding it live
-means searching writable memory for a pointer to the `canMoveBalls` string. That search is
-the next step, and if it lands, it gives every named game function an address — including
-whatever reads and writes ball coordinates.
+`{name*, format*, func*}` records found none.
+
+**Nor is it reachable by a pointer to the name at runtime.** Measured: the string
+`canMoveBalls` is confirmed present at `engine+0x23E5CDA` (read back and verified), and a
+device-side search of every readable mapping in the process found **0 mappings containing a
+qword pointing at it**.
+
+So the table is either built per-call and torn down (so nothing points at the name while the
+game idles), or it stores names inline rather than as pointers. Either way it is not a
+resident structure that can be located by pointer-chasing from a name — the article's
+approach (hook a known table index) works because the hook fires *while the table exists*.
+
+Reaching it would mean trapping on a call that uses the table, which is the same class of
+work as every other `.text`-adjacent route here. Not pursued.
+
+What the names are still good for: `getBallPositionForNumber:`, `setPosition`, `setVelocity:`
+and `ballPositions` exist as strings, which confirms the game exposes ball coordinates
+through a named API, and `BallPositions"{unordered_map<int, MC...` confirms the ball map is
+an `unordered_map<int, ...>`. Those are facts about the game's design; the addresses behind
+them are not currently reachable.
 
 ## What this changes about the plan
 
