@@ -5821,3 +5821,76 @@ def test_the_three_states_are_distinguishable_together():
             got = "gone" if not d.alive_for("100") and not d.restart_of("p", "100") \
                 else "same"
         assert got == want, "%s -> %s" % (want, got)
+
+
+# ==========================================================================
+# write_mem must chunk: procwrite parses into a fixed 4096-byte buffer and
+# SILENTLY truncates anything larger (procwrite.c:35).
+# ==========================================================================
+
+class _ChunkDevice:
+    """A device whose write path has procwrite's real 4096-byte ceiling."""
+
+    def __init__(self):
+        self.mem = bytearray(64 * 1024)
+        self.base = 0x1000
+        self.cmds = []
+        self.serial, self.sukey = "", "su"
+        self._adb = ["adb"]
+
+    def sh(self, cmd, timeout=60):
+        self.cmds.append(cmd)
+        # "/data/local/tmp/procwrite <pid> <addr:x> <hex>"
+        parts = cmd.split()
+        addr = int(parts[2], 16)
+        hexs = parts[3]
+        n = len(hexs) // 2
+        if n > 4096:                      # the C loop stops here, silently
+            n = 4096
+        self.mem[addr - self.base:addr - self.base + n] = bytes.fromhex(hexs[:n * 2])
+        return ""
+
+
+def _chunk_dev():
+    d = Device.__new__(Device)
+    f = _ChunkDevice()
+    d.sh = f.sh
+    d.serial, d.sukey, d._adb = "", "su", ["adb"]
+    d._fake = f
+    return d
+
+
+def test_write_mem_sends_a_small_payload_in_one_call():
+    d = _chunk_dev()
+    d.write_mem("7", 0x1000, b"\xAA" * 384)
+    assert len(d._fake.cmds) == 1
+    assert d._fake.mem[:384] == b"\xAA" * 384
+
+
+def test_write_mem_chunks_a_payload_over_the_4096_ceiling():
+    """THE regression. A 6144-byte write used to land 4096 bytes and report success,
+    which read as "the scratch probe failed" rather than "the write was truncated"."""
+    d = _chunk_dev()
+    payload = bytes((i * 7 + 0x5A) & 0xFF for i in range(6144))
+    d.write_mem("7", 0x1000, payload)
+    assert d._fake.mem[:6144] == payload, "every byte must land, not just the first page"
+    assert len(d._fake.cmds) == 2, "6144 bytes needs two chunked calls"
+
+
+def test_write_mem_chunks_exactly_on_the_boundary():
+    d = _chunk_dev()
+    payload = b"\x11" * 4096
+    d.write_mem("7", 0x1000, payload)
+    assert len(d._fake.cmds) == 1, "exactly 4096 fits the buffer and needs no second call"
+    d.write_mem("7", 0x1000, payload + b"\x22")
+    assert len(d._fake.cmds) == 3, "4097 needs two"
+
+
+def test_write_mem_rejects_a_dict_before_writing_anything():
+    d = _chunk_dev()
+    try:
+        d.write_mem("7", 0x1000, {"x": 1})
+        assert False, "a dict must be refused"
+    except TypeError:
+        pass
+    assert d._fake.cmds == [], "nothing may be written before the type is checked"

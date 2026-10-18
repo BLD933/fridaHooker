@@ -169,7 +169,24 @@ class Device:
         if not isinstance(data, (bytes, bytearray)):
             raise TypeError(f"write_mem expects bytes at {addr:#x}, "
                             f"got {type(data).__name__}")
-        self.sh(f"/data/local/tmp/procwrite {pid} {addr:x} {bytes(data).hex()}")
+        # CHUNKED, because procwrite parses into a fixed 4096-byte buffer:
+        #
+        #     unsigned char buf[4096];                            (procwrite.c:35)
+        #     while (hex[0] && hex[1] && n < sizeof buf) { ... }   (the loop STOPS here)
+        #
+        # A payload over 4096 bytes is silently truncated -- the loop ends, the process
+        # exits 0, and the caller sees success. Measured: a 6144-byte write read back
+        # identical to +0x1000 and then held whatever was there before.
+        #
+        # This is the reason a sandbox scratch 6144 bytes long "did not even read back"
+        # while a 384-byte ball copy landed fine, and it is the same shape as the other
+        # silent limits this package has hit: an operation that half-succeeds and reports
+        # nothing. read_region() already chunks reads for the same kind of reason.
+        raw = bytes(data)
+        CHUNK = 4096
+        for off in range(0, len(raw), CHUNK):
+            piece = raw[off:off + CHUNK]
+            self.sh(f"/data/local/tmp/procwrite {pid} {addr + off:x} {piece.hex()}")
 
     # ---------------------------------------------------------------- layout
 
