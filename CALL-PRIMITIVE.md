@@ -60,3 +60,38 @@ BRK+XOL hook, which patched `.text` and got "Security Threat Detected".
 Call `malloc` in the game, place sixteen ball copies in memory that the game's own
 allocator handed us, redirect the array, and ask the engine questions without touching the
 real table. That is the cloning route, and it is now reachable.
+
+## malloc works in the game, and the memory stays ours
+
+The first real use of the primitive, and it answers the question every scratch attempt was
+trying to answer by guessing:
+
+```
+libc load bias 0x7090649000, malloc offset 0x49090 -> malloc at 0x7090692090
+physics tid 23756, gadget in the engine at 0x6ed8e32374
+
+malloc(64) -> 0x6f4db80c40
+malloc(64) -> 0x6f344d19c0        distinct -- it really allocated
+wrote 32 bytes -> readback MATCH
+
+t+05s INTACT   t+10s INTACT   t+15s INTACT
+t+20s INTACT   t+25s INTACT   t+30s INTACT
+```
+
+Every earlier attempt at scratch memory was a guess about ownership:
+
+| attempt | outcome |
+|---|---|
+| zero-run scan | passed a 5s window, reclaimed mid-run, **game died** |
+| array "spare" slots | not spare -- they were code addresses |
+| 90% into the 402 MB arena | survived 28s, then overwritten |
+| **`malloc` via Call** | **30s and intact, and owned by contract** |
+
+The difference is not the address or the size. It is that `malloc` records the block as in
+use in the game's own allocator, so nothing reclaims it. Guessing at zeros cannot do that,
+and no amount of watching for 5 seconds, 30 seconds or 40 seconds can substitute for it --
+which is exactly what the two failed probes demonstrated.
+
+`symbol resolution` note: malloc's address came from the on-device libc's dynamic symbol
+table (`readelf -sW` on the pulled file) plus the map's load bias. That is a general method
+for any exported libc function -- free, memcpy, pthread_create -- and it needs no guesswork.
