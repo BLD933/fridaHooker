@@ -5648,3 +5648,87 @@ def test_the_device_supplied_key_is_the_one_exported():
     k.status()
     cmd = k.device.cmds[-1]
     assert k.device.sukey in cmd, "the key must come from the Device, not be re-asked for"
+
+
+# ==========================================================================
+# bind() must take the pointer range from the target's own maps, not from a
+# hardcoded window. The hardcoded one cost a session: 8 Ball Pool's heap moved below
+# it, so read_ptr returned None at the FIRST slot and read_pointer_array reported an
+# empty array from an array of sixteen validated balls.
+# ==========================================================================
+
+class _MapsDevice:
+    """Answers /proc/<pid>/maps the way the kernel does, with a movable heap."""
+
+    def __init__(self, heap_lo, heap_hi):
+        self.heap_lo, self.heap_hi = heap_lo, heap_hi
+        self.serial, self.sukey = "", "su"
+        self._adb = ["adb"]
+        self.regions = {}          # addr -> bytes, for reads
+
+    def sh(self, cmd, timeout=60):
+        if "maps" in cmd:
+            pid = str(self.pid_now)
+            lo, hi = self.heap_lo, self.heap_hi
+            return ("%x-%x r-xp 00000000 00:00 0 %s\n"
+                    "%x-%x rw-p 00000000 00:00 0 [anon:dalvik]\n"
+                    % (lo, hi - 0x1000, pid, lo, hi))
+        return ""
+
+    def read_mem(self, pid, addr, n):
+        blob = self.regions.get(addr)
+        if blob is None:
+            # fall back to the mapping containing addr
+            for a, b in self.regions.items():
+                if a <= addr < a + len(b):
+                    return b[addr - a:addr - a + n]
+            return None
+        return blob[:n]
+
+
+def _maps_mem(heap_lo, heap_hi, ptrs):
+    d = _MapsDevice(heap_lo, heap_hi)
+    import struct as _s
+    base = heap_hi - 0x1000
+    arr = bytearray()
+    for p in ptrs:
+        arr += _s.pack("<Q", p)
+    d.regions[base] = bytes(arr)
+    for i, p in enumerate(ptrs):
+        # each "ball" needs halfwidth 136.0 at +0x10
+        d.regions[p] = b"\x00" * 0x10 + _s.pack("<d", 136.0) + b"\x00" * 0x30
+    m = Memory(d)
+    d.pid_now = "1"
+    return m, base
+
+
+def test_bind_derives_the_pointer_range_from_the_maps():
+    """A heap BELOW the old hardcoded 0x7000_0000_0000 floor must still walk."""
+    lo, hi = 0x6EA0000000, 0x6F00000000          # where this launch's heap actually is
+    ptrs = [lo + 0x12000 + i * 0x2000 for i in range(4)]
+    m, base = _maps_mem(lo, hi, ptrs)
+    m.bind("1")
+    assert m.min_pos == lo and m.max_pos == hi, \
+        "bind must take the range from the maps, not the constants"
+    assert min(ptrs) >= m.min_pos, "the live pointers must now be INSIDE the range"
+    got = m.read_pointer_array(base, limit=8)
+    assert len(got) == 4, f"the walk must reach every pointer, got {len(got)}"
+    assert got == ptrs
+
+
+def test_bind_keeps_the_old_range_when_the_maps_cannot_be_read():
+    """Failing to read the maps must not narrow the range and lose pointers."""
+
+    class _BrokenMaps(_MapsDevice):
+        def sh(self, cmd, timeout=60):
+            if "maps" in cmd:
+                return ""                        # no maps
+            return ""
+
+    d = _BrokenMaps(0x7000000000, 0x7100000000)
+    m = Memory(d)
+    d.pid_now = "1"
+    m.min_pos, m.max_pos = 0x111, 0x222
+    m.bind("1")
+    assert (m.min_pos, m.max_pos) == (0x111, 0x222), \
+        "an unreadable maps must leave the previous range alone, not reset it"

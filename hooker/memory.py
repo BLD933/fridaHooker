@@ -37,6 +37,14 @@ class MemoryReadError(RuntimeError):
 
 
 # Measured on the Samsung SM-A037G this was developed against. Override per target.
+#
+# THESE ARE A FALLBACK, NOT THE ANSWER, and treating them as the answer cost a session.
+# The 8 Ball Pool heap moved: on the launch where the pointer walk returned zero balls
+# from a page that plainly held them, every pointer was 0x6ee1_xxxx/0x6ef1_xxxx -- below
+# DEFAULT_MIN_POS -- so read_ptr returned None for the FIRST slot and
+# read_pointer_array reported an empty array from an array of sixteen valid balls, with
+# no error anywhere. bind() now derives the real range from /proc/<pid>/maps; these
+# constants remain only for an unbound Memory, where there is no maps to read.
 DEFAULT_MIN_POS = 0x7000000000
 DEFAULT_MAX_POS = 0x8000000000
 
@@ -53,8 +61,35 @@ class Memory:
         self.max_pos = max_pos
 
     def bind(self, pid) -> "Memory":
-        """Bind to a target process, so calls need no pid argument."""
+        """Bind to a target process, so calls need no pid argument.
+
+        Also derives the pointer range from this process's own mappings. The hardcoded
+        default was measured on one launch of one game; the heap moves between launches
+        and between games, and a pointer outside the assumed range reads as a NULL slot.
+        That truncates an array walk silently -- `read_pointer_array` returned zero
+        elements from a page holding sixteen validated balls, because the first pointer
+        fell below the floor and every later slot was never read.
+
+        The range is taken from the lowest to the highest mapped address of the process,
+        which is wide enough for any heap and narrow enough to still reject a clearly
+        bogus value (a small integer, an unmapped address). If the maps cannot be read the
+        previous range is kept, so this never makes things worse than not trying.
+        """
         self.pid = str(pid)
+        lo = hi = None
+        try:
+            for line in self.device.sh(f"cat /proc/{self.pid}/maps 2>/dev/null").splitlines():
+                rng = line.split()[0] if line.split() else ""
+                if "-" not in rng:
+                    continue
+                a, _, b = rng.partition("-")
+                a, b = int(a, 16), int(b, 16)
+                lo = a if lo is None else min(lo, a)
+                hi = b if hi is None else max(hi, b)
+        except Exception:
+            lo = hi = None
+        if lo is not None and hi is not None:
+            self.min_pos, self.max_pos = lo, hi
         return self
 
     def _pid(self, pid):
