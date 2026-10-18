@@ -85,3 +85,69 @@ One ask, with the shot chosen to avoid the collinear case, and the velocity over
 compensate for the deceleration measured above. Success is `state 4` on the *chosen*
 target from a *computed* direction — which is the thing the whole session has been building
 toward, and the first time the shot would be chosen rather than swept.
+
+## The sandbox: invoke the engine WITHOUT touching the real balls
+
+Measured, 2026-10-18. This removes every blocker listed above at once.
+
+The engine's ball loop reads its pointers fresh each iteration:
+
+```
+ldr x26, [x8, x27, lsl #3]        x8 = array base, x27 = slot index
+```
+
+So the array is an indirection we control. Point it at **copies** of the 16 structs and the
+engine integrates the copies:
+
+```
+array holds 24 pointers; 16 validate as balls
+scratch at 0x2000040                        (a 6KB zero run, engine's own writable segment)
+copies validating as balls: 16/16
+array now points at copies for 16/16 slots
+wrote v=(400.0, 0.0) -> readback (400.000, 0.000)     [engine stopped]
+
+COPIES that moved:    16
+ORIGINALS that moved: 0
+array restored to the original 24 pointers
+```
+
+**The engine integrated sixteen copies and the real table did not move by 1e-3.**
+
+What this fixes, each of which was an open problem:
+
+| problem | before | with the sandbox |
+|---|---|---|
+| restore | 16 blobs racing the integrator; 12 of 16 failed to take | **nothing to restore** |
+| residual drift | one ball never returned (`0x7094b59688`) | the originals are never written |
+| velocity decay | wrote 70, read back 18-27 | **readback exact** — written while stopped |
+| repeated asks | non-deterministic (3 runs, 3 different positions) | identical: same copies, same start |
+| cost per ask | ~6 KB back over 16 round trips | 128 bytes of pointers |
+
+**No `.text`, no trap, no AppDome exposure** — the array and the copies are both ordinary
+writable memory, written through `/proc/pid/mem`.
+
+The protocol:
+
+```
+stop engine                                  write 0 to x22, do not merely pkill
+copy 16 structs -> scratch
+point array[i] -> copy[i]                    one 8-byte write per slot
+write the shot into the sandbox cue          engine stopped, so the value HOLDS
+start engine, wait for rest
+read the copies                              this is the answer
+point array back at the originals            one 8-byte write per slot
+```
+
+A failed ask cannot damage the game: the worst case is orphaned copies in scratch memory,
+because the real structs are never written.
+
+### What is still unknown
+
+Whether anything else holds a ball pointer **directly** rather than through the array — a
+shot object, a cached cue reference. If it does, the physics acts on copies while that
+holder reads the originals, and the two would disagree. This run does not answer it: it
+shows the array indirection is sufficient for the integrator to run on copies, and that the
+originals do not move when it does.
+
+The symptom to watch for is a shot whose sandbox result contradicts what the game reports
+on screen. If that appears, the direct holders have to be found and redirected too.
