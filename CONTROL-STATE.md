@@ -157,6 +157,51 @@ Prediction through the gate is already verified live and does not depend on any 
 `predict_open.py 0 250` moves the cue `(0.000, +38.521)` -- the injected direction exactly,
 computed by the game's own solver.
 
+## THE cause of the "deaths": TWO MCRenderer THREADS, AND THE WRONG ONE WAS PROBED
+
+This is the root of everything above, and it took four wrong conclusions to find.
+
+The game has **two** threads named `MCRenderer`. Only one runs the engine:
+
+```
+MCRenderer 10126: analytics traps = 0        <- idle, never runs this code
+MCRenderer 9320: analytics traps = 40780     <- the physics thread
+```
+
+Every harness so far took `tids[0]` from `ls /proc/<pid>/task` -- arbitrary list order.
+Roughly half the time that is the idle thread, and a probe of an address that thread never
+executes reads **zero**, which was read as "the arm killed the process". The arms that
+"killed" the game at 20k-29k hits were, in those runs, arms on the thread that does the
+work; the runs that read zero were on the idle one.
+
+So, corrected, in order of when it mattered:
+
+1. "a KPM hook at the integrator kills the process" -- **true**, and now measured on the
+   right thread: 12,576 hits in 7s, then `gone` under any pid, with no tombstone, no
+   exit-info entry and no fatal signal in dmesg. A clean, deliberate exit.
+2. "the event ring is the cause" -- **not established.** Draining it changed nothing.
+   Note that the earlier ring tests ran against a mix of both threads.
+3. "the game never died" -- **wrong.** It did die; `pid_of` also cannot distinguish a
+   restart from a death, which is a separate trap (`Device.alive_for` / `restart_of`, added
+   with tests).
+
+The thread is now chosen by measurement -- probe the engine's hot loop on each candidate
+and take the one that fires -- not by list position.
+
+### What the death looks like
+
+No tombstone, no `exit-info`, nothing in dmesg or the crash buffer, and the module's hooks
+clean themselves up. That is the signature of a deliberate exit, not a fault: consistent
+with `docs/CONSOLIDATED.md`'s record that this game carries AppDome and SIGKILLs a process
+whose `.text` is patched. `holdbyte` writes `/proc/pid/mem` and never touches `.text`,
+which is why the gate route has never ended the process. `kfrida hook_func` plants a 4-byte
+BRK, which is a `.text` write.
+
+The testable prediction that follows: arming `nargs=1` (a narrower hook, fewer `.text`
+executions) or arming at a colder address should survive much longer. That is the next
+measurement, and it distinguishes "anti-tamper on `.text`" from "the hook mechanism is
+intrinsically too heavy for a 2,500/sec address".
+
 ## The rule, restated for the trap-write route
 
 `hook_func <pid> <addr> 4` arms with `nargs=4`, so the module applies the `x0` write to

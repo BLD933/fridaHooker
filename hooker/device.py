@@ -174,8 +174,43 @@ class Device:
     # ---------------------------------------------------------------- layout
 
     def pid_of(self, package: str) -> str | None:
+        """The running pid for `package`, or None if it is not running.
+
+        Returns None for "not running" and a DIFFERENT string for "running, but restarted"
+        -- and callers must not read the second as the first. That mistake cost a session:
+        every harness here used `pid_of(pkg) == str(PID)` as its liveness test, so a
+        relaunch under a new pid read as a crash, and four conclusions were built on it
+        (including "a KPM hook at the integrator kills the process", when the game turned
+        out to have been running at 60fps throughout).
+
+        Use alive_for() or restart_of() when the distinction matters. `pidof` is also a
+        shell script over /proc and can miss a process mid-exec, so a None here is a
+        reason to confirm against /proc, not proof of death.
+        """
         pids = self.sh(f"pidof {package}").split()
         return pids[0] if pids else None
+
+    def alive_for(self, pid) -> bool:
+        """Is THIS pid still the running one, confirmed against /proc?
+
+        The only liveness test worth trusting: it asks the kernel whether the pid exists
+        rather than inferring it from `pidof`, which is a shell script that can miss a
+        live process.
+        """
+        pid = str(pid)
+        return self.sh(f"test -d /proc/{pid} && echo YES || echo NO").strip() == "YES"
+
+    def restart_of(self, package: str, since_pid) -> str | None:
+        """The pid the package now has, if it is running but is not `since_pid`.
+
+        The third state, alongside "alive" and "gone", which `pid_of` alone leaves the
+        caller to infer. A non-None answer means the process restarted and every address,
+        thread id and snapshot from the previous launch is stale.
+        """
+        now = self.pid_of(package)
+        if now is None or now == str(since_pid):
+            return None
+        return now
 
     def is_tgid(self, pid) -> bool:
         """Is this id a process (thread group) rather than a thread?

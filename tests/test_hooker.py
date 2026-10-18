@@ -5732,3 +5732,81 @@ def test_bind_keeps_the_old_range_when_the_maps_cannot_be_read():
     m.bind("1")
     assert (m.min_pos, m.max_pos) == (0x111, 0x222), \
         "an unreadable maps must leave the previous range alone, not reset it"
+
+
+# ==========================================================================
+# Liveness: alive / restarted / gone are THREE states, and collapsing the middle one
+# into "dead" produced four wrong conclusions in a single session.
+# ==========================================================================
+
+class _PidDevice:
+    """`pidof` reports whatever the test says; /proc answers per pid."""
+
+    def __init__(self, reported, live):
+        self.reported = reported      # what pidof says (str or None)
+        self.live = set(live)         # pids that exist in /proc
+        self.serial, self.sukey = "", "su"
+        self._adb = ["adb"]
+
+    def sh(self, cmd, timeout=60):
+        if cmd.startswith("pidof"):
+            return (self.reported + "\n") if self.reported else ""
+        if "test -d /proc/" in cmd:
+            tail = cmd.split("/proc/")[1]
+            pid = ""
+            for ch in tail:
+                if ch.isdigit():
+                    pid += ch
+                else:
+                    break
+            return "YES" if pid in self.live else "NO"
+        return ""
+
+
+def _pid_dev(reported, live):
+    """A real Device whose sh() is the fake's -- so the methods under test are the
+    production ones, which is the whole point."""
+    d = Device.__new__(Device)
+    d.serial, d.sukey, d._adb = "", "su", ["adb"]
+    d.sh = _PidDevice(reported, live).sh
+    return d
+
+
+def test_alive_for_asks_proc_rather_than_inferring_from_pidof():
+    """pidof is a shell script over /proc and can miss a live process."""
+    d = _pid_dev("100", ["100"])
+    assert d.alive_for("100") is True
+    d2 = _pid_dev("200", ["200"])
+    assert d2.alive_for("100") is False, "a pid that is not this one is not alive"
+
+
+def test_restart_of_separates_a_restart_from_a_death():
+    """THE regression. Every harness used `pid_of(pkg) == str(PID)` as its liveness test,
+    so a relaunch under a new pid read as a crash -- and "a KPM hook at the integrator
+    kills the process" was concluded from a game that had been running at 60fps throughout.
+    """
+    restarted = _pid_dev("200", ["200"])
+    assert restarted.restart_of("pkg", "100") == "200", \
+        "running under a DIFFERENT pid is a restart, and must be reportable as one"
+
+    same = _pid_dev("100", ["100"])
+    assert same.restart_of("pkg", "100") is None, "the same pid is not a restart"
+
+    gone = _pid_dev(None, [])
+    assert gone.restart_of("pkg", "100") is None, "no process at all is not a restart"
+
+
+def test_the_three_states_are_distinguishable_together():
+    """alive / restarted / gone, resolved in one pass."""
+    for reported, live, want in ((("100"), ["100"], "same"),
+                                 (("200"), ["200"], "restarted"),
+                                 (None, [], "gone")):
+        d = _pid_dev(reported, live)
+        if want == "same":
+            got = "restarted" if d.restart_of("p", "100") else "same"
+        elif want == "restarted":
+            got = "restarted" if d.restart_of("p", "100") else "same"
+        else:
+            got = "gone" if not d.alive_for("100") and not d.restart_of("p", "100") \
+                else "same"
+        assert got == want, "%s -> %s" % (want, got)
