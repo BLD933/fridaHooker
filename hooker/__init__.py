@@ -57,11 +57,17 @@ finding and a non-finding four times in this project.
     true here first, and Interceptor's per-call shape was only exercised here.
 
   DEVICE-VERIFIED against the live game (com.miniclip.eightballpool, 374 threads)
-    HotRegionHunter, HotRegion, SymbolResolver.
+    HotRegionHunter, HotRegion, SymbolResolver, Call, CallError.
     profile/profile_variant/profile_thread/report_vaddr/callers_of all ran against
     pid 18921 with the libc control firing 178830-196303 traps per run. The hunter's
     hunt() found the 66MB engine mapping at 5676 samples and verified it by trap;
     SymbolResolver dumped the image and disassembled the hot window to valid ARM64.
+    Call called arbitrary functions on the live game's physics thread (MCRenderer):
+    a constant-returning leaf gave its exact constant and an `add x0,x0,#0x1b8` leaf
+    gave 448 from an argument of 8, with the game alive and no crash afterwards. The
+    argument registers, the park gadget, the FP save/restore and the return value are
+    all exercised there; the raw primitive behind it is proven against known answers in
+    call_check.sh (5/5, including a bit-exact 64-double result).
 
   HOST-UNIT-TESTED ONLY -- never run against a phone
     SymbolTable, ModuleMap, RegionMap, mask_for, Violation, KpmError, capture_live,
@@ -106,6 +112,7 @@ from .resolver import Resolver, LibSymbols, resolver
 from .kpm import Kpm, KpmError
 from .intercept import Interceptor, Invocation
 from .ptraceleave import PtraceLeave, PtraceLeaveError
+from .call import Call, CallError
 
 __all__ = [
     "Hook", "Device", "Memory", "Watch", "WatchResult", "Gate", "mask_for",
@@ -114,7 +121,7 @@ __all__ = [
     "SymbolTable", "ModuleMap", "RegionMap", "save_capture", "load_capture",
     "Resolver", "LibSymbols", "resolver",
     "Kpm", "KpmError", "Interceptor", "Invocation",
-    "PtraceLeave", "PtraceLeaveError",
+    "PtraceLeave", "PtraceLeaveError", "Call", "CallError",
     "HotRegion", "HotRegionHunter", "SymbolResolver", "ResolveError",
     "ParseError", "MemoryReadError",
 ]
