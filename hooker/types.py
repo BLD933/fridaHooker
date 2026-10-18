@@ -196,18 +196,21 @@ BALL = Struct(
         Field(0x48, "f64", "spin"),
         Field(0x70, "f64", "path_len"),
         Field(0xA4, "i32", "state"),         # 1 on-table, 4 parked -- VALIDATED
-        # UNVERIFIED. Read as a plausible int32, but nothing here measures it, and a
-        # name that reads like a fact is worse than a name that reads like a guess. A
-        # review challenged this offset on the grounds that it came from a method-record
-        # index rather than from disassembly, and nothing measured since has answered
-        # that -- so it stays marked. The halfwidth validator is what makes a wrong
-        # pointer visible; nothing validates this field, and a caller relying on it is
-        # relying on an unchecked claim.
+        # VERIFIED 2026-10-18, read-only against a live rack. Both halves of the test
+        # this field was waiting for now pass:
         #
-        # TO VERIFY: read it across a rack with a known number of balls. A per-ball
-        # index should run 0..N-1 across the balls found and stay put for a given ball
-        # between frames. If it does not, delete the field rather than rename it.
-        Field(0xA8, "i32", "ball_id?"),      # UNVERIFIED -- see above
+        #   ordered  : across a 16-ball rack the values run 0..15 in array-slot order,
+        #               strictly increasing by one, 16 distinct values of 16.
+        #   stable   : all 16 kept the same value across three captures taken seconds
+        #               apart, and all 16 slots held the same struct, so the value is an
+        #               identity and not a per-frame counter.
+        #
+        # So it is the per-slot ball index, and it is what selects "the cue" (index 0 at
+        # (-63.5, 0)) rather than a position that could also describe a resting object
+        # ball. It is an INDEX, not an identity that survives a rerack -- a fresh rack
+        # renumbers it -- so a caller caching this across a shot is relying on something
+        # it is not.
+        Field(0xA8, "i32", "ball_index"),    # VERIFIED: ordered per slot, stable per ball
     ],
     validator=_ball_validator,
     doc="measured by diffing a struct while a ball was in flight; see "

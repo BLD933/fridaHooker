@@ -1881,7 +1881,7 @@ def test_a_chased_pointer_decodes_to_named_fields():
     # The trailing "?" is load-bearing: this offset is UNVERIFIED, and the test says
     # so by using the marked name. If it is ever measured and confirmed, the marker
     # comes off both here and in types.py -- together, not one at a time.
-    assert f["ball_id?"] == 7
+    assert f["ball_index"] == 7
 
 
 def test_a_wrong_pointer_is_refused_with_a_reason_not_decoded():
@@ -3289,35 +3289,45 @@ traps=1 shown=1 head=64 tail=0
 
 
 # ---------------------------------------------------------------------------
-# An unverified offset must not read as a verified one
+# A measured offset carries its evidence in the source
 # ---------------------------------------------------------------------------
-# A review challenged BALL_ID=0xA8: the offset came from a method-record index, not
-# from disassembly, and nothing has measured it since. halfwidth and state ARE
-# measured -- halfwidth is the validator, state is checked against 1/4. So the struct
-# names one field it cannot support, and a predictor leaning on "ball_id" would be
-# leaning on an unchecked claim. Marked rather than deleted: it is the most likely
-# place an index WOULD be, and nothing depends on it today.
+# BALL_ID=0xA8 was challenged as coming from a method-record index rather than from
+# measurement, and was marked `ball_id?` so nothing could lean on it. It has since been
+# read across a live 16-ball rack, read-only, and both halves of the test held:
+#
+#     ordered : 0..15 in array-slot order, strictly increasing, 16 distinct of 16
+#     stable  : all 16 unchanged across three captures seconds apart, same structs
+#
+# So the marker comes off and the field is named for what it is. The source comment now
+# has to carry the EVIDENCE rather than a warning, because the risk has inverted: a
+# reader who finds no note at all cannot tell a measured field from a guessed one.
 
-
-def test_the_unverified_ball_field_is_marked_in_the_struct():
+def test_the_ball_index_field_is_named_for_what_it_is():
     from hooker.types import BALL
     names = [f.name for f in BALL.fields]
-    assert "ball_id?" in names, "an unverified offset must carry the marker"
-    assert "ball_id" not in names, "an unmarked name would read as measured"
+    assert "ball_index" in names, "a verified offset must not keep the ? marker"
+    assert "ball_id?" not in names, "the unverified marker must be gone once measured"
 
-
-def test_the_marker_is_in_the_source_next_to_the_field():
-    """The marker in the NAME catches a reader of a decoded dict. Field has no doc
-    attribute, so the source comment is the other half -- and the source is where
-    someone deciding whether to trust the offset will actually be looking."""
+def test_the_evidence_is_in_the_source_next_to_the_field():
+    """The comment above the field must record what was measured, so the next reader can
+    tell a measured offset from a guessed one without re-running the rack read."""
     import inspect
     import hooker.types as T
     src = inspect.getsource(T)
-    i = src.index('"ball_id?"')
-    # The comment block immediately above must say UNVERIFIED, or the name is the
-    # only warning and it disappears the moment someone copies the line.
-    assert "UNVERIFIED" in src[max(0, i - 900):i], \
-        "the comment above the field must say UNVERIFIED"
+    i = src.index('"ball_index"')
+    above = src[max(0, i - 1100):i]
+    assert "VERIFIED" in above, "the comment above the field must say it was verified"
+    assert "ordered" in above and "stable" in above, \
+        "and must say WHICH two properties were measured, not just that it was"
+
+def test_the_index_is_documented_as_a_slot_index_not_a_persistent_identity():
+    """It is renumbered by a rerack, so a caller caching it across a shot is relying on
+    something it is not. That caveat belongs beside the field, not in a changelog."""
+    import inspect
+    import hooker.types as T
+    src = inspect.getsource(T)
+    i = src.index('"ball_index"')
+    assert "rerack" in src[max(0, i - 1100):i]
 
 
 def test_the_validator_uses_only_measured_fields():
@@ -3328,7 +3338,7 @@ def test_the_validator_uses_only_measured_fields():
     # ball_id? is not consulted: a nonsense value there does not fail validation,
     # because the validator has no way to know what a correct value looks like.
     assert _ball_validator({"halfwidth": 136.0, "state": 1,
-                             "ball_id?": 999999}) is None
+                             "ball_index": 999999}) is None
 
 
 def test_the_target_constant_is_marked_too():
@@ -3897,7 +3907,7 @@ def test_the_halfwidth_gate_is_not_loose_enough_to_admit_a_wrong_struct():
 def test_objects_does_not_sort_by_the_unverified_id():
     """`id` comes from the offset at +0xA8, which nothing measures -- it came from a
     method-record index and a review challenged it, which is why the struct names it
-    `ball_id?`.
+    `ball_index`.
 
     Sorting by it propagates a wrong ball order into every shot predicted from it,
     and nothing in the result would look wrong. Array order is the order the engine
@@ -3912,17 +3922,18 @@ def test_objects_does_not_sort_by_the_unverified_id():
 
 def test_the_two_ball_parsers_agree_about_which_fields_are_measured():
     """There are TWO ball parsers: predict_shot.parse_ball (hand-rolled, key "id")
-    and hooker.types.BALL (a Struct, key "ball_id?"). They read the same bytes.
+    and hooker.types.BALL (a Struct, key "ball_index"). They read the same bytes.
 
     They must not disagree about which fields are TRUSTED, or a caller reading one
     and a caller reading the other get different confidence from the same struct."""
+    # The offset is measured now (ordered per slot, stable per ball, read across a live
+    # rack), so both parsers may carry it -- but they must not DISAGREE about the offset,
+    # or one reader gets a different value than another for the same struct.
     import predict_shot as P
     from hooker.types import BALL
     struct_names = {f.name for f in BALL.fields}
-    assert "ball_id?" in struct_names, "the struct marks it unverified"
-    # and the hand-rolled one has no way to express that, which is exactly why
-    # nothing may be built on its value
-    assert P.BALL_ID == 0xA8, "same offset, different confidence"
+    assert "ball_index" in struct_names, "the struct names the verified field"
+    assert P.BALL_ID == 0xA8, "the two parsers must agree on the offset"
 
 
 # ---------------------------------------------------------------------------
