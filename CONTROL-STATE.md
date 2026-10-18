@@ -197,10 +197,31 @@ whose `.text` is patched. `holdbyte` writes `/proc/pid/mem` and never touches `.
 which is why the gate route has never ended the process. `kfrida hook_func` plants a 4-byte
 BRK, which is a `.text` write.
 
-The testable prediction that follows: arming `nargs=1` (a narrower hook, fewer `.text`
-executions) or arming at a colder address should survive much longer. That is the next
-measurement, and it distinguishes "anti-tamper on `.text`" from "the hook mechanism is
-intrinsically too heavy for a 2,500/sec address".
+### CONFIRMED by the game itself: "security threat detected"
+
+The user saw the on-screen message at the moment the arm landed. So this is not an
+inference from the absence of a tombstone -- the game's anti-tamper named it. That matches
+`docs/CONSOLIDATED.md`, which records this game carrying AppDome and SIGKILLing a process
+whose `.text` is patched, and it explains the whole shape of the evidence: a deliberate
+exit with no fault, no tombstone, no dmesg line, and the module's hooks cleaned up.
+
+**This is a closed route, not an open question.** A KPM `hook_func` plants a 4-byte BRK in
+the engine's `.text`; AppDome detects the patch and ends the process. The engine cannot be
+hooked this way while the integrity check is running.
+
+Two consequences worth stating plainly:
+
+* Every arm-based conclusion in this file is capped at ~12,000 hits / ~7s, and that ceiling
+  is the anti-tamper, not the hook mechanism. Whether a `nargs=1` arm or a colder address
+  would survive longer is now a question about how *fast* AppDome notices, not about
+  whether the route works at all.
+* `holdbyte` is safe precisely because it writes `/proc/pid/mem` and never touches `.text`.
+  The gate route is the only write path available against this game, and it is a working
+  one: it is what `predict_open.py` uses, and it predicts correctly.
+
+So control of `IntegrateBall` by writing its argument register at a trap is **closed on
+this game, by the game's own protection.** What remains open is prediction, which needs no
+trap -- and that works.
 
 ## The rule, restated for the trap-write route
 
