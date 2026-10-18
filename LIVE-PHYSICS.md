@@ -132,8 +132,55 @@ correct for this build; the function offsets around it were not.
 * The gate byte, the timestep and the accumulator are all fields of one struct, which is
   why holding one byte makes the whole thing run.
 
-## Still to do
+## The physics constants, read from the live process
 
-The friction constant `dRam0000000005451810` and the spin term `K` have not been read out.
-Both are static data in the dump and can be read directly, which would let the integrator be
-evaluated by hand instead of only by running the engine.
+The executable dump does NOT contain them: `0x5451810` is a Ghidra address, so engine offset
+`0x5351810`, which is 87 MB into a 70 MB image. The engine is four mappings and only the
+`r-xp` code segment was dumped; the constants live in a data mapping, so they had to be read
+from the live process at `engine_base + (ghidra - 0x100000)`.
+
+All as **f64** (the f32 view of these is the misaligned half of each value, which is why
+reading the width wrong turns 1.5 into 1.9375):
+
+| offset | value | role |
+|---|---|---|
+| `0x5451800` | 0.02 | |
+| `0x5451808` | 0.01 | |
+| `0x5451810` | **1.5** | the constant multiplied into the moving-case update |
+| `0x5451818` | **120** | resting-case factor |
+| `0x5451820` | **1e-11** | substep threshold — near-zero, not a timestep |
+| `0x5451828` | **2.5** | spin term K |
+| `0x5451830` | 0.285714285714 | = **2/7** |
+| `0x5451838` | 6.28318530718 | = **2pi** |
+| `0x5451840` | 4.71238898038 | = **3pi/2** |
+| `0x5451848` | 1.73205080757 | = **sqrt(3)** |
+
+`2/7` and `sqrt(3)` are not arbitrary: they are the billiard mass ratio for a solid against
+the cue (7/2 = cue/solid) and the rack geometry constant. Their presence is the strongest
+evidence that this block is the billiards model and not some unrelated math table.
+
+### What is NOT yet established, and must not be claimed
+
+The decompiler shows the moving-case update as
+
+    pos += (vel + spin*K) * dt * dRam_5451810        // dRam_5451810 = 1.5
+
+**1.5 as a direct multiplier on a position update would make balls accelerate**, which is
+not what a friction model does. So one of these is true and has not been distinguished:
+
+  * 1.5 is not the friction factor and the decompiled expression is not the real
+    arithmetic — a Ghidra artifact from the switch tables in this function (the function
+    contains jump tables, which decompilers routinely mis-render);
+  * 1.5 scales a different quantity (a substep count, or an inverse);
+  * the friction is applied elsewhere and this is a coefficient on something else.
+
+Until that is settled the integrator can be DESCRIBED but not EVALUATED. Running the engine
+remains the only trustworthy way to get an answer, and the gate route already does that
+correctly.
+
+### The honest state of "evaluate by hand"
+
+Not achieved. The constants are known, the control flow is known, and the struct layout is
+verified against the live process — but the one expression that matters has a decompiler
+artifact in it, and guessing which term is really the friction is exactly the kind of
+plausible-looking wrong number this project keeps getting bitten by.
