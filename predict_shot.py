@@ -350,7 +350,12 @@ def snapshot(pid, array):
     # process a second, possibly different, idea of which device it is on.
     from hooker import Memory
     from hooker.device import Device
-    mem = Memory(Device(serial=ADB_DEV, sukey=SUKEY))
+    # bind(), not merely constructed. Memory's pointer range is otherwise the hardcoded
+    # default, and this game's heap does not always sit inside it: on a launch whose heap
+    # was at 0x6c.../0x6e... rather than 0x7..., read_pointer_array returned ZERO elements
+    # from the sixteen-ball rack and raised nothing, because the first pointer read as a
+    # null slot and the walk stopped there. bind() takes the range from /proc/<pid>/maps.
+    mem = Memory(Device(serial=ADB_DEV, sukey=SUKEY)).bind(pid)
     balls = []
     for p in mem.read_pointer_array(array, limit=16, pid=pid):
         blob = read_mem(pid, p, BALL_SIZE)
