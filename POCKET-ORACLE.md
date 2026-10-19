@@ -446,6 +446,38 @@ The ball potted at power 600 with the cue aimed 2.6 deg; the sweep shows no powe
 anything from a spread of headings. The pot appears to be a *general* consequence of driving a
 ball across the table into a pocket mouth, rather than a tunable shot.
 
+## No reproducible band, and the reset is not the reason
+
+`band.py` swept ten powers from 150 to 2200 at aim 0, twice:
+
+```
+  pass 1: potted at none        pass 2: potted at none
+  potted in BOTH passes: none   -> no reproducible band at this aim
+```
+
+But three of those rows were **byte-identical across both passes**:
+
+```
+  800   (-27.974, 0.000)    1000  (-61.893, 0.000)    2200  (-39.736, 0.000)
+```
+
+Determinism is the property this oracle rests on, so three identical results in a row looked
+like a ball that had not been reset — the previous shot's resting position reported with a
+plausible-looking distance, which is how a broken probe has read as a property of the game five
+times in this project.
+
+`diag_reset.py` asked the placement write directly instead of assuming it:
+
+```
+  placements that landed:                              8/8
+  placements that landed while the engine ran:         8/8
+  un-pockets that took (ball forced to state 4 first): 6/6
+```
+
+**22 of 22**, including bringing a ball back from `state 4`. So the reset is sound, the
+stale-ball theory is refuted, and the identical coordinates are **something this run did not
+identify**. They are recorded as unexplained rather than given an explanation.
+
 ## Where this leaves the oracle
 
 The machinery is complete and it cycles:
@@ -453,11 +485,20 @@ The machinery is complete and it cycles:
 - shot: velocity at `+0x30`, state 1
 - cycle: freeze → write → release (confirmed) → poll to rest → **read while running** → freeze
 - reset: **re-register** off-table balls with four fields, never a whole-rack restore
+  — verified landing 22/22, including from `state 4`
 - answer: does the object ball reach `state 4`, with the `(0, -35)` pocket velocity
 - determinism: confirmed — the same ask returns the same answer
 - integrity: a dirty rack, or an object that has moved, stops the run instead of reporting
 
-The remaining work is **shot construction**: sweep power at the one heading that actually
-connects, and find whether a band of powers exists that pots and a band that does not. If the
-bands are wide and the boundary is reproducible, that band is the predictor.
+## Open questions, not answers
+
+- `band.py` found **no reproducible potting band** at aim 0 across ten powers, two passes.
+- ghost geometry is **refuted** as a predictor of the departure line.
+- two pots were reproduced on real balls, but at an aim that does not follow from the geometry,
+  and the sweep that followed did not reproduce them.
+- the identical high-power coordinates are **unexplained**.
+
+The honest summary: the engine is fully controllable and fully readable, and a single pot is
+reproducible. Turning that into a *predictive* rule for a chosen ball and power has not
+happened yet, and the four items above are where that stands.
 
