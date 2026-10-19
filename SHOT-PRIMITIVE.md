@@ -95,3 +95,87 @@ verify the rack before snapshotting, and freeze before restoring.
 
 The ask is now: write a velocity, let the engine run the shot, read where every ball ended
 up, restore. The gate route answers real physics, and the answer survives being read.
+
+---
+
+# THE VERIFIED PROTOCOL
+
+`sweep.py` and `trajectory.py`, pid 6242, base `0x6ed0ad6000`.
+
+## The cycle
+
+```
+freeze    pkill holdbyte ; write 0 to x22        engine stopped
+write     vx,vy at ball+0x30, state left at 1
+release   holdbyte writes 1 to x22               confirmed by reading it back
+poll      sample until |v| ~ 0
+read      the LAST SAMPLE TAKEN WHILE RUNNING
+freeze    stop the engine before restoring
+restore   write the 0x180 blobs back
+```
+
+Every step is load-bearing, and each one was learned from a run that got it wrong:
+
+- **freeze before the write.** With the engine running, the velocity is overwritten before it
+  is integrated. `nogate.py` trusted the write and got `32.7663`, `0.0000`, `0.0000` for the
+  same 300-power shot.
+- **release confirmed.** `holdbyte` takes ~1s to spin up and the game rewrites `x22` every
+  frame until it does. Releasing without reading the byte back leaves the engine frozen and
+  the trial reports "did not move".
+- **read while running.** A read taken after the freeze can catch the table mid-reset and
+  return the head spot — the ball's *original* position — which is indistinguishable from
+  "the shot did nothing". Two trials in the final sweep still show this.
+- **freeze again before restoring.**
+
+## The answer is deterministic
+
+Three consecutive 300-power shots, same rack, same everything:
+
+```
+run 1: pos (-63.5000, 32.7663) travelled 32.7663
+run 2: pos (-63.5000, 32.7663) travelled 32.7663
+run 3: pos (-63.5000, 32.7663) travelled 32.7663
+spread: 0.000000 , 0.000000
+final restore: clean        game still running: yes
+```
+
+`32.7663` also appeared in `sweep.py` an hour earlier on the same pid and in a separate
+repeatability block, and `59.2105` (power 50) reproduced across two different launches. The
+engine returns the same answer for the same input — which is the property a predictor needs.
+
+## The whole trajectory, bounces included
+
+`trajectory.py`, one 300-power shot, sampled through the entire flight:
+
+```
+   t(ms)    pos_x       pos_y      vel_x      vel_y    state
+     189  -63.5000    19.2897     0.0000  -164.9874      1
+     726  -63.5000   -56.8993     0.0000  -154.2297      1
+     930  -63.5000   -35.1267     0.0000    74.8695      1  <- BOUNCE (bottom rail)
+    2490  -63.5000    59.3306     0.0000    51.5195      1
+    2701  -63.5000    54.9055     0.0000   -21.9196      1  <- BOUNCE (top rail)
+    4894  -63.5000    32.7663     0.0000    -0.0000      1  -> at rest
+```
+
+Speed rises from the written 300 to ~165 — the units are not table units/s — then decays
+under the game's own drag, and two rail bounces are visible as sign flips in `vy`. This is a
+full simulation of the shot, not a lookup.
+
+## Reach is not monotonic in power
+
+```
+   50 ->   59.21      600 ->   21.11
+  150 ->  -50.11      900 ->   46.05
+  300 ->   32.77     1200 ->  -43.85
+```
+
+The cue bounces off the far rail and comes back, so *net displacement* wraps. A predictor
+therefore cannot be "distance grows with power" — it has to be the engine's own answer for
+the specific shot, which is exactly what this protocol reads.
+
+## The user's own confirmation
+
+Mid-run: *"i am seeing the the white ball like being shot vertically severally times"*. The
+shots are visible on screen, in the direction written, at the power written. Nothing here is
+inferred from memory contents alone.
+
