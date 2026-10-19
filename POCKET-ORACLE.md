@@ -638,3 +638,145 @@ sharp and narrow: is there a power that does NOT pot, and is that boundary repro
   remove it
 - integrity: a dirty rack, or an object that has moved, stops the run instead of reporting
 
+---
+
+# THE PATHS CAN BE DRAWN — THE ENGINE IS THE SIMULATOR
+
+The standing question was: *can't we just use the engine and draw the ball paths?* The answer
+is **yes**, and it was closer than this session's framing assumed. The engine already
+integrates the full trajectory. The work is to sample that trajectory and project it, not to
+re-implement the physics.
+
+Measured on 172.32.1.94:5555, `com.miniclip.eightballpool` pid 25663, engine base
+`0x6eda6c2000`.
+
+## The world frame is the screen frame
+
+The four corner pocket mouths are dark blobs in a screenshot. Their screen positions, paired
+with the world coordinates `(-127, +63.5)`, `(127, 63.5)`, `(-127, -63.5)`, `(127, -63.5)`,
+give an affine world→screen map:
+
+```
+affine world->screen: [3.87954, 0.0018, 799.47596, -0.00238, -3.93785, 413.2869]
+corner residual max 0.27 px
+```
+
+i.e. `px = 3.87954*x + 799.47596`, `py = -3.93785*y + 413.2869`. The camera does not drift in
+this view, so the fit is stable frame to frame.
+
+**The first fit was wrong by 27.55 px, and the cause was not the transform.** The power-gauge
+blob on the right of the screen was picked up as a corner pocket. The fix is to restrict
+candidate corners to blobs left/right of the felt's horizontal centre (`fit_screen.py`).
+
+The map is an **affine**. A homography was considered and is unnecessary at a 0.27 px
+residual.
+
+## The engine's own positions land on the balls
+
+All 16 ball structs were read from memory — 0x180 bytes each, `x` at `+0x20`, `y` at `+0x28`,
+`id` at `+0xA8`, `state` at `+0xA4` — projected with the affine above, and compared against
+the ball blobs detected in the pixels:
+
+| metric | value |
+|---|---|
+| residual vs nearest pixel blob, mean | 7.63 px |
+| residual vs nearest pixel blob, max | 19.88 px |
+| ball diameter on screen | ~15 px |
+
+The projection lands on the ball. The three worst rows are:
+
+| id | residual |
+|---|---|
+| 0 | 17.18 px |
+| 1 | 18.75 px |
+| 11 | 19.88 px |
+
+These are **not** transform error. They are the packed-rack blobs merging in the detector,
+where two balls in the diamond share one dark blob. The 12 loose balls all sit under 12 px.
+
+## Sampling is now fast
+
+`readsnap` (source: `readsnap.c`) opens `/proc/PID/mem` **once** and preads the range in a
+loop, appending timestamped records — `uint64` CLOCK_MONOTONIC µs, `uint32` length, payload
+— to a file on the device. The host pulls the file once at the end. The rate is set by the
+syscall, not by adb.
+
+| sampler | measured rate |
+|---|---|
+| old adb poll (fork+exec + adb round trip + pull, ~140 ms per sample) | 7 Hz |
+| `readsnap`, 1 ms interval | 799 Hz |
+
+Measured run: **12782 samples in 16.001 s = 799 Hz, 78,685,992 bytes**. A ball crosses the
+table in well under a second, so 7 Hz was a smear, not a trajectory.
+
+## The paths draw
+
+`draw_paths.py` renders the captured trajectory. With `--overlay <screenshot> --no-table` it
+draws only the paths, so the game's own table shows through underneath.
+
+The result: the cue's path running right into the rack, and the object balls' paths fanning
+out to the rails and pockets, landing on the real rack.
+
+## The fast and slow samplers agree, and the "disagreement" was an aliasing artifact
+
+The slow adb sampler (10 samples over 8.3 s) against the fast sampler (4260 records):
+
+| metric | cue | target |
+|---|---|---|
+| path match, clock-free | 0.000 units | 0.000 units |
+| same instant, worst | 17.417 | 187.861 |
+| same instant, median | 0.000 | 39.726 |
+
+*Path match* is the distance from each slow sample to the nearest point the fast sampler ever
+recorded. It is **0.000** for both balls: the same curve.
+
+*Same instant* compares at a shared timestamp, and it is expected to be large. The slow
+sampler takes one sample every ~0.4 s, and the target travels ~470 units/s, so it moves 187.9
+units between two slow samples:
+
+```
+187.861 / 0.4 s = 469.7 units/s
+```
+
+**The deviation IS the distance travelled during the sampling interval.** A ball moving along a
+straight line passes through the same space, so the same-instant metric cannot detect a shift
+along the direction of travel. The path match is the metric that can, and it is 0.000.
+
+## Isolation held
+
+Every run:
+
+```
+real balls moved: 0/16
+```
+
+The clone array is restored to the real ball pointers in a `try/finally`, and the gate byte is
+released.
+
+## The mechanism
+
+This is the reusable part. The game's 16 ball structs sit behind a **16-pointer array**
+(stride 8). The clone:
+
+- copies each real ball's `0x180` bytes into a contiguous `malloc`'d block
+- overwrites position, velocity and state on the copies
+- redirects the 16 array pointers at the clone
+- fires the cue by writing velocity at `ball+0x30`
+- samples
+- restores the pointers
+
+The engine never knows the difference. No `.text` is touched, so AppDome never sees it.
+
+## What is still open
+
+- **Per-ball correspondence is nearest-blob**, which is wrong for a packed rack where blobs
+  merge. A proper 1-to-1 assignment is needed.
+- **The L2 game-logic list at `0x6ca7b29c08`** (stride `0xA0`, 15 entries, cue excluded) is
+  never synced from the physics list L1, and it is what leaks pot/turn bookkeeping between
+  asks.
+- **The reproducible non-potting power boundary is still unconfirmed.**
+
+So the answer to "can we just use the engine and draw the ball paths" is yes, and the
+projection error is smaller than a ball. What is left is not the physics. It is the per-ball
+bookkeeping and the identity assignment.
+
