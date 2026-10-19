@@ -107,11 +107,51 @@ That is consistent with `WHY-RESTORE-CRASHES.md` and `RESTORE-VERIFIED.md` being
 0/16 differ), while restoring a ball that has entered the game's pocket handling is not the
 same operation at all.
 
+## CORRECTION 2 — the clone run refutes the restore theory as well
+
+`clone_ask.py` runs the asks on `malloc`-owned copies with the array redirected, so the real
+ball structs are **never written** -- there is nothing to un-pocket, and no restore of pocketed
+balls happens at all. It died anyway:
+
+```
+asks on CLONES (real balls never written):
+  power   obj state  obj moved    pocketed   game alive
+  600     1          81.25        no         True
+  1200    1          152.86       no         False   <- died, nothing pocketed
+```
+
+So the restore theory is dead too: no pocket, no real-ball write, game still died.
+
+## What survives every refutation so far
+
+Three theories have now been refuted by the next experiment, so the honest position is that the
+cause is **not yet identified**. What is on record:
+
+| run | what it did | outcome |
+|---|---|---|
+| `crash_iso.py` | 5 shots straight +y, cue never touches another ball | **survived all 5** |
+| `settle.py` trial 1 | shot pocketed 4 balls, left running 8s | **survived** |
+| `settle.py` trial 2 | no pocket at all | died |
+| `clone_ask.py` 600 | cue struck the object ball, no pocket, clones only | **survived** |
+| `clone_ask.py` 1200 | same, object travelled further | died |
+| `repro.py` trial 2 | no pocket | died |
+
+The one thing every **survivor** has in common and every **death** lacks: the cue never
+travelled far enough to disturb the rack. `crash_iso` bounced off a rail down an empty lane;
+`clone_ask` at 600 moved the object 81 units, at 1200 it moved 152 and died. That points at
+**multi-ball cascades** -- a ball reaching the rack and setting off many collisions -- rather
+than at pocketing, restoring, or power.
+
+That is a hypothesis, not a result, and it is written down as one. It should be tested by
+driving a single ball into the rack at increasing speed with no pocket nearby, and watching
+which trial kills it.
+
 ## Where that leaves the oracle
 
 - It **answers**. `state 4` is set by real physics and the object ball reaches it.
 - A **single** ask works and the game survives it.
-- A **sequence** of asks does not, because each one restores pocketed balls afterwards.
+- A **sequence** of asks does not, and the reason is not yet known -- restoring pocketed balls
+  and writing the real structs have both been ruled out.
 - The answer for one shot is obtainable; a sweep is not.
 
 ## The path forward
