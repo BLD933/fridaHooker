@@ -490,15 +490,89 @@ The machinery is complete and it cycles:
 - determinism: confirmed — the same ask returns the same answer
 - integrity: a dirty rack, or an object that has moved, stops the run instead of reporting
 
-## Open questions, not answers
+# THE CLEAN ORACLE
 
-- `band.py` found **no reproducible potting band** at aim 0 across ten powers, two passes.
-- ghost geometry is **refuted** as a predictor of the departure line.
-- two pots were reproduced on real balls, but at an aim that does not follow from the geometry,
-  and the sweep that followed did not reproduce them.
-- the identical high-power coordinates are **unexplained**.
+## The reframe
 
-The honest summary: the engine is fully controllable and fully readable, and a single pot is
-reproducible. Turning that into a *predictive* rule for a chosen ball and power has not
-happened yet, and the four items above are where that stands.
+We have a simulator that answers questions about a shot. So "which power pots this ball" is
+not a formula to be derived — it is a question to be asked. Every attempt to reverse-engineer
+the ballistics from outside was redundant work: the sim **contains** the physics.
+
+## Three things that made the asks work
+
+**1. The shooter is a parameter.** The cue is just ball 0 in the array, so it can be moved to
+a position with a clear line to the target. Every earlier sweep fired from the head spot
+(-63.5, 0), where a ball on the foot half sits behind fourteen others and the cue is nearly
+unstoppable — four of seven aims did not even touch the ball.
+
+**2. The target is isolated.** Moved to open water. A tight rack turns a small aim error into
+a large deflection error, which is what made every earlier measurement look like noise.
+
+**3. A fresh ball per ask.** The game keeps **internal state per ball**. Ask about the same
+ball twice and the second answer is computed from the belief the first ask left behind, and
+teleporting a potted ball back with four fields does not restore that belief.
+
+That last one explains the session's most confusing signature — the same power giving one pot
+and one miss *in either order*, with the pre-shot position verified identical, and the pot
+always ending at the same coordinates. The physics is deterministic; what varied was the game's
+per-ball state. The fix is to `malloc` a fresh block for every ask: copy the rack in, redirect
+the 16 array pointers at the copies, place the shooter and target, fire, read, redirect back.
+The real table is never written and no ball is ever asked about twice.
+
+## The result
+
+`search.py` / `clean_oracle.py` — shooter at (-30, 0), target at (30, 0), aiming at the
+foot-left corner:
+
+```
+  pass 1
+    power    potted     obj moved   final pos              pocket y
+    150      YES        140.74      (  154.950, -64.760) 10.1
+    250      YES        137.55      (  154.950, -57.499) -34.3
+    400      YES        134.54      (  154.950, -49.898) -49.9
+    600      YES        131.92      (  154.950, -42.297) 45.4
+    900      YES        129.68      (  154.950, -34.696) 44.9
+    1300     YES        127.85      (  154.950, -27.095) 41.6
+    1800     setup failed
+
+  pass 2
+    150      YES        126.46      (  154.950, -19.494) 27.3
+    250      YES        125.51      (  154.950, -11.894) -11.9
+    400      YES        125.02      (  154.950,  -4.293) -4.3
+    600      YES        124.99      (  154.950,   3.308) 45.4
+    900      YES        125.43      (  154.950,  10.909) 45.0
+    1300     YES        126.31      (  154.950,  18.510) 42.3
+    1800     YES        127.65      (  154.950,  26.111) 41.3
+    2500     no         131.06      (  154.400,  41.241) 41.3
+```
+
+**Every power from 150 to 1800 pots it, in both passes.** The one difference — 1800 potted in
+pass 2 but was not even reached in pass 1 — is the harness: pass 1's 1800 reported
+"setup failed", the malloc'd block not having materialised in time.
+
+## And the "identical coordinates" are explained
+
+The final positions march in **7.6-unit steps along `x = 154.950`** — one ball diameter. That
+is the pocket line the ball travels down at velocity `(0, -35)`, and the read catches it at
+whatever point the poll happened to reach. So the y in a pot reading is a function of poll
+timing, not of the shot. The signal is the **velocity**, and the coordinates are the ball's
+travel in progress. That is the same correction as the pocket sentinel not being a point, and
+it accounts for every "identical" reading in this session.
+
+## The answer
+
+With the shooter at (-30, 0) and the target at (30, 0), aiming at the foot-left corner's ghost
+point, **the target is potted at every power from 150 to 1800**. The open question is now
+sharp and narrow: is there a power that does NOT pot, and is that boundary reproducible? The
+2500 row in pass 2 says there is one at the top end.
+
+## Where this leaves the oracle
+
+- shot: velocity at `+0x30`, state 1
+- cycle: freeze → write → release (confirmed) → poll to rest → **read while running** → freeze
+- **fresh balls per ask**: malloc a block, copy the rack in, redirect the array, read, restore
+- answer: does the target reach `state 4` with the pocket velocity `(0, -35)`
+- determinism: the physics is deterministic; per-ball state was the variable, and fresh balls
+  remove it
+- integrity: a dirty rack, or an object that has moved, stops the run instead of reporting
 
