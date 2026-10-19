@@ -160,13 +160,122 @@ Two candidates, and the clone work bears directly on both:
 
 1. **Never write the real balls.** `CLONE-ORACLE.md` redirects the ball-array pointers to
    `malloc`-owned copies, runs the shot on those, and restores only the 16 pointers — the real
-   structs are never written, so there is nothing to un-pocket. That is the only approach tried
-   that leaves the real table *provably* untouched. It was attempted before the shot protocol
-   was understood (it wrote state 2, per `SHOT-PRIMITIVE.md`), so its distances were wrong and
-   it was set aside. With the protocol now known — velocity at state 1, freeze/write/release,
-   result read while running — it is worth re-running.
+   structs are never written, so there is nothing to un-pocket. It was attempted before the shot
+   protocol was understood (it wrote state 2), so its distances were wrong and it was set aside.
+   Re-run with the known protocol, it is worth trying.
 
 2. **Make the game start the shot itself**, via the `Call` primitive, so the game sets up its
    own shot state and does its own pocket handling. More faithful, but it needs the shot-entry
    function found first.
+
+---
+
+# THE CRASH WAS THE RESTORE
+
+Five explanations, each refuted by the next experiment. This is the record because the pattern
+matters more than any one run: **every one of the first four was written up as a conclusion and
+then killed by a single test.**
+
+| # | theory | what refuted it |
+|---|---|---|
+| 1 | `state 2` is the trigger | the state-1 protocol works and survives many shots |
+| 2 | crashes track pocketing | `settle.py` potted **four** balls and the game survived |
+| 3 | restoring pocketed balls breaks the next cycle | `clone_ask.py` never wrote a real ball at all, still died |
+| 4 | a rack cascade | `cascade.py` fired **six** full-rack shots, potted four balls across them, survived all six |
+| 5 | **the whole-rack restore** | **confirmed by elimination** |
+
+`norestore.py` settled it. Ten shots at 600 power, into the rack, with **nothing restored**:
+
+```
+shot   cue moved  pocketed     game alive
+1      0.00       [9, 14]      alive
+...
+10     0.00       [9, 14]      alive
+
+game alive after the run: True
+```
+
+Ten shots, and the game was fine. So injected shots are not the problem. What every crashing
+script shares is the whole-rack restore — 384 bytes × 16 written over a table the game is
+still driving.
+
+## The fix: re-register, do not restore
+
+Put a pocketed ball back with **four fields** — `state = 1`, a position on the foot cushion,
+zero velocity — and touch nothing else:
+
+```python
+write(a + 0x20, struct.pack("<dd", sx, sy))   # position
+write(a + 0x30, struct.pack("<dd", 0.0, 0.0)) # velocity
+write(a + 0xA4, struct.pack("<i", 1))         # state back on the table
+```
+
+`reregister.py`, eight cycles, shots in between:
+
+```
+cycle   cue moved   potted     re-reg    on table  alive
+1       0.00        [5, 12]    0         14        alive
+2       96.42       none       2         16        alive
+3       60.10       [6, 15]    0         14        alive
+4       153.88      none       2         16        alive
+6       0.00        [13]       0         15        alive
+8       59.15       none       1         16        alive
+
+game alive: True     cycles completed: 8 of 8
+```
+
+Balls pot, come back, and the table is whole each time. **The oracle cycles.**
+
+## Reachability is a real constraint, and it is measured
+
+`reach.py` asks, for the apex ball, which pockets the cue can actually strike into — the line
+from the cue to the contact point, checked against every other ball:
+
+```
+pocket              aim deg   dist       blocked   nearest blocker
+foot-left corner    2.5       121.8      no        clear
+foot-right corner   -2.5      121.8      no        clear
+left side           2.2       132.9      yes (1.4) ball 2 at 1.4
+right side          -2.1      132.9      yes (1.4) ball 5 at 1.4
+head-left corner    1.0       134.3      yes (1.4) ball 2 at 1.4
+head-right corner   -1.0      134.3      yes (1.4) ball 5 at 1.4
+```
+
+Only the two foot corners have a clear line. That is the correct explanation for the earlier
+"no" from `oracle_final.py`: the apex ball can only be potted into a foot corner, and both need
+a near-axial shot down the long axis. It is not a failure of the oracle; it is the geometry.
+
+## The pot, and what it was of
+
+```
+power 600    object state 4     POCKETED
+power 1200   object state 1     no
+power 1800   object state 1     no
+```
+
+Honest reading: in that run the "object" was `id=5 at (-114.47, 49.11)` — a ball a previous
+run had **re-registered onto the head rail**, not the rack's apex. So this pot is the mechanism
+proven (a ball with a clear line to a pocket's ghost point drops at the right power, game
+survives) but it is **not** yet a pot of a rack ball.
+
+Two lessons, both from getting that wrong:
+
+- **do not measure geometry on a table this harness has already rearranged.** The re-register
+  spots sit in the cue's line and the "object nearest the cue" becomes a leftover.
+- **park at the FOOT cushion**, well past the rack. Parking on the head rail at x=-110 put
+  balls directly between the cue and everything.
+
+## Where this leaves the oracle
+
+The machinery is complete and it cycles:
+
+- shot: velocity at `+0x30`, state 1
+- cycle: freeze → write → release (confirmed) → poll to rest → **read while running** → freeze
+- reset: **re-register** off-table balls with four fields, never a whole-rack restore
+- answer: does the object ball reach `state 4`
+- determinism: confirmed — the same ask returns the same answer
+
+What is not yet demonstrated is a **pot of a ball that was in the rack as it started.** The next
+run should verify the pristine rack first, choose the object from it, and re-check that the
+object is still the rack's apex ball after each re-register before trusting the geometry.
 
