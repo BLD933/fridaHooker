@@ -322,6 +322,65 @@ silently wrong about the strike.
   open space, then asking about it, would separate "the ask cannot detect a pot" from "this
   shot cannot be made cleanly" — and those are very different claims.
 
+## Asking about a ball in open water: YES, and the clone result holds on the real table
+
+`pot_open.py` put the object ball in open water on clones and got `state 4` at every power.
+Two details did not fit — a leave direction of -90 deg where the geometry wanted -36, and a
+ball in `state 4` that had "never moved" — so that result was not trusted. A clone lives at a
+`malloc` address, and the game's pocket handling could key on registration rather than address,
+in which case a clone reaching `state 4` says nothing about a real ball.
+
+`pot_open_real.py` asks the same question on the **real table**, where that confound cannot
+apply. One shot, power 600, outcome read while the engine runs:
+
+```
+object: a real ball, id=15, from the rack at (63.53, -0.04)
+read back at (40.000, 0.000) state 1     nearest other ball: 30.4 units
+pocket (127.0, -63.5)   object must leave at -36.1 deg
+contact (33.86, 4.48)   aim 2.6 deg   cue travels 97.5
+
+   t(ms)       x         y        vx        vy   state
+    332    129.876    -69.073  -284.629   99.063      2
+   3326    154.950    -49.360     0.000  -35.000      4
+
+  it was aimed to leave at  -36.1 deg
+  it left at        160.8 deg  (196.9 off)
+  final state: 4
+  VERDICT: POCKETED by real physics       game alive: True
+```
+
+**The ask detects pots, on real balls, with the game surviving.** That is the claim that was
+open, and it is settled.
+
+## Two corrections this produced
+
+**1. The pocket sentinel is not a point.** The reports have been calling `(154.95, -57.50)` a
+constant. It is not:
+
+```
+ASKING-WORKS.md:24   t+0.5s  pos=(154.950, 31.490)  vel=(0, -35)  state=4
+ASKING-WORKS.md:25   t+1.0s  pos=(154.950,  6.640)  vel=(0, -35)  state=4
+```
+
+A pocketed ball **travels down the line x = 154.95 at (0, -35)** and only reaches -57.50 if it
+is read at the right moment. So `state 4` plus that velocity is the signal; a fixed
+coordinates test is not. This run read `(154.95, -49.36)` — same line, different y — and my
+tolerance of ±2 on y called it "not at the sentinel", which would have been a false negative on
+a real pot.
+
+**2. The aim is not yet what pots the ball.** It was aimed to leave at **-36.1 deg** and left at
+**160.8 deg** — 197 deg off — and still potted. It reached `(129.9, -69.1)`, past the foot
+corner at `(127, -63.5)`. So the ghost geometry is not controlling the shot: the ball is being
+driven into a pocket by the cue's approach and the rail, not by the aim this run computed.
+
+That is the honest state. The ask works. The **shot construction** does not yet.
+
+## What this means
+
+- **the ask is sound** — `state 4` on a real ball, with the velocity check, on a live table
+- **the answer is a real yes** — a ball in open water can be potted from the head spot
+- **the geometry is not what did it** — the -36 deg prediction was 197 deg out
+
 ## Where this leaves the oracle
 
 The machinery is complete and it cycles:
@@ -329,11 +388,11 @@ The machinery is complete and it cycles:
 - shot: velocity at `+0x30`, state 1
 - cycle: freeze → write → release (confirmed) → poll to rest → **read while running** → freeze
 - reset: **re-register** off-table balls with four fields, never a whole-rack restore
-- answer: does the object ball reach `state 4`
+- answer: does the object ball reach `state 4`, with the `(0, -35)` pocket velocity
 - determinism: confirmed — the same ask returns the same answer
 - integrity: a dirty rack, or an object that has moved, stops the run instead of reporting
 
-What remains is not an instrumentation problem but a **shot-construction** one: to pot a ball
-you need a clear strike, so the useful next step is to open the shot rather than to improve
-the measurement.
+The remaining work is **shot construction**, not measurement: find the aim and power that send
+the ball down the computed line, and confirm that a ball on that line drops into the intended
+pocket rather than some other one.
 

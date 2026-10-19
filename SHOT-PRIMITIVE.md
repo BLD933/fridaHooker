@@ -54,6 +54,10 @@ Consequences, both of which cost real time in this session:
 - **The `-35.0 state 4` readings** in `clone_sweep2` — on the *first read* of every trial —
   were this, not a pocket. The constant (154.95, -57.50) "final position" earlier sweeps
   measured was the pocket sentinel, which is why distance stopped meaning anything.
+  **Correction (POCKET-ORACLE.md):** it is not a constant point — a pocketed ball travels
+  *down the line* `x = 154.95` at velocity `(0, -35)` (ASKING-WORKS.md shows it at y=31.49
+  then y=6.64), so `-57.50` is just where it happened to be read. The reliable signal is
+  `state 4` plus that velocity, not a fixed coordinate.
 
 ## The crash, and its likely cause
 
