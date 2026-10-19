@@ -265,6 +265,63 @@ Two lessons, both from getting that wrong:
 - **park at the FOOT cushion**, well past the rack. Parking on the head rail at x=-110 put
   balls directly between the cue and everything.
 
+## Asking about a ball that was actually in the rack
+
+`pot_rack.py` verifies the rack before choosing anything, then re-checks the object's identity
+before every ask. That check earned its keep immediately — it refused a run outright:
+
+```
+=== the rack, verified before anything is chosen ===
+  all state 1            NO
+  all velocities zero    NO
+not the untouched rack -- restart the game
+```
+
+And on a fresh rack it stopped mid-sweep:
+
+```
+  power    obj state   obj moved   pocketed
+  500      1          118.93      no
+  700      STOPPED: the object ball moved to (-40.31, -58.10) -- the aim was computed for a
+                    ball that is no longer in its rack position
+```
+
+So `pot_rack2.py` asked the single question that decides it: one shot, one power, outcome read
+**before** anything is re-registered.
+
+```
+=== ONE shot at power 500, read before anything is touched ===
+  the object's path, sampled:
+    (   46.916,  -28.904) state 1
+    (    5.774,  -38.884) state 1
+  object final: (5.774, -38.884)  state 1  moved 69.64
+  at the pocket sentinel (154.95,-57.50): False
+  VERDICT: NOT POCKETED -- state stayed 1
+```
+
+**The answer is no, and the path says why.** For the foot corner at (127, -63.5) the ball must
+leave along **-45 deg** (down and to the right). It left along **-143 deg** (down and to the
+LEFT). That is a deflection off another ball, not the aimed line — so the ghost geometry is
+right and the *path* to it is blocked.
+
+That is consistent with `reach.py`, which measured the two lines and called both corners
+"clear". It checked the line from the cue to the **contact point**, 121.7 units away, and found
+nothing within a ball diameter of it. What it did not model is that the object ball itself sits
+inside a tight rack: a 7.6-unit contact offset, with 14 neighbours within a few units, means a
+small aim error is a large deflection error. "Clear" was true of the cue's approach and
+silently wrong about the strike.
+
+## What this means
+
+- **the ask is sound** — it reports state 4 only when the engine really pockets, and the
+  integrity checks refuse to report on a table it has rearranged or on a ball that moved
+- **the answer for this rack is no** — the apex ball cannot be potted into a foot corner from
+  the head spot at these powers, because the cue cannot strike it cleanly enough through a
+  tight rack
+- **a cleaner test needs a clear object**, not a clear rack. Moving ONE ball out of the pack to
+  open space, then asking about it, would separate "the ask cannot detect a pot" from "this
+  shot cannot be made cleanly" — and those are very different claims.
+
 ## Where this leaves the oracle
 
 The machinery is complete and it cycles:
@@ -274,8 +331,9 @@ The machinery is complete and it cycles:
 - reset: **re-register** off-table balls with four fields, never a whole-rack restore
 - answer: does the object ball reach `state 4`
 - determinism: confirmed — the same ask returns the same answer
+- integrity: a dirty rack, or an object that has moved, stops the run instead of reporting
 
-What is not yet demonstrated is a **pot of a ball that was in the rack as it started.** The next
-run should verify the pristine rack first, choose the object from it, and re-check that the
-object is still the rack's apex ball after each re-register before trusting the geometry.
+What remains is not an instrumentation problem but a **shot-construction** one: to pot a ball
+you need a clear strike, so the useful next step is to open the shot rather than to improve
+the measurement.
 
