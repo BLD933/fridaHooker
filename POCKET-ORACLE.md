@@ -381,6 +381,71 @@ That is the honest state. The ask works. The **shot construction** does not yet.
 - **the answer is a real yes** — a ball in open water can be potted from the head spot
 - **the geometry is not what did it** — the -36 deg prediction was 197 deg out
 
+## Reproduced twice, and the mechanism is visible in the position
+
+```
+  t(ms)       x         y        vx        vy    state
+   276    126.102    -65.135  -130.617   254.015      2
+  3115    154.950    -39.560     0.000   -35.000      4
+  VERDICT: POCKETED by real physics        game alive: True
+```
+
+The ball reaches **(126.1, -65.1)** — within about a unit of the foot corner at **(127, -63.5)** —
+and its velocity flips sign on `vy` (+254 → -35). That sign flip is it meeting the pocket jaw.
+It potted because it **arrived at the pocket**, not because it was aimed along any departure
+line. Two real balls, two different games, the same result.
+
+**So the departure angle is the wrong control variable.** The ghost geometry says the ball must
+leave at -36.1 deg; both pots left at +117 and +161 deg, roughly opposite, and dropped anyway.
+The cue merely has to put the ball's path *through the pocket mouth*.
+
+## The aim sweep, and what it actually shows
+
+`calib_aim.py` fired the cue on a spread of headings at the ball in open water and recorded the
+departure:
+
+```
+  aim deg   obj left    off       pocketed
+  -20       never moved -         no
+  -10       never moved -         no
+   -5       never moved -         no
+    0       105.2       +141.3    no
+    5       never moved -         no
+   10       138.5       +174.6    no
+   20       112.5       +148.6    no
+```
+
+Two honest readings, and the second matters more than the first:
+
+- **departure is not a clean function of cue heading.** Every departure clustered around
+  105–138 deg regardless of the aim, which is the signature of a *deflection* — the ball is
+  being turned by contact, not travelling along the cue's line.
+- **four of seven aims did not move the ball at all.** The cue, travelling from (-63.5, 0) at a
+  shallow heading, misses a ball at (40, 0) that is only 103.5 units away and 30 units clear of
+  everything else.
+
+That second fact explains a great deal. The cue's reachable headings from the head spot into a
+ball on the foot half are almost entirely **down-table (0 to +-20 deg)** — everything shallower
+passes under or past the ball. So the *aim* is barely free at all. What varies is **power**,
+which sets how far past the contact point the cue travels and therefore where the ball ends up.
+
+## What this leaves, honestly
+
+The pot is real, reproducible, and engine-driven. What is **not** established is that a chosen
+aim/power sends the ball down a predicted line. The best characterisation of the current state:
+
+| claim | status |
+|---|---|
+| the engine simulates a shot, deterministically | proven |
+| the ask detects a pot on a real ball, game survives | proven twice |
+| the oracle cycles (re-register, not restore) | proven 8/8 |
+| ghost geometry predicts the departure line | **refuted** — +117 and +161 deg vs -36 predicted |
+| a chosen aim/power pots a chosen ball | **not established** |
+
+The ball potted at power 600 with the cue aimed 2.6 deg; the sweep shows no power here potted
+anything from a spread of headings. The pot appears to be a *general* consequence of driving a
+ball across the table into a pocket mouth, rather than a tunable shot.
+
 ## Where this leaves the oracle
 
 The machinery is complete and it cycles:
@@ -392,7 +457,7 @@ The machinery is complete and it cycles:
 - determinism: confirmed — the same ask returns the same answer
 - integrity: a dirty rack, or an object that has moved, stops the run instead of reporting
 
-The remaining work is **shot construction**, not measurement: find the aim and power that send
-the ball down the computed line, and confirm that a ball on that line drops into the intended
-pocket rather than some other one.
+The remaining work is **shot construction**: sweep power at the one heading that actually
+connects, and find whether a band of powers exists that pots and a band that does not. If the
+bands are wide and the boundary is reproducible, that band is the predictor.
 
