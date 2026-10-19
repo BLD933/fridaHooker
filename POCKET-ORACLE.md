@@ -74,37 +74,59 @@ power   cue moved  pocketed   game after
 2500    43.6       none       alive
 ```
 
-Five shots, up to power 2500, no pockets — **the game survived every one.** Every run that
-killed it had pocketed a ball (`[10]`, `[11,14]`, `[14]`).
+Five shots, up to power 2500, no pockets — **the game survived every one.**
 
-So the crashes track pocketing, not power and not the number of shots.
+## CORRECTION — the first conclusion was too simple
 
-## Why, most likely
+The conclusion drawn from that was "the crashes track pocketing". `settle.py` then refuted it:
 
-The velocity is written directly. The game never started a shot, so it has no shot state: no
-turn, no shot clock, no "ball in flight" flag. When a ball then drops into a pocket, the
-pocket routine runs against that missing state and dereferences into nothing — which is what
-`0x40` / `0x0` fault addresses look like.
+```
+trial 1: object state=4   pocketed while running [3, 4, 9, 14]   game alive True
+trial 2: object state=1   pocketed while running none            game alive False
+         *** the game died on trial 2 ***
+```
 
-This is consistent with `SHOT-PRIMITIVE.md`: `state 2` is not "moving", it is a lever that
-makes the engine *dispose* of a ball. Direct injection bypasses whatever sets up a shot; the
-engine integrates the motion fine, and falls over when the shot produces a game event it was
-never told about.
+Trial 1 pocketed **four** balls and survived. Trial 2 pocketed **nothing** and the game died.
+
+So pocketing alone is not the cause, and neither is the restore timing — `settle.py` left the
+engine running a further 8 seconds after the pocket before freezing, precisely to let any
+pocket sequence finish, and it still died on the next cycle.
+
+What separates the two trials is what came *before* trial 2: **a restore that put four
+pocketed balls back on the table.** The death lands on the cycle AFTER that restore, not in it.
+
+The refined reading:
+
+- a shot that pockets and is left alone is survivable (trial 1, and the single positive in
+  `pocket_oracle2.py`)
+- a restore that returns pocketed balls to the rack leaves the game in a state that fails on
+  the next shot (trial 2, and every multi-trial run this session)
+
+That is consistent with `WHY-RESTORE-CRASHES.md` and `RESTORE-VERIFIED.md` being about
+*different* restores: restoring balls that never left their spots is byte-clean (measured,
+0/16 differ), while restoring a ball that has entered the game's pocket handling is not the
+same operation at all.
 
 ## Where that leaves the oracle
 
 - It **answers**. `state 4` is set by real physics and the object ball reaches it.
-- It **crashes the game** afterwards, so it cannot be used for repeated asks — and a predictor
-  needs repeats.
-- The answer for a single shot is obtainable before the death, but a sweep is not.
+- A **single** ask works and the game survives it.
+- A **sequence** of asks does not, because each one restores pocketed balls afterwards.
+- The answer for one shot is obtainable; a sweep is not.
 
 ## The path forward
 
-Injecting a velocity is the wrong level. The right one is to make the game start a shot
-itself, so it sets up its own state and handles pockets normally.
+Two candidates, and the clone work bears directly on both:
 
-That is what the `Call` primitive is for: it can invoke a function inside the target with
-arguments in `x0`-`x7`, with no code written. The missing piece is the game's shot-entry
-function and its signature (ball, direction, power) — a research problem about finding the
-function, not a capability problem. `CALL-PRIMITIVE.md` establishes the capability works on
-the live game.
+1. **Never write the real balls.** `CLONE-ORACLE.md` redirects the ball-array pointers to
+   `malloc`-owned copies, runs the shot on those, and restores only the 16 pointers — the real
+   structs are never written, so there is nothing to un-pocket. That is the only approach tried
+   that leaves the real table *provably* untouched. It was attempted before the shot protocol
+   was understood (it wrote state 2, per `SHOT-PRIMITIVE.md`), so its distances were wrong and
+   it was set aside. With the protocol now known — velocity at state 1, freeze/write/release,
+   result read while running — it is worth re-running.
+
+2. **Make the game start the shot itself**, via the `Call` primitive, so the game sets up its
+   own shot state and does its own pocket handling. More faithful, but it needs the shot-entry
+   function found first.
+
