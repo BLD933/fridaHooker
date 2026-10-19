@@ -490,7 +490,69 @@ The machinery is complete and it cycles:
 - determinism: confirmed — the same ask returns the same answer
 - integrity: a dirty rack, or an object that has moved, stops the run instead of reporting
 
-# THE CLEAN ORACLE
+# DOES AN ASK TOUCH THE REAL BALLS?
+
+The user's question, and it deserves a proper answer because "touching" is three different
+things. `ghost_check.py` measures all three.
+
+## Level 1 — the real ball STRUCTS: untouched
+
+With the current design (clones keep the real ball ids), two asks leave the real table
+byte-identical:
+
+```
+=== A: clones keep the real ball ids (current design) ===
+  after two asks, same ids: 0 of 16 real balls changed
+  real ball states now: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+```
+
+The shot happens on `malloc`'d copies; only the 16 **pointers** are redirected, and they go
+back afterwards. So the real balls are never struck, never moved, never pocketed.
+
+## Level 2 — the game's own BOOKKEEPING: this leaks, and it is the whole mystery
+
+The game tracks pocketed balls and whose turn it is in structures of its own, keyed by ball
+identity. The clones carry the **real** ball ids, so when a clone is potted the game records
+"ball 9 is potted" — and that belief survives into the next ask.
+
+That is the mechanism behind the session's most confusing result, the same power giving one
+pot and one miss in either order at an identical pre-shot position. The physics was never
+unreliable; the game was answering from a stale belief.
+
+## Level 3 — the SCREEN: the shot is drawn
+
+`during_shot.png`, taken mid-shot, shows the cue ball in flight and the rack scattered. The
+renderer walks the same ball array, so a shot on clones is visible. The physics and the render
+are the same thread (`MCRenderer` does both), so they cannot be separated by freezing one.
+
+## Giving the clones their own ids is WORSE, and that is informative
+
+```
+=== B: clones get their OWN ball ids (900..915) ===
+  after two asks, fresh ids: 15 of 16 real balls changed
+     every real ball: pos_x, pos_y, type AND id overwritten with the clone's
+  real ball states now: []
+```
+
+Fifteen of sixteen real balls were rewritten with the clone's data and the game died. The id
+collision is **load-bearing**: the game's structures are indexed by ball id, and a clone with
+an id the game has never seen makes it re-lay-out the real table from scratch.
+
+So the ids cannot be changed to isolate the bookkeeping. The isolation has to come from
+**resetting the game's belief** — its pocket list and turn state — rather than from changing
+identities.
+
+## Where that leaves the design
+
+| | state |
+|---|---|
+| real ball structs | **never written** — 0 of 16 changed |
+| game's belief about them | leaks; needs the pocket/turn state reset after each ask |
+| screen | shows the shot; same thread as the physics, so not separable by freezing |
+
+The remaining work is one specific thing: find the game's own turn and pocket state and reset
+*that* after an ask, instead of touching the balls at all. That is a game-state restore, which
+is a different operation from the whole-rack ball restore that killed the game.
 
 ## The reframe
 
