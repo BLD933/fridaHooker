@@ -226,6 +226,38 @@ That is consistent with what was actually observed: the clone and the real shot 
 real. It was also, in the end, obtained by handing the engine a table whose balls were
 aliases of the real ones — and that is what finally killed the process.
 
+## What to do about it
+
+The fix is not "write the clone's `+0x18` to NULL" — that is the crash, not the cure. The
+clone needs an engine instance of its own.
+
+**Plan, for when the device is back:**
+
+1. **Find the allocator.** The instance is freed by some engine function; the counterpart
+   that creates one is a sibling of it. `FUN_03dba338`'s sibling `FUN_03dba494` (666
+   callers) and the teardown path around the class's child table (`param_1 + 0x38`) are
+   where to look. A trap on `free()` with the instance pointer in a register would name
+   the caller directly.
+2. **Allocate a fresh instance per clone.** `hooker/call.py` can already call a function
+   inside the target via ptrace, so the engine's own constructor can be called for each of
+   the sixteen clones, and the returned pointer written into the clone's `+0x18`. The
+   instance must also be *registered* with the parent (the game's ball list) or the
+   resolver's walk will not find it — the project's `reregister.py` already knows how to
+   re-register a ball with four fields, and this needs the same treatment plus the
+   instance.
+3. **Until then, do not use the clone on a live table.** The oracle's numbers stand
+   (0.014-unit agreement, 3/3 pots), but they were obtained by aliasing the real balls'
+   engine instances, and that is now known to free them. A safer interim oracle is the
+   **re-register** route the project already validated — shoot the real table, then
+   re-register the pocketed balls with four fields instead of restoring 0x180 bytes —
+   which survives cycles but cannot answer "would this shot pot", because the pot
+   already happened.
+
+**The verification for any fix:** after a clone ask, read the real cue's `+0x18` and
+check that the instance's first word is still the live class pointer
+(`0x77cdbc02f0` on that launch) and that the chunk size word is a real size, not
+`0xffffffff`. `probe_inner.py` reads those fields and is the check.
+
 ## Reproducing the evidence offline
 
 The tombstone and the rack snapshot are both on disk; the claim can be re-derived with no
