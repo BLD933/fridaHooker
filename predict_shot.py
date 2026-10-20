@@ -200,6 +200,11 @@ def write_mem(pid, addr, data):
     the test had already mutated the game, which stranded the cue at x=100.883 for the
     rest of a session. A restore path that fails on a type is not a restore path, so
     this fails loudly at the call instead of quietly at the end.
+
+    CHUNKED at 4096 bytes, because procwrite parses into a fixed 4096-byte buffer and
+    the parse loop STOPS at the buffer's end: a longer payload is silently truncated,
+    the process exits 0, and the caller sees success. hooker.Device.write_mem chunks
+    for the same reason.
     """
     if isinstance(data, dict):
         raise TypeError(
@@ -209,7 +214,11 @@ def write_mem(pid, addr, data):
         )
     if not isinstance(data, (bytes, bytearray)):
         raise TypeError(f"write_mem expects bytes at {addr:#x}, got {type(data).__name__}")
-    root(f"/data/local/tmp/procwrite {pid} {addr:x} {bytes(data).hex()}")
+    raw = bytes(data)
+    CHUNK = 4096
+    for off in range(0, len(raw), CHUNK):
+        piece = raw[off:off + CHUNK]
+        root(f"/data/local/tmp/procwrite {pid} {addr + off:x} {piece.hex()}")
 
 
 def parse_ball(blob):
