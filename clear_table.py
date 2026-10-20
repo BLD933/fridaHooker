@@ -23,7 +23,12 @@ import sys
 import tempfile
 import time
 
-os.environ.setdefault("ADB_DEV", "172.32.1.94:5555")
+# The device serial is NOT hard-coded here.  It used to be "172.32.1.94:5555", a TCP address that went away in a reboot; the
+# stale value then made every root() call return empty with "device not found" on
+# stderr, which reads as a broken probe rather than a broken address.  predict_shot
+# resolves the serial the same way hooker.Device does -- the configured one if it is
+# attached, otherwise the one device that is -- so the environment is left alone
+# and the default is the USB serial that is actually there.
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 

@@ -30,11 +30,17 @@ import sys
 import tempfile
 import time
 
-os.environ.setdefault("ADB_DEV", "172.32.1.94:5555")
+# The device serial is NOT hard-coded here.  It used to be "172.32.1.94:5555", a TCP address that went away in a reboot; the
+# stale value then made every root() call return empty with "device not found" on
+# stderr, which reads as a broken probe rather than a broken address.  predict_shot
+# resolves the serial the same way hooker.Device does -- the configured one if it is
+# attached, otherwise the one device that is -- so the environment is left alone
+# and the default is the USB serial that is actually there.
 sys.path.insert(0, "/home/bld/fridaHooker/.claude/worktrees/engine-hunt")
 
 import hooker                        # noqa: E402
 import predict_shot as P             # noqa: E402
+
 import sample_traj as ST             # noqa: E402
 from hooker import Call              # noqa: E402
 
@@ -190,10 +196,10 @@ def main():
             time.sleep(0.3)
         P.sh("pkill -f readsnap16")
         local = os.path.join(_scratch, "real.bin")
-        subprocess.run(["adb", "-s", os.environ["ADB_DEV"], "pull", remote, local],
+        subprocess.run(P._adb() + ["pull", remote, local],
                        capture_output=True)
         loglocal = os.path.join(_scratch, "real.log")
-        subprocess.run(["adb", "-s", os.environ["ADB_DEV"], "pull", remote_log, loglocal],
+        subprocess.run(P._adb() + ["pull", remote_log, loglocal],
                        capture_output=True)
         try:
             log("  device: " + open(loglocal).read().strip())
@@ -252,7 +258,7 @@ def main():
         time.sleep(0.3)
     ST.stop_readsnap()
     local = os.path.join(_scratch, "clone.bin")
-    subprocess.run(["adb", "-s", os.environ["ADB_DEV"], "pull", remote, local],
+    subprocess.run(P._adb() + ["pull", remote, local],
                    capture_output=True)
     P.sh("rm -f %s %s" % (remote, remote_log))
     clone_samples = ST.parse_readsnap(local, max_records=20000)
