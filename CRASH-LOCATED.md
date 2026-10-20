@@ -130,9 +130,26 @@ whose slot 0 is at (-63.5, 0) with velocity 0 and state 1 — the cue, at rest, 
 fire). The clone carried it over verbatim, and the engine had freed and recycled that shared
 instance in the meantime.
 
-The cue clone was at position **(50.37, 23.83)** at the fault, having started at (-63.5, 0):
-it was in flight, and the physics step called its method, and the method hit the null class
-pointer.
+The cue clone was at position **(51.18, 23.43)**, moving at **(95.5, -101.4)** with spin
+26.68, at the fault, having started at (-63.5, 0). It was in flight, and the physics step
+called its method, and the method hit the null class pointer.
+
+That position and velocity are not an inference — the tombstone's own dump of the clone
+block (`memory near x26`, which is `clone0`) decodes to a perfect ball struct:
+
+```
++0x10  4061000000000000   halfwidth  136.000000
++0x18  000000754a588308   the engine instance  (= the REAL cue's +0x18)
++0x20  40499736b69ec0d1   pos_x      51.181357
++0x28  40376e0bce9d74a2   pos_y      23.429868
++0x30  4057e176e87813c2   vel_x      95.522883
++0x38  c05959fbbfe0ba18   vel_y     -101.405991
++0x40  400e675f6fd21ff3   radius      3.800475     <- the documented 3.80048
++0x48  403aaeb527589818   spin       26.682452
+```
+
+Every field matches the ball struct the project has measured, including the radius to five
+decimal places. The engine was integrating **our clone** when it died.
 
 **So: the engine freed the shared engine instance while it was integrating the CLONE, and
 the clone's next call through that instance faulted. The same instance belongs to the real
