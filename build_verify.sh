@@ -26,6 +26,9 @@ procwrite:procwrite.c
 onleave2:onleave2.c
 pt_spin:pt_spin.c
 pt_text:pt_text.c
+pt_tolerate:pt_tolerate.c
+pt_call:pt_call.c
+pt_target_call:pt_target_call.c
 ptrace_onleave:ptrace_onleave.c
 "
 

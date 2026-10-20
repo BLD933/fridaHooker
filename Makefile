@@ -197,10 +197,24 @@ pt_spin: pt_spin.c
 	${ANDROID_CC} -O1 -g -Wall -o $@ $<
 pt_text: pt_text.c
 	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+# pt_tolerate asks whether the live game survives being traced -- the one unknown gating
+# the NativeFunction route. In the build for the usual reason, plus one of its own: an
+# unbuilt probe reports the OLD binary's answer, and here the answer is a single word
+# ("SURVIVED") that is exactly what a stale build would keep saying.
+pt_tolerate: pt_tolerate.c
+	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+# pt_call is the NativeFunction primitive: call an arbitrary address with our arguments and
+# read the result, with no .text write. pt_target_call is its benign control -- four
+# functions whose answers are arithmetic and therefore checkable in advance.
+pt_call: pt_call.c
+	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+pt_target_call: pt_target_call.c
+	${ANDROID_CC} -O1 -g -Wall -o $@ $<
 
 arm64_bins: procwrite_arm64 procread_arm64 rdwatch_arm64 rdwatchd_arm64 rdbt_arm64 \
             rdmulti_arm64 rdsample_arm64 tidscan_arm64 holdbyte_arm64 \
-            ptrace_onleave_arm64 onleave2 pt_spin pt_text
+            ptrace_onleave_arm64 onleave2 pt_spin pt_text pt_tolerate \
+            pt_call pt_target_call
 else
 arm64_bins:
 	@echo "[!] NDK not found at $(NDK_BIN) — skipping arm64 userspace binaries"
