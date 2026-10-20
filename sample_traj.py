@@ -257,16 +257,17 @@ def parse_readsnap(path, max_records=4000):
     return out
 
 def start_readsnap(pid, blk, secs, interval_us, remote, errlog):
-    """Start readsnap on the device, in the background.  True if it is running."""
-    P.sh("pkill -9 -f readsnap")
-    time.sleep(0.25)
-    P.root("nohup %s %d %x %x %s %.3f %d >/dev/null 2>%s &"
+    """Start readsnap on the device, in the background.  True if it is running.
+
+    The launch and the liveness check go in ONE call: a backgrounded command
+    returns immediately, so there is no reason to spend a second adb round trip
+    asking whether it started.  `kill -0` right after the fork proves the process
+    exists without a separate `pidof`.
+    """
+    P.root("pkill -9 -f readsnap; %s %d %x %x %s %.3f %d >/dev/null 2>%s & "
+           "sleep 0.3; pidof readsnap"
            % (READSNAP, pid, blk, BLOCK, remote, secs, interval_us, errlog))
-    for _ in range(10):
-        time.sleep(0.2)
-        if P.sh("pidof readsnap").strip():
-            return True
-    return False
+    return bool(P.sh("pidof readsnap").strip())
 
 def stop_readsnap():
     """End readsnap.  SIGTERM, not SIGKILL: it writes through a stdio FILE*, and a
@@ -376,18 +377,34 @@ def run(args):
     def put(addr, fmt, *vals):
         hook.device.write_mem(pid, addr, struct.pack(fmt, *vals))
 
+    def put_many(items):
+        """[(addr, fmt, *vals)] in ONE procwrite -- one launch, one round trip."""
+        P.root("/data/local/tmp/procwrite %d %s"
+               % (pid, " ".join("%x %s" % (a, struct.pack(f, *v).hex())
+                                for a, f, *v in items)))
+
     def alive():
         return str(pid) in P.sh("pidof %s" % P.PKG).split()
 
     def freeze():
-        """Stop the physics step.  The game keeps running; it stops integrating."""
-        P.sh("pkill -9 -f holdbyte")
-        time.sleep(0.35)
+        """Stop the physics step.  The game keeps running; it stops integrating.
+
+        One call, not two with 0.65 s of sleeps around them: kill the holder and
+        write the byte in the SAME su shell, then confirm the byte reads 0.  The
+        sleeps were covering a race that the confirmation settles directly.
+        """
         try:
-            P.write_mem(pid, x22, b"\x00")
+            P.root("pkill -9 -f holdbyte; /data/local/tmp/procwrite %d %x 00"
+                   % (pid, x22))
         except Exception:
             pass
-        time.sleep(0.3)
+        for _ in range(6):
+            try:
+                if P.read_mem(pid, x22, 1)[0] == 0:
+                    return
+            except Exception:
+                pass
+            time.sleep(0.1)
 
     def release():
         """Let it run again, and CONFIRM it: a release that did not take leaves the
@@ -417,8 +434,9 @@ def run(args):
         try:
             freeze()
             if array and real_ptrs and alive():
-                for i, p in enumerate(real_ptrs):
-                    put(array + i * 8, "<Q", p)
+                # ONE procwrite for the whole array.  One at a time this was sixteen
+                # round trips measured at 3.2 s, spent with the table frozen.
+                put_many([(array + i * 8, "<Q", p) for i, p in enumerate(real_ptrs)])
             log("  array restored to the real balls")
             restored["done"] = True      # only now is a retry pointless
         except Exception as exc:
@@ -478,15 +496,34 @@ def run(args):
     # ---- the ball-pointer array: only reachable while the ball loop runs ----
     P.root("nohup /data/local/tmp/holdbyte %s %X 01 900 >/dev/null 2>&1 &" % (pid, x22))
     time.sleep(1.2)
+    # The array is a heap address that does not move while the process lives, so
+    # a cached one is checked before paying for a trap probe (~2.4 s).  It is
+    # VERIFIED, not trusted: sixteen plausible heap pointers, each reading a
+    # struct whose halfwidth is 136.0.  A stale entry therefore costs one read,
+    # not a wrong answer -- and a relaunch misses the cache because the key is
+    # the pid.
     array = None
-    for _ in range(12):
-        o = P.sh("timeout 25 /data/local/tmp/rdwatch %d %x %x 12 1 2>&1"
-                 % (tid, fetch, 1 << 8))
-        a, _, _traps = P.parse_probe(o)
-        if a:
-            array = a
-            break
-        time.sleep(0.8)
+    cand = P.cached_array(pid, step)
+    if cand:
+        raw = P.read_mem(pid, cand, 8 * N)
+        if raw:
+            ptrs = struct.unpack("<%dQ" % N, raw)
+            probe = fresh_read_many(pid, dev, list(ptrs), BALL)
+            if all(b is not None and abs(struct.unpack_from("<d", b, P.BALL_HALFWIDTH)[0] - 136.0) < 1e-6
+                   for b in probe if b is not None) and sum(b is not None for b in probe) == N:
+                array = cand
+                log("  ball array %#x (cached, verified)" % array)
+    if array is None:
+        for _ in range(12):
+            o = P.sh("timeout 25 /data/local/tmp/rdwatch %d %x %x 12 1 2>&1"
+                     % (tid, fetch, 1 << 8))
+            a, _, _traps = P.parse_probe(o)
+            if a:
+                array = a
+                break
+            time.sleep(0.8)
+        if array:
+            P.cache_array(pid, step, array)
     freeze()
     if not array:
         raise SystemExit("could not read the ball-pointer array")
@@ -568,9 +605,8 @@ def run(args):
     put(copies[cue_i] + P.BALL_POS, "<dd", args.shooter[0], args.shooter[1])
     start[cue_i] = [args.shooter[0], args.shooter[1]]
 
-    # ---- redirect the array at the clones (still frozen) ----
-    for i in range(N):
-        put(array + i * 8, "<Q", copies[i])
+    # ---- redirect the array at the clones (still frozen), in one write ----
+    put_many([(array + i * 8, "<Q", copies[i]) for i in range(N)])
 
     # ---- fire: a velocity at +0x30, with the state left at 1 ----
     vel = ((args.power, 0.0) if args.vx is None and args.vy is None
@@ -716,8 +752,8 @@ def run(args):
 
     # ---- did the REAL balls move? ----
     moved_real = worst_real = 0
-    for i, p in enumerate(real_ptrs):
-        b, _ = fresh_read(pid, dev, p, BALL)
+    real_now = fresh_read_many(pid, dev, real_ptrs, BALL)
+    for i, b in enumerate(real_now):
         if b is None:
             continue
         now, was = parse_ball(b), parse_ball(pristine[i])

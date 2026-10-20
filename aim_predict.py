@@ -11,6 +11,7 @@ import argparse
 import json
 import math
 import os
+import struct
 import subprocess
 import sys
 
@@ -74,21 +75,32 @@ def main():
     import time
     time.sleep(1.2)
     array = None
-    for _ in range(12):
-        o = P.sh("timeout 25 /data/local/tmp/rdwatch %d %x %x 12 1 2>&1"
-                 % (tid, fetch, 1 << 8))
-        a, _, _ = P.parse_probe(o)
-        if a:
-            array = a
-            break
-        time.sleep(0.8)
+    cand = P.cached_array(pid, step)
+    if cand:
+        raw = P.read_mem(pid, cand, 16 * 8)
+        if raw:
+            probe = ST.fresh_read_many(pid, dev, list(struct.unpack("<16Q", raw)), ST.BALL)
+            if (sum(b is not None for b in probe) == 16 and
+                    all(abs(struct.unpack_from("<d", b, P.BALL_HALFWIDTH)[0] - 136.0) < 1e-6
+                        for b in probe)):
+                array = cand
+    if array is None:
+        for _ in range(12):
+            o = P.sh("timeout 25 /data/local/tmp/rdwatch %d %x %x 12 1 2>&1"
+                     % (tid, fetch, 1 << 8))
+            a, _, _ = P.parse_probe(o)
+            if a:
+                array = a
+                break
+            time.sleep(0.8)
+        if array:
+            P.cache_array(pid, step, array)
     P.sh("pkill -9 -f holdbyte")
     if not array:
         raise SystemExit("no ball array")
 
     # One round trip for all sixteen structs.  Reading them one at a time cost
     # 10.7 s -- more than everything else in a scan put together.
-    import struct
     raw = P.read_mem(pid, array, 16 * 8)
     ptrs = struct.unpack("<16Q", raw)
     blobs = ST.fresh_read_many(pid, dev, ptrs, ST.BALL)

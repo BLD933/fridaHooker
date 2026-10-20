@@ -211,6 +211,30 @@ def physics_tid(pid):
 
 _TID_CACHE = {}
 _TID_CACHE_FILE = "/tmp/physics_tid_cache.json"
+_ARRAY_CACHE_FILE = "/tmp/ball_array_cache.json"
+
+
+def cached_array(pid, step):
+    """The ball-pointer array, if it was found for THIS pid and step already."""
+    try:
+        d = json.load(open(_ARRAY_CACHE_FILE))
+    except (OSError, ValueError):
+        return None
+    v = d.get("%d:%x" % (pid, step))
+    return int(v, 16) if v else None
+
+
+def cache_array(pid, step, array):
+    try:
+        d = json.load(open(_ARRAY_CACHE_FILE))
+    except (OSError, ValueError):
+        d = {}
+    d["%d:%x" % (pid, step)] = "%x" % array
+    try:
+        with open(_ARRAY_CACHE_FILE, "w") as f:
+            json.dump(d, f)
+    except OSError:
+        pass
 
 
 def _tid_from_disk(pid, step, cache_secs):
