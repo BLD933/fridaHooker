@@ -527,6 +527,11 @@ def run(args):
         log("  gate released (the byte reads 1)")
         deadline = t_release + args.timeout
         rest_streak = 0
+        # The engine can take a moment to start stepping after the gate opens.  A
+        # rest streak that begins before ANY motion would end the sample, and the
+        # finally then restores the array -- so the clone never moves at all and
+        # the run reports 0/16.  That is a sampler bug, not a velocity limit.
+        seen_motion = False
         while time.time() < deadline:
             if not alive():
                 died = True
@@ -549,8 +554,12 @@ def run(args):
                     balls.append(b2)
             if balls is not None:
                 slow.append((clock if clock is not None else 0.0, balls))
-                rest_streak = rest_streak + 1 if at_rest(balls) else 0
-                if rest_streak >= 3 and time.time() - t_release > 1.0:
+                if at_rest(balls):
+                    rest_streak += 1
+                else:
+                    rest_streak = 0
+                    seen_motion = True
+                if seen_motion and rest_streak >= 3 and time.time() - t_release > 1.0:
                     # The HOST sampler stops here.  readsnap is NOT killed: it writes
                     # through a stdio FILE*, and a SIGKILL would drop whatever the
                     # buffer still holds.  It is left to finish its own duration,
