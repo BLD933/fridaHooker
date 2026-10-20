@@ -1,11 +1,13 @@
 """Exit capture on btshape -- a function whose RETURN VALUE is known.
 
-btshape's main() is gated: it parks on a FIFO and only calls spin() once released. So the
-call can be armed before it happens, and spin() returns &g_shape in x0 -- an address the
+btshape's main() is gated: it parks on a FIFO and only calls oneshot() once released.
+So the call can be armed before it happens, and oneshot() returns &g_shape in x0 -- an
+address the
 program printed at startup. The exit capture therefore has something checkable: x0 read at
-the caller's resume address must equal the address spin returns.
+the caller's resume address must equal the address oneshot returns.
 
-Without the gate every capture missed it. spin() was called unconditionally, so by the time
+Without the gate every capture missed it. The call was made unconditionally, so by the
+time
 a probe armed, the call had returned, and a breakpoint that fires zero times is
 indistinguishable from a broken one. Same lesson as btgated: a one-shot path must be gated,
 because a breakpoint only sees code that runs AFTER it is armed.
@@ -40,13 +42,13 @@ def nm_addr(symbol):
     Read rather than assumed: a plausible wrong address reports zero traps and reads as a
     broken capture rather than as wrong arithmetic.
     """
-    out = subprocess.run(["aarch64-linux-gnu-nm", "btshape"],
+    out = subprocess.run(["aarch64-linux-gnu-nm", "btshape_arm64"],
                          capture_output=True, text=True).stdout
     return int(next(l.split()[0] for l in out.splitlines()
                     if l.split()[-1] == symbol), 16)
 
 
-def start(gated=True):
+def start(gated=True, mode="exit"):
     sh("pkill -9 -f btshape")
     for _ in range(20):
         if not sh("pidof btshape").split():
@@ -55,8 +57,13 @@ def start(gated=True):
     if gated:
         sh(f"rm -f {FIFO}")
         sh(f"mkfifo {FIFO}")
-    sh("chmod 755 /data/local/tmp/btshape")
-    sh("nohup /data/local/tmp/btshape </dev/null > /data/local/tmp/bte.out 2>&1 &")
+    # THE FIXTURE, BUILT FROM THIS TREE.  The binary on the device was from an older
+    # btshape.c, and an older binary that still works is indistinguishable from a
+    # correct one -- which is the rule the Makefile states and the rule this check
+    # broke.  `make fixtures` builds it; the md5 is checked so a stale deploy is a
+    # failure rather than a surprise.
+    hook.device.deploy("btshape_arm64", "/data/local/tmp/btshape")
+    sh(f"nohup /data/local/tmp/btshape {mode} </dev/null > /data/local/tmp/bte.out 2>&1 &")
     want = "GATE" if gated else "LOOPFN"
     out = ""
     for _ in range(40):
@@ -78,17 +85,31 @@ def release():
 pid, out = start(gated=True)
 shape = int(re.search(r"SHAPE\s+(0x[0-9a-f]+)", out).group(1), 16)
 # The base comes from the SHAPE address and g_shape's offset. NOT from spin's runtime
-# address, which is not printed yet -- spin() has not run, because it is behind the gate.
+# address, which is not printed yet -- oneshot() has not run, because it is behind
+# the gate.
 base = shape - nm_addr("g_shape")
-entry = base + nm_addr("spin")
+# ONESHOT, NOT SPIN.
+#
+# spin() is an infinite loop: it never returns, so there is no return address to arm
+# at, and the capture correctly reported "the caller had already returned" -- a MISS,
+# on a function that never returns at all.  The check then failed, and it failed for a
+# reason that had nothing to do with the mechanism.
+#
+# oneshot() is the function that RETURNS: it returns &g_shape, an address the program
+# printed at startup, so the captured x0 has something to be checked against rather
+# than merely being non-zero.
+#
+# This script was written before oneshot() existed, and was never updated when
+# btshape.c grew it.
+entry = base + nm_addr("oneshot")
 
 regions = RegionMap.of(pid, hook.device)
 from hooker import ModuleMap
 mm = ModuleMap.of(pid, hook.device)
 
-print(f"pid={pid}  spin at {entry:#x}  struct at {shape:#x}")
-print(f"  spin() returns &g_shape = {shape:#x} -- that is the expected x0\n")
-print("=== 1. arm spin()'s entry while main is parked, then release ===\n")
+print(f"pid={pid}  oneshot at {entry:#x}  struct at {shape:#x}")
+print(f"  oneshot() returns &g_shape = {shape:#x} -- that is the expected x0\n")
+print("=== 1. arm oneshot()'s entry while main is parked, then release ===\n")
 
 hook.tid = pid
 captured = {}
@@ -96,8 +117,9 @@ captured = {}
 
 def cap():
     # Keep phase 1's own result: the frame chain is what phase 2 is derived from, and
-    # re-probing afterwards races the gate -- by then main has already called spin, so a
-    # second arming at spin's entry sees nothing and reports no frames at all.
+    # re-probing afterwards races the gate -- by then main has already called oneshot,
+    # so a second arming at oneshot's entry sees nothing and reports no frames at
+    # all.
     captured["r"] = hook.exit_at(entry, regs=MASK, secs=16, depth=8, skip=1,
                                  regions=regions)
 
@@ -105,7 +127,7 @@ def cap():
 t = threading.Thread(target=cap)
 t.start()
 time.sleep(0.5)                       # phase 1's arming lands while the gate is shut
-print("  releasing the gate, so spin() runs under the breakpoint\n")
+print("  releasing the gate, so oneshot() runs under the breakpoint\n")
 release()
 t.join(45)
 r = captured["r"]
@@ -136,14 +158,14 @@ if r["missed"]:
                    False))
 else:
     got = r["ret"]
-    checks.append((f"x0 at the exit is {shape:#x}, what spin returns "
+    checks.append((f"x0 at the exit is {shape:#x}, what oneshot returns "
                    f"(got {got:#x})", got == shape))
 for name, ok in checks:
     print(f"  {'ok  ' if ok else 'FAIL'} {name}")
 
 # ------------------------------------------------------------------ the missed case
 print("\n=== 2. armed inside the loop: the exit is missed, and says so ===\n")
-pid2, _ = start(gated=False)
+pid2, _ = start(gated=False, mode="spin")
 time.sleep(1)
 hook.tid = pid2
 inside = base + nm_addr("spin") + 0x4C

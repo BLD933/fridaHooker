@@ -15,6 +15,10 @@ every one of the four was found by a test that fed the parser a HAND-WRITTEN str
     the pattern demanded an "0x" prefix.
   * a `via` chain raised TypeError, because the entry was a tuple and the via branch
     assigns into it.
+  * every `via`-LEVEL field was dropped, because the device prints that level with NO
+    type token -- "      +0x0 0x1234" -- and the one pattern required one.  The whole
+    @via= machinery produced no usable field, and the check that was supposed to prove
+    the via chain worked never exercised the shape the device actually prints.
 
 A hand-written string is a GUESS about what the device prints.  It can encode the very
 bug it is meant to catch, because the guess and the parser were written by the same mind
@@ -200,19 +204,79 @@ def assert_fields(parse_chase, fmts):
 
 
 def assert_via(parse_chase, fmts):
-    """A via chain retargets the base and is marked as a via."""
+    """A via chain retargets the base, is marked as a via, and its fields SURVIVE.
+
+    THE VIA LEVEL HAS NO TYPE TOKEN.  rdbt prints the first level as
+
+        "\\n    +%#llx <type> <value>"
+
+    and the second level as
+
+        "\\n      +%#llx %#lx"
+
+    -- offset and the RAW BYTES, with no type at all.  A parser that demands a type
+    token at both levels matches the first and drops the second, and the entry then
+    looks like a chase that read nothing.  That is exactly what happened: the whole
+    @via= machinery produced no usable field, and the verifier never noticed because
+    it built the via level out of the FIRST level's format.
+    """
     hdr = c_printf(fmts["CHASE"], "1", "0x7f1a2b3c40UL")
     via = c_printf(fmts["VIA"], "0x8U", "0x7f1a2b4d80UL")
-    out = hdr + "\n" + via + "\n" + c_printf(fmts["U64"], "0x0ULL", "0x1234UL")
+    out = hdr + "\n" + via + "\n" + c_printf(fmts["VIA_FIELD"], "0x0ULL", "0x1234UL")
     e = parse_chase(out)
     if not e:
         return False, "no entry"
     if e[0][1] != 0x7f1a2b4d80:
         return False, "base not retargeted: %#x" % e[0][1]
-    if not e[0][2] or not e[0][2][0][3]:
+    if not e[0][2]:
+        return False, "the via field was DROPPED: %r" % (e[0][2],)
+    if not e[0][2][0][3]:
         return False, "the via field is not marked as one"
     if e[0][2][0][2] != 0x1234:
         return False, "via value: %r" % (e[0][2][0][2],)
+    # A ZERO via value.  "%#lx" prints zero as "0", NOT "0x0" -- the same trap as the
+    # exit return and the field offset, and the one that made a via field at offset +0
+    # unreadable.
+    out = hdr + "\n" + via + "\n" + c_printf(fmts["VIA_FIELD"], "0x8ULL", "0UL")
+    e = parse_chase(out)
+    if not e or not e[0][2]:
+        return False, "a zero via value was dropped: %r" % (e,)
+    if e[0][2][0][0] != 0x8:
+        return False, "the via offset read as %r" % (e[0][2][0][0],)
+    if e[0][2][0][2] != 0:
+        return False, "a zero via value read as %r" % (e[0][2][0][2],)
+    return True, ""
+
+
+def assert_widths(rdbt_src):
+    """The two levels of a chase must READ A FIELD THE SAME WIDTH.
+
+    They did not.  The first level said "(f64 || u64) ? 8 : (f32 || u32) ? 4 : 1" and
+    the second said "(f64 || u64) ? 8 : 4", so a u8 was ONE byte at the first level and
+    FOUR at the second -- and the value at the second level carried three bytes of
+    whatever followed it in the struct.
+
+    MEASURED ON THE DEVICE, old rdbt against new, on a field that is the single byte
+    0xc8 with 0xaa 0xbb 0xcc after it:
+
+        old:  +0x14 0xccbbaac8
+        new:  +0x14 0xc8
+
+    The output cannot show you that the widths differ -- the two levels print different
+    shapes -- so the check is on the SOURCE: one width function, used by both levels.
+    """
+    # Every "int width = " must BE a call to chase_width.  An inline expression there
+    # is the bug: the two levels each had their own, and they disagreed.
+    inline = [m for m in re.findall(r"int width = ([^;]+);", rdbt_src)
+              if not m.strip().startswith("chase_width(")]
+    if inline:
+        return False, ("rdbt.c has %d inline width expression(s): %s; the two levels "
+                        "of a chase must share one"
+                        % (len(inline), "; ".join(x.strip() for x in inline)))
+    uses = len(re.findall(r"chase_width\(", rdbt_src))
+    if uses != 3:      # the definition, plus one call per level
+        return False, ("chase_width is used %d times; expected the definition and one "
+                        "call per level" % uses)
     return True, ""
 
 
@@ -296,6 +360,32 @@ MUTANTS = [
      '''            m = re.search(r"x0=(0x[0-9a-fA-F]+|\\d+)", line)''',
      '''            m = re.search(r"x0=(0x[0-9a-fA-F]+)", line)''',
      assert_exit_zero),
+
+    # THE VIA-LEVEL FIELD WAS DROPPED.  The device prints the second level of a chase
+    # with NO type token -- "      +0x0 0x1234" -- so the one pattern that requires
+    # a type matched the first level and not the second, and every via-level field
+    # was silently dropped.  The chase entry then read as a chase that found nothing,
+    # which is the exact shape of "the chase never ran".
+    #
+    # This mutant puts that back: the via branch is removed, so the via-level line
+    # falls through to the first-level pattern, which does not match it.
+    ("a via-level field was dropped",
+     '''            if via:
+                m = re.match(r"\\+?(0[xX])?([0-9a-f]+)\\s+(0x[0-9a-f]+|0)$", s)
+                if m:
+                    digits, raw = m.group(2), m.group(3)
+                    try:
+                        val = int(raw, 16) if raw[:2].lower() == "0x" else int(raw, 10)
+                    except ValueError:
+                        val = None
+                    # The type is not on the wire, so it is not invented: the field is
+                    # recorded as "raw", which says the value is the bytes and not a
+                    # decoded number of any particular type.
+                    cur[2].append((int(digits, 16), "raw", val, via))
+                continue''',
+     '''            if via:
+                pass''',
+     assert_via),
 ]
 
 
@@ -353,6 +443,42 @@ def negative_controls(fmts):
     return ok
 
 
+# The width check is on the C source, not the Python, so it gets its own mutant:
+# the DEVICE-side bug, put back into the real rdbt.c.
+WIDTH_MUTANTS = [
+    ("the two levels read a field at different widths",
+     "				int width = chase_width(c->f[i].type);\n"
+     "				if (spent + width > MAXBYTES) break;",
+     "				int width = (c->f[i].type == T_F64 ||\n"
+     "					     c->f[i].type == T_U64) ? 8 : 4;\n"
+     "				if (spent + width > MAXBYTES) break;"),
+]
+
+
+def c_negative_controls(rdbt_src):
+    """Put the device-side width bug back into the real rdbt.c, and require the check
+    to catch it."""
+    print()
+    print("negative controls (the device-side source, rdbt.c)")
+    ok = True
+    for name, old, new in WIDTH_MUTANTS:
+        if rdbt_src.count(old) != 1:
+            print("  FAIL %-52s could not build the mutant: the anchor appears %d "
+                  "times, not once" % (name, rdbt_src.count(old)))
+            FAIL.append("negative control: " + name)
+            ok = False
+            continue
+        good, detail = assert_widths(rdbt_src.replace(old, new))
+        if good:
+            print("  FAIL %-52s the check PASSED on the bug" % name)
+            FAIL.append("negative control: " + name)
+            ok = False
+            continue
+        print("  ok   %-52s caught: %s" % (name, detail[:44]))
+        PASS.append("negative control: " + name)
+    return ok
+
+
 def main():
     rdbt = _source(RDBT)
     rdmulti = _source(RDMULTI)
@@ -367,6 +493,11 @@ def main():
         "CHASE_ZERO": _fmt(rdbt, 'register is zero'),
         "CHASE_NM": _fmt(rdbt, 'not mapped, not followed'),
         "VIA": _fmt(rdbt, '"\\n    via +%#x -> %#lx"'),
+        # The SECOND LEVEL of a chase.  It has no type token, and it is a different
+        # shape from the first level -- which is the whole reason it needs its own
+        # entry here.  The first level's format is "    +%#llx <type> <value>"; this
+        # one is "      +%#llx %#lx" -- the RAW BYTES, always hex.
+        "VIA_FIELD": _fmt(rdbt, '"\\n      +%#llx %#lx"'),
         "EXIT": _fmt(rdbt, '"\\n  exit: x0=%#lx'),
         "EXIT_MISS": _fmt(rdbt, 'armed at %#lx but did not fire'),
         "EXIT_NORET": _fmt(rdbt, 'no return address'),
@@ -415,11 +546,12 @@ def main():
     print()
     print("via chain")
     via = c_printf(fmts["VIA"], "0x8U", "0x7f1a2b4d80UL")
-    out = hdr + "\n" + via + "\n" + c_printf(fmts["U64"], "0x0ULL", "0x1234UL")
+    out = hdr + "\n" + via + "\n" + c_printf(fmts["VIA_FIELD"], "0x0ULL", "0x1234UL")
     e = Watch._parse_chase(out)
     check("via retargets the base", e[0][1], 0x7f1a2b4d80)
     check("via field is marked via", e[0][2][0][3], True)
     check("via field value", e[0][2][0][2], 0x1234)
+    check("via field survives the parse", len(e[0][2]), 1)
 
     # ---- 4. the exit line -------------------------------------------------
     print()
@@ -510,6 +642,12 @@ def main():
     check("a clean run with no hits reports 0, not a failure", res.traps, 0)
     check("a clean run is armed", res.armed, True)
 
+    # ---- 7. the two levels read a field at the SAME WIDTH -----------------
+    print()
+    print("chase widths")
+    good, detail = assert_widths(rdbt)
+    check("the two levels of a chase share one width function", good, True)
+
     print()
     print("%d passed, %d failed" % (len(PASS), len(FAIL)))
     if FAIL:
@@ -522,10 +660,15 @@ def main():
         print("the negative controls did not all fail, so the check proves nothing")
         return 1
 
+    if not c_negative_controls(rdbt):
+        print()
+        print("the negative controls did not all fail, so the check proves nothing")
+        return 1
+
     print()
     print("%d passed, %d failed" % (len(PASS), len(FAIL)))
     print("OK: the parsers read the device's own output, compiled from the device's "
-          "own source -- and the check catches each of the six original bugs when "
+          "own source -- and the check catches each of the eight original bugs when "
           "it is put back.")
     return 0
 

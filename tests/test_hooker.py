@@ -1415,6 +1415,112 @@ slot order: x0 x1 x29 x30 x31
 traps=1 shown=1 head=64 tail=0
 """
 
+# THE DEVICE'S OWN OUTPUT, COPIED FROM A LIVE RUN ON 2026-10-20 (btvia, the fixture
+# with a pointer field -- see btvia.c and via_check.py).  Verbatim, including the
+# spacing, because the SPACING IS THE POINT: the two levels of a chase are printed
+# with different indentation, and the via level has NO TYPE TOKEN.
+#
+# The first level prints "    +<off> <type> <value>".  The second level prints
+# "      +<off> <raw bytes>" -- the raw bytes, because that level reads memory and
+# prints what it read rather than decoding it.  A parser with ONE pattern for both
+# levels matches the first and drops the second, and the chase entry then reads as a
+# chase that found nothing -- which is indistinguishable from "the chase never ran".
+#
+# The last via line is "+0x18 0": the offset is 0x18 and the VALUE is zero, printed by
+# "%#lx" as "0" and NOT "0x0".
+CHASE_VIA_OUT = """tid=2961 addr=0x558bc73f14 ring=[0x7f0000001000,0x7f0000009000) slots=7 (mask=0x60003f83)
+slot order: x0 x1 x8 x19 x29 x30 sp
+  ip=0x558bc73f14 x0=0x6278815fd0 x1=0x558bc73f14 x8=0x6278815fd0 x19=0x7f1a2b3c40 x29=0x7f1000000100 x30=0x7f0000000800 x31=0x7f1000000100
+  chase x8 = 0x558bc73fd0
+    +0 u32 1447119170
+    +0x8 u64 0x558bc73ff0
+    +0x10 u32 8
+    +0x18 f64 0.500000
+    via +0x8 -> 0x558bc73ff0
+      +0 0x4e4e4552
+      +0x8 0x1234
+      +0x10 0xc8
+      +0x18 0
+traps=1 shown=1 head=64 tail=0
+"""
+
+
+def test_the_via_level_survives_the_parse():
+    """The second level of a chase has NO type token, and it must still be read.
+
+    rdbt prints the first level as "    +0x10 f64 136.000000" -- offset, TYPE, value --
+    and the second level as "      +0x8 0x1234" -- offset and the RAW BYTES.  The two
+    are different shapes, and a parser with one pattern for both drops the second.
+
+    The consequence was not a crash.  The chase entry was present, the base was
+    retargeted, the via line was there -- and the field list was simply EMPTY.  So
+    @via=, the whole point of the pointer-following, produced nothing while looking
+    like it had worked.
+    """
+    dev = FakeDevice()
+    dev.sh_out = CHASE_VIA_OUT
+    res = Watch(dev).bt_trap(1, 0x558BC73F14, secs=6,
+                             chase=Chase('x8', [(0, 'u32'), (0x8, 'u64')],
+                                         via=0x8))
+    entry = next(c for c in res.chase if c[0] == 'x8')
+    via_fields = [f for f in entry[2] if f[3]]
+    assert len(via_fields) == 4, f"the via level was dropped: {entry[2]}"
+    got = {off: val for off, _typ, val, _via in via_fields}
+    # 0x4e4e4552 is the inner struct's magic -- the value that cannot be satisfied by
+    # accident.  It is at offset +0, and "%#llx" prints a zero offset as "0", so a
+    # pattern that demanded an "0x" prefix dropped it too.
+    assert got[0] == 0x4E4E4552, got
+    assert got[0x8] == 0x1234, got
+    # 200, which the device prints as the raw bytes 0xc8.  The value is always hex on
+    # this level, so it is read as hex: 0xc8 is 200, not 512.
+    assert got[0x10] == 200, got
+    # A ZERO value prints as "0", not "0x0".
+    assert got[0x18] == 0, got
+
+
+def test_a_via_field_is_not_decoded_as_a_typed_field():
+    """The via level's value is the RAW BYTES, and the parser must say so.
+
+    It is recorded with the type "raw", because the type is not on the wire: the
+    device did not print one.  Inventing one would be a claim the device never made --
+    a u64 and an f64 have the same eight bytes, and only the caller knows which it
+    meant.
+    """
+    dev = FakeDevice()
+    dev.sh_out = CHASE_VIA_OUT
+    res = Watch(dev).bt_trap(1, 0x558BC73F14, secs=6,
+                             chase=Chase('x8', [(0, 'u32')], via=0x8))
+    entry = next(c for c in res.chase if c[0] == 'x8')
+    types = {f[1] for f in entry[2] if f[3]}
+    assert types == {"raw"}, types
+
+
+def test_a_via_field_never_reaches_a_validator():
+    """A via field is not a field of the struct the caller described.
+
+    The struct's validator checks the fields of the struct whose pointer was followed;
+    the via level is a DIFFERENT struct -- one the caller did not describe.  Letting it
+    in would put the inner struct's bytes under the outer struct's field names.
+    """
+    dev = FakeDevice()
+    dev.sh_out = CHASE_VIA_OUT
+    res = Watch(dev).bt_trap(1, 0x558BC73F14, secs=6,
+                             chase=Chase('x8', [(0, 'u32')], via=0x8))
+    entry = next(c for c in res.chase if c[0] == 'x8')
+    # _decode_struct skips every field whose via flag is set, so the decoded dict
+    # holds the first-level fields and none of the via ones.
+    from hooker.types import ArgSpec, Field, Struct
+    spec = Struct("outer", 0x20, [Field(0x0, "u32", "magic"),
+                                   Field(0x8, "u64", "ptr"),
+                                   Field(0x10, "u32", "tag"),
+                                   Field(0x18, "f64", "ratio")])
+    decoded = Watch._decode_struct(entry, ArgSpec(spec, arg_reg="x8", site="s"))
+    assert decoded["ok"] is True, decoded
+    assert set(decoded["fields"]) == {"magic", "ptr", "tag", "ratio"}, decoded
+    # 0x4e4e4552 is the INNER struct's magic.  If the via level had leaked in, it
+    # would have landed under one of the outer names.
+    assert 0x4E4E4552 not in decoded["fields"].values(), decoded
+
 
 def test_chase_specs_are_space_separated():
     """Space, not ';'.

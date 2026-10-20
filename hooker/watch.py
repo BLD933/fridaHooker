@@ -1283,7 +1283,18 @@ class Watch:
               +0x10 f64 136.000000
               +0x20 f64 412.500000
               via +0x8 -> 0x7f1a2b4d80
-                +0x0 u64 0x1234
+                +0x0 0x1234
+
+        NOTE THE VIA LEVEL'S SHAPE.  It has NO TYPE TOKEN.  The first level prints
+        "    +0x10 f64 136.000000" -- offset, type, value -- but the second level prints
+        "      +0x0 0x1234", because rdbt.c prints it with
+
+            printf("\\n      +%#llx %#lx", (unsigned long long)off, (unsigned long)raw);
+
+        with no type.  So the via level's value is ALWAYS the raw bytes as hex, whatever
+        the declared type was, and it must be read as hex.  A parser that demands a type
+        token here drops every via-level field -- which is the whole point of the via
+        machinery, and which made @via= useless while looking like it worked.
         """
         entries, cur, via = [], None, False
         for line in out.splitlines():
@@ -1356,6 +1367,36 @@ class Watch:
             # 16..21: six of sixteen balls reporting the wrong index. The validator did
             # not catch it because the fields it checks are halfwidth (f64, unaffected)
             # and state (1 or 4, single digits that read the same in either base).
+            #
+            # THE VIA LEVEL IS A DIFFERENT SHAPE, AND NEEDS ITS OWN PATTERN.  rdbt.c
+            # prints the second level with
+            #
+            #     printf("\n      +%#llx %#lx", (unsigned long long)off, raw)
+            #
+            # -- offset and value, and NO TYPE.  The first level prints its type
+            # ("+0x10 f64 136.000000"); the second level does not, because it prints the
+            # RAW BYTES rather than a decoded number.  So a pattern that requires a type
+            # token matches the first level and not the second, and every via-level field
+            # was DROPPED -- silently, into an entry that looked complete.  That is the
+            # failure this whole module is about: a plausible empty result read as
+            # "nothing there" rather than "nothing was read".
+            #
+            # The value there is ALWAYS hex, whatever the declared type was: it is the
+            # raw bytes, and rdbt prints them with "%#lx".  A zero prints as "0", which
+            # is why the value pattern takes the "0" form as well.
+            if via:
+                m = re.match(r"\+?(0[xX])?([0-9a-f]+)\s+(0x[0-9a-f]+|0)$", s)
+                if m:
+                    digits, raw = m.group(2), m.group(3)
+                    try:
+                        val = int(raw, 16) if raw[:2].lower() == "0x" else int(raw, 10)
+                    except ValueError:
+                        val = None
+                    # The type is not on the wire, so it is not invented: the field is
+                    # recorded as "raw", which says the value is the bytes and not a
+                    # decoded number of any particular type.
+                    cur[2].append((int(digits, 16), "raw", val, via))
+                continue
             m = re.match(r"\+?(0[xX])?([0-9a-f]+)\s+(u8|u32|u64|f32|f64)\s+"
                          r"(0x[0-9a-f]+|-?[\d.]+)", s)
             if m:

@@ -27,6 +27,9 @@ onleave2:onleave2.c
 pt_spin:pt_spin.c
 pt_text:pt_text.c
 ptrace_onleave:ptrace_onleave.c
+btvia:btvia.c
+btshape:btshape.c
+btgated:btgated.c
 "
 
 stale=0

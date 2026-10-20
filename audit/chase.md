@@ -1,17 +1,110 @@
 # Findings in `hooker/watch.py` — the chase and exit parsers
 
-**Six of the seven are fixed.** Each finding names the file and line, the defect, and the
+**Eight of the nine are fixed.** Each finding names the file and line, the defect, and the
 failure it causes.
 
-Three of these are **confirmed wrong answers**, each reproduced offline in this report.
+Five of these are **confirmed wrong answers**, each reproduced offline in this report.
 
 **Every fix here is verified against the device's own output, not against a hand-written
 string.** `audit/verify_parsers.py` takes the printf formats out of `rdbt.c` and
 `rdmulti.c`, compiles them, RUNS them, and feeds the resulting bytes to the parser -- and
-then re-introduces each of the six original bugs into a copy of the real source and
+then re-introduces each of the eight original bugs into a copy of the real source and
 requires the same check to FAIL on it. A check that has never failed proves nothing, and
 a mutant that is a hand-written stand-in would prove nothing either, so the mutants are
 the real file with one line changed.
+
+**Findings 7 and 8 were found by reading `rdbt.c` against the device's own output, and
+both are verified ON THE DEVICE** -- `via_check.py` runs the live probe against `btvia`,
+a fixture built for them because no existing fixture could reach the code in question.
+
+---
+
+## 7. `_parse_chase` DROPS every field of a via chain -- the device prints that level with NO type
+
+**File:** `hooker/watch.py`, line 1370. **Severity: high. CONFIRMED ON THE DEVICE. FIXED in `6a1f5c2`.**
+
+The device prints a chase's FIRST level as:
+
+```c
+printf("\n    +%#llx u64 %#lx", ...);      /* rdbt.c:562 -- offset, TYPE, value */
+```
+
+and its SECOND level -- the one reached by following a pointer out of the struct -- as:
+
+```c
+printf("\n      +%#llx %#lx", ...);         /* rdbt.c:584 -- offset and the RAW BYTES */
+```
+
+**There is no type token on the second level.** It prints the bytes it read, not a
+decoded number, so it has nothing to name them with. The two levels are DIFFERENT
+SHAPES, and the difference is invisible in the output: the second level's line is
+indented further, and that is all.
+
+The parser had ONE pattern for both:
+
+```python
+m = re.match(r"\+?(0[xX])?([0-9a-f]+)\s+(u8|u32|u64|f32|f64)\s+"
+             r"(0x[0-9a-f]+|-?[\d.]+)", s)
+```
+
+which requires a type. It matched the first level and **silently dropped every field of
+the second**.
+
+**The consequence was not a crash.** The chase entry was present, the base was
+retargeted to the pointer's target, the `via` line was there -- and the field list was
+simply EMPTY. So `@via=`, the entire point of the pointer-following, produced no usable
+field, and the result looked like a chase that read nothing.
+
+**Measured on the device, 2026-10-20**, against `btvia` (see the fixture note below).
+The device's own output:
+
+```
+  chase x8 = 0x5729406190
+    +0 u32 1447119170
+    +0x8 u64 0x57294061b8
+    +0x10 u32 8
+    +0x14 u32 200
+    +0x18 u8  200
+    +0x20 f64 0.500000
+    via +0x8 -> 0x57294061b8
+      +0 0x4e4e4552
+      +0x8 0x1234
+      +0x10 0xc8
+      +0x14 0xccbbaac8
+      +0x18 0
+```
+
+and with the OLD parser, run live:
+
+```
+  ok   the via-level fields SURVIVED the parse (0 of them)      <-- FAIL
+```
+
+The fix gives the via level its own pattern, and records the value with the type `"raw"`
+-- because the type is **not on the wire**, and inventing one would be a claim the
+device never made. A u64 and an f64 have the same eight bytes; only the caller knows
+which it meant.
+
+**And the value is always hex on that level**, whatever the declared type was, because
+it is the raw bytes printed with `"%#lx"`. A zero prints as `"0"`, so the pattern takes
+that form too.
+
+### Why no existing fixture could catch this
+
+`btshape`'s struct has **no pointer field at all**, and `btgated`'s `sink` is a plain
+`unsigned long` with nothing to point at. The second level of a chase is therefore
+**unreachable** from every fixture that existed -- so the bug sat in the code that
+nothing tested.
+
+`btvia.c` is the fixture that closes it: an outer struct holding a pointer to an inner
+struct, with the inner struct's magic at offset +0 (a value that cannot be satisfied by
+accident) and a `u8` of 200 at +0x14 (a value that distinguishes decimal from hex).
+
+**And the verifier had the same blind spot.** `assert_via()` built the via level out of
+the FIRST level's format -- `fmts["U64"]`, the typed one -- so the check that was
+supposed to prove the via chain worked never exercised the shape the device actually
+prints. It now lifts the real format (`"\n      +%#llx %#lx"`) and uses it, and there
+is a seventh negative control that puts the drop back.
 
 ---
 
@@ -269,6 +362,59 @@ finding 5 above, one level up.
 
 ---
 
+## 8. The device reads a chased field at DIFFERENT WIDTHS at the two levels of a chase
+
+**File:** `rdbt.c`, lines 528 and 578. **Severity: high. CONFIRMED ON THE DEVICE. FIXED in `6a1f5c2`.**
+
+This one is on the DEVICE side, and it was found by reading `rdbt.c` against the
+device's own output while fixing finding 7 above.
+
+The two levels of a chase each computed the width of a field, and they **disagreed**:
+
+```c
+/* the first level */
+int width = (c->f[i].type == T_F64 || c->f[i].type == T_U64) ? 8 :
+            (c->f[i].type == T_F32 || c->f[i].type == T_U32) ? 4 : 1;
+
+/* the second level */
+int width = (c->f[i].type == T_F64 || c->f[i].type == T_U64) ? 8 : 4;
+```
+
+The first level knows a `u8` is **one** byte. The second level thought everything that
+is not a double or a `u64` is **four** bytes wide. So a `u8` chased through a pointer
+came back with three bytes of whatever followed it in the struct:
+
+```
+  the field is the single byte 0xc8, and the three bytes after it are 0xaa 0xbb 0xcc
+
+  OLD rdbt:   +0x14 0xccbbaac8      <-- 3434851016
+  NEW rdbt:   +0x14 0xc8            <-- 200
+```
+
+**Measured on the device, old binary against new, on the same run of the same
+fixture.** The old `rdbt` is `f985b4e5bc03a45ac8a01dd1192044b0` and the new one is
+`1142a92a352c86e4cf5621fce0952480`; `via_check.py` checks the md5 of the binary it is
+about to use, because a `cp` of a host path inside a device shell copies nothing and the
+"old" run then silently used the new binary. That happened once while writing this
+report, and it read as a measurement.
+
+**And the output could not show you the widths differed**, because the two levels print
+different shapes -- the first a decoded number with its type, the second the raw bytes.
+A disagreement between them produced a value that was not wrong-looking; it was a value
+from somewhere else entirely.
+
+**The fix is one function**, `chase_width()`, used by both levels, so they cannot drift
+apart again. `audit/verify_parsers.py` checks the source for that: every `int width =`
+must be a call to `chase_width`, and there is an eighth negative control that puts the
+two-level disagreement back into the real `rdbt.c` and requires the check to fail.
+
+**Why this matters more than it looks.** The via level is exactly where a struct is
+followed into memory the caller did not describe, and a wrong width there does not read
+as a wrong width -- it reads as a plausible number. `0xccbbaac8` is a perfectly ordinary
+u64.
+
+---
+
 ## What was NOT found
 
 `hooker/watch.py` is the **best-written module in the package**, and the findings above
@@ -290,3 +436,51 @@ are the exceptions rather than the rule. Specifically:
 
 The defects above are all in the **parsers**, not in the model's discipline. The model is
 right; the parsers that feed it are not.
+
+---
+
+## 9. Three live checks were running against a STALE fixture and reported the wrong thing
+
+**Severity: medium. FIXED in `6a1f5c2`.**
+
+Not a parser defect, but it is here because it is the same failure twice over, and it
+is the one this project has paid for most often.
+
+`exit_check.py`, `typed_bt.py` and `chase_bt.py` each ran against a `btshape` or
+`btgated` **binary on the device that was older than the source**. The Makefile says
+why that matters, in the rule it was written to enforce:
+
+> "a probe that is not built by `make` is one whose binary can be older than its source,
+> and an older binary that still works is indistinguishable from a correct one."
+
+And it was not enforced, because **the fixtures had no `make` target at all** — the same
+omission that `build_verify.sh` was written to catch for `rdwatch` and the four probes
+beside it.
+
+What it produced:
+
+| check | what it reported | what was true |
+|---|---|---|
+| `exit_check.py` | "the exit was missed" | it armed at `spin()`, which is an **infinite loop** and never returns. The fixture grew `oneshot()` -- a function that *does* return -- and this script was never updated. |
+| `exit_check.py` | "the entry never fired" | it read `nm` from the **bare** `btshape` in the tree, a stale leftover from an older layout, so the addresses were wrong by a constant. |
+| `typed_bt.py` | "btshape did not start" | it never created the FIFO `btshape` gates on, and never released the gate -- so it waited forever for a line that `spin()` prints from inside a loop it never reached. |
+
+Each of these reads as a **finding about the mechanism**, and none of them was one.
+
+**The fixes:**
+
+* `make fixtures` builds `btvia`, `btshape` and `btgated`, and `arm64_bins` includes
+  them, so they cannot go stale again. `build_verify.sh` checks all three.
+* `exit_check.py` arms at `oneshot()` -- the function that returns -- reads `nm` from
+  `btshape_arm64`, and starts the fixture in its `exit` mode so `oneshot()` is actually
+  called.
+* `typed_bt.py` creates the FIFO and releases the gate.
+
+**And the device's stale binary was replaced**: `btshape` on the device was
+`18b4dcdedb37e3bb5a8ed0df7adfa1fd` and the one built from this tree is
+`db82ff3eb4a45fad6dd818458590e3f2`.
+
+This one is worth stating as a rule, because it is the cheapest of the failures and
+the most expensive to read: **a check that reports a failure is not necessarily
+reporting a defect.** Three of them were reporting that the check itself was out of
+date.

@@ -198,9 +198,34 @@ pt_spin: pt_spin.c
 pt_text: pt_text.c
 	${ANDROID_CC} -O1 -g -Wall -o $@ $<
 
+# The TEST FIXTURES.  btshape, btgated and btvia are the targets the parser and
+# trap checks run against, and they were MISSING from the build for the same reason
+# rdwatch was: nothing rebuilt them, so a fix to a fixture's source could sit in the
+# tree while the device ran the old binary -- and an old binary that still works is
+# indistinguishable from a correct one.
+#
+# btvia is the one with a POINTER FIELD, and it exists because the chase's second
+# level needs one.  The device prints that level as "      +0x0 0x1234" -- offset and
+# the raw bytes, with NO type token, unlike the first level -- so the two levels are
+# different shapes, and only a fixture with a pointer can reach the second one at all.
+# No other fixture can: btshape's struct has no pointer, and btgated's sink is a plain
+# unsigned long with nothing to point at.
+btvia_arm64: btvia.c
+	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+btvia: btvia_arm64
+	cp $@ /data/local/tmp/btvia 2>/dev/null || true
+
+btshape_arm64: btshape.c
+	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+btgated_arm64: btgated.c
+	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+
+fixtures: btvia_arm64 btshape_arm64 btgated_arm64
+
 arm64_bins: procwrite_arm64 procread_arm64 rdwatch_arm64 rdwatchd_arm64 rdbt_arm64 \
             rdmulti_arm64 rdsample_arm64 tidscan_arm64 holdbyte_arm64 \
-            ptrace_onleave_arm64 onleave2 pt_spin pt_text
+            ptrace_onleave_arm64 onleave2 pt_spin pt_text btvia_arm64 \
+            btshape_arm64 btgated_arm64
 else
 arm64_bins:
 	@echo "[!] NDK not found at $(NDK_BIN) — skipping arm64 userspace binaries"
