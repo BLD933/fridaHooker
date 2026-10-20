@@ -23,6 +23,7 @@ exists in this shape. Three facts shape it:
 Read-only throughout. No breakpoint is left armed, nothing is written, TracerPid stays 0.
 """
 import collections
+import os
 import time
 
 from . import devexec
@@ -95,6 +96,23 @@ DEFAULT_EVENTS = ("cpu-cycles", "instructions")
 CLUSTER_BYTES = 256       # the engine's hot window is 312 bytes; this groups it
 
 
+
+
+def _profile_time(path: str) -> int:
+    """The timestamp in a profile path, or 0 if there is not one.
+
+    The path ends in `_{int(time.time())}.data`, so the timestamp is the digits between
+    the last underscore and the extension. Taken as a NUMBER, not as part of the string,
+    because the event name sits in the same path and the string comparison would be
+    decided by it.
+    """
+    base = os.path.basename(path)
+    stem = base[:-5] if base.endswith(".data") else base
+    _, _, tail = stem.rpartition("_")
+    try:
+        return int(tail)
+    except ValueError:
+        return 0
 
 
 def _cluster(hits, span=CLUSTER_BYTES):
@@ -290,10 +308,23 @@ class HotRegionHunter:
         Keyed by the perf.data path rather than by event name, because two runs of the
         same event produce different files and the newer one is the one whose addresses
         the caller is holding.
+
+        NEWEST BY TIMESTAMP, NOT BY STRING. The path is
+        `{dir}/p{tid}{event}_{int(time.time())}.data` -- the EVENT NAME sits between the
+        tid and the timestamp, so `max()` on the path strings is decided by the event
+        name, not by the time. With the default events that happened to agree, because
+        "instructions" sorts after "cpu-cycles" and was also recorded second; with the
+        events in the other order the newest profile was NOT returned, and the caller
+        then got another profile's addresses -- "the newer one is the one whose addresses
+        the caller is holding" is exactly the invariant this has to keep.
         """
         if not self._profiles:
             return None
-        return self._profiles[max(self._profiles)]
+        return self._profiles[max(self._profiles, key=_profile_time)]
+
+    def _profiles_by_time(self):
+        """(timestamp, profile) pairs, newest first."""
+        return sorted(((_profile_time(p), p) for p in self._profiles), reverse=True)
 
     def busy_thread(self, secs=3):
         """The thread with the largest CPU-tick delta, by measurement over a window.

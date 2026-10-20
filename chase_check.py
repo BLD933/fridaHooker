@@ -22,20 +22,26 @@ from hooker import Hook
 from hooker.watch import Chase, ChaseField
 
 PKG = "com.miniclip.eightballpool"
-MASK = ["x0", "x1", "x19", "x29", "x30", "sp"]
+MASK = ["x0", "x1", "x8", "x19", "x22", "x26", "x29", "x30", "sp"]
 
 hook = Hook(PKG, serial="R9YRB07CKZH")
 sh = hook.device.sh
 
 # The fields worth reading, in the order they answer questions: the validator first, so
 # a struct that is not a ball is obvious before the rest is interpreted.
-BALL = Chase("x1", [
+#
+# x26, NOT x1.  x26 is the per-ball struct pointer the fetch loads; x1 at the step's
+# entry is an argument.  A chase of x1 there read a halfwidth of 0.0, which reads as
+# "the struct is wrong" and is really "the register was never the struct".
+BALL = Chase("x26", [
     ChaseField(0x10, "f64"),    # tableHalfWidth -- 136.0 for a real ball
     ChaseField(0x20, "f64"),    # position x
     ChaseField(0x28, "f64"),    # position y
     ChaseField(0x30, "f64"),    # velocity x
     ChaseField(0x38, "f64"),    # velocity y
     ChaseField(0x40, "f64"),    # radius
+    ChaseField(0xA4, "u32"),    # state -- 1 resting, 2 moving, 4 potted
+    ChaseField(0xA8, "u32"),    # ball index -- 0..15
 ])
 
 pids = sh(f"pidof {PKG}").split()
@@ -60,13 +66,62 @@ tid = str(fired[0][0])
 print(f"  physics thread: tid={tid} ({fired[0][1]} hits in 3s)\n")
 
 print("=== one arming: frames AND the chased struct ===\n")
-res = hook.watcher.bt_trap(tid, step, regs=MASK, secs=12, n_want=1, depth=8,
-                           chase=BALL, n_chase=1)
+# ARMED AT THE BALL FETCH, NOT AT THE STEP.
+#
+# The step's ENTRY is not where the ball pointer is.  The fetch is
+# "ldr x26, [x8, x27, lsl #3]" -- the load IS the ball pointer -- and x1 at the step's
+# entry is an argument, not a ball.  A chase of x1 there read a halfwidth of 0.0 and
+# a position of -1.03e+225, which reads as "the struct is wrong" and is really "the
+# register was never the struct".
+#
+# So the chase follows x26, one instruction AFTER the load, where the pointer is live.
+# The gate byte is held high for the duration, because the step's body early-outs
+# unless the timestep advances -- so the fetch is only reachable while the body runs.
+res = None
+gate_held = False
+try:
+    import predict_shot as P
+    P.PHYS_TID, _hits = P.pick_physics_tid(int(pid), base, step)
+    out = P.sh(f"timeout 20 /data/local/tmp/rdwatch {P.PHYS_TID} {step:x} "
+               f"{(1 << 1):#x} 15 1 2>&1", timeout=40)
+    X22 = None
+    for line in out.splitlines():
+        if "x1=" in line:
+            X22 = int(line.split("x1=")[1].split()[0], 16)
+            break
+    if X22 is None:
+        raise SystemExit("the step did not trap -- cannot locate x22")
+    saved_flag = P.read_mem(int(pid), X22, 1)
+    saved_dt = P.read_mem(int(pid), X22 + 8, 8)
+    P.root(f"nohup /data/local/tmp/holdbyte {pid} {X22:X} 01 120 "
+           f">/data/local/tmp/hold.out 2>&1 &")
+    time.sleep(1.2)
+    if P.read_mem(int(pid), X22, 1)[0] != 1:
+        raise SystemExit("the flag did not stick -- aborting")
+    gate_held = True
+    step_, fetch = P.find_step_and_fetch(int(pid), base)
+    res = hook.watcher.bt_trap(str(P.PHYS_TID), fetch + 4, regs=MASK, secs=20, n_want=1,
+                               depth=8, chase=BALL, n_chase=1)
+finally:
+    try:
+        P.sh("pkill -9 -f holdbyte")
+        time.sleep(0.5)
+        P.write_mem(int(pid), X22, saved_flag)
+        P.write_mem(int(pid), X22 + 8, saved_dt)
+    except Exception:
+        pass
 
 print(f"traps={res.traps}  frames={len(res.frames)}  chase entries={len(res.chase)}")
 
 print("\n=== the frames ===")
 print(res.chain(base, modules=hook.modules))
+print()
+print("  NOTE: the physics code in this build has NO FRAME POINTER, so the x29 chain")
+print("  is meaningless here and the device says so -- 'REJECTED fp=... ret=... (not in")
+print("  a mapped executable range)'.  That is the walk refusing to invent a chain from")
+print("  a register that is not one, and it is why the chase below is the measurement")
+print("  rather than the frames.  The exit capture gets its return address from lr,")
+print("  which does not need a frame pointer.")
 
 print("\n=== the chase ===")
 if not res.chase:

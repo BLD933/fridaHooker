@@ -11,6 +11,7 @@ import atexit
 import os
 import subprocess
 import sys
+import time
 
 import predict_shot as P
 
@@ -96,17 +97,61 @@ class Device:
 
     # ---------------------------------------------------------------- shell
 
-    def sh(self, cmd: str, timeout: int = 60) -> str:
+    def sh(self, cmd: str, timeout: int = 60, tries: int = 3) -> str:
         """Run a shell command as root on the device.
 
-        `su -c CMD` with no stdin cannot authenticate over adb: su prompts, gets EOF and
-        fails with "Authentication failure". The key goes on stdin, which is the whole
-        reason this is a function rather than a subprocess call at each site.
+        The key goes on stdin, ahead of the command: `su -c 'sh -s'` runs whatever
+        arrives on stdin as shell input, and this device's su does NOT consume the
+        key. So the first stdin line is executed as a command and fails with
+        "sh: <stdin>[1]: <key>: inaccessible or not found" on stderr -- every time,
+        and harmlessly, because the command is on the NEXT line and still runs. That
+        noise is expected and is why stderr is not inspected.
+
+        AN EMPTY RESULT IS NOT RETRIED, and that is deliberate.  An earlier version
+        retried on empty, which was wrong in a way that only shows up on the
+        commands that legitimately print nothing:
+
+          * `procread <pid> <addr> <n> <file>` prints "wrote N bytes to <file>" on
+            STDERR and nothing at all on stdout -- so every read of the game ran
+            procread THREE TIMES, tripling the device work on the hottest path.
+          * `hold_byte(..., background=True)` launches
+            `nohup /data/local/tmp/holdbyte ... >/dev/null 2>&1 &`, which prints
+            nothing -- so the retry started THREE holdbyte processes, each
+            rewriting the gate byte at ~460k writes/s until its own alarm.
+
+        A retry is the right idea and the wrong trigger.  This device intermittently
+        drops the su shell, and the question is how to tell that from a command that
+        legitimately printed nothing or legitimately failed.
+
+        THE DISCRIMINATOR IS WHETHER `sh` EVER RAN.  The password line is executed
+        BY `sh`, so the "sh: <stdin>[1]: <key>: inaccessible or not found" error is
+        on stderr EVERY time the shell ran -- including when the command itself
+        failed.  If that line is absent, `sh` never started: the device was
+        unreachable, or su refused.  That is the transport failure worth retrying.
+
+        Which means a command that FAILS is not an error here: `pidof` on a dead
+        package exits 1 and prints nothing, and `grep` with no match exits 1.  Those
+        are answers, and the caller is entitled to see the empty stdout.  Only a
+        shell that never ran is an error.
         """
-        return subprocess.run(
-            self._adb + ["shell", "su -c 'sh -s'"],
-            input=f"{self.sukey}\n{cmd}\n",
-            capture_output=True, text=True, timeout=timeout).stdout.strip()
+        out = ""
+        last_err = ""
+        for attempt in range(max(1, tries)):
+            r = subprocess.run(
+                self._adb + ["shell", "su -c 'sh -s'"],
+                input=f"{self.sukey}\n{cmd}\n",
+                capture_output=True, text=True, timeout=timeout)
+            out = (r.stdout or "").strip()
+            err = (r.stderr or "").strip()
+            if P.SUKEY in err or not err:
+                # `sh` ran (or produced no diagnostic at all, which is the same
+                # thing for a command that neither printed nor failed).
+                return out
+            # `sh` never ran.  This is the transport failure.
+            last_err = err.replace("\n", "; ")
+            if attempt + 1 < max(1, tries):
+                time.sleep(0.4)
+        raise RuntimeError(f"root({cmd!r}) did not run: {last_err}")
 
     root = sh          # alias; every call site here says sh()
 
@@ -140,10 +185,20 @@ class Device:
 
         So: remove the file first, and treat anything already present on entry as
         unusable rather than as a short read.
+
+        The LOCAL file is removed too. The remote file is removed, but a pull that
+        fails leaves the PREVIOUS pull's bytes in LOCAL_READ -- and when the two
+        reads asked for the same number of bytes, the length check passes and the
+        caller is handed a previous address's data as if it were this one. The
+        length check cannot catch it; only removing the file can.
         """
         tmp = "/data/local/tmp/hooker_read.bin"
         self.sh(f"rm -f {tmp}")
         self.sh(f"/data/local/tmp/procread {pid} {addr:x} 0x{n:x} {tmp}")
+        try:
+            os.remove(LOCAL_READ)
+        except OSError:
+            pass
         subprocess.run(self._adb + ["pull", tmp, LOCAL_READ],
                        capture_output=True)
         try:
@@ -186,7 +241,16 @@ class Device:
         CHUNK = 4096
         for off in range(0, len(raw), CHUNK):
             piece = raw[off:off + CHUNK]
-            self.sh(f"/data/local/tmp/procwrite {pid} {addr + off:x} {piece.hex()}")
+            out = self.sh(f"/data/local/tmp/procwrite {pid} {addr + off:x} {piece.hex()}")
+            # procwrite reports a failure on STDERR and exits non-zero; it prints
+            # "wrote N bytes in M range(s)" on stdout only when it worked. So an
+            # empty stdout is a write that did NOT happen, and a caller that counts
+            # it as done is counting a lie -- which is what made a failed
+            # whole-rack restore invisible.
+            if not out.startswith("wrote "):
+                raise RuntimeError(
+                    f"procwrite did not confirm the write at {addr + off:#x}: "
+                    f"{out!r}. The bytes are NOT in the target.")
 
     # ---------------------------------------------------------------- layout
 

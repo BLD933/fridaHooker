@@ -46,15 +46,42 @@ class Gate:
         if self._saved is None:
             raise RuntimeError(f"gate byte at {self.addr:#x} is unmapped")
         self.hook.device.hold_byte(pid, self.addr, self.value, self.secs)
-        time.sleep(self.settle)
-        now = self.hook.memory.read_byte(self.addr)
-        if now != self.value:
-            raise RuntimeError(
-                f"the gate byte at {self.addr:#x} did not stick: wanted "
-                f"{self.value:#04x}, read {now if now is None else hex(now)}. Refusing "
-                "to proceed -- every measurement below would be of a closed gate.")
+        try:
+            time.sleep(self.settle)
+            now = self.hook.memory.read_byte(self.addr)
+            if now != self.value:
+                raise RuntimeError(
+                    f"the gate byte at {self.addr:#x} did not stick: wanted "
+                    f"{self.value:#04x}, read {now if now is None else hex(now)}. "
+                    "Refusing to proceed -- every measurement below would be of a "
+                    "closed gate.")
+        except BaseException:
+            # __exit__ IS NOT CALLED WHEN __enter__ RAISES. Python's protocol only calls
+            # it if __enter__ returned successfully. So without this, a gate that failed
+            # to stick -- the exact case the raise above exists to catch -- would leave
+            # the holder rewriting the target's memory at ~460k writes/s until its own
+            # SIGALRM fires (secs, default 600), with the original byte never restored.
+            # And the UI-thread watchdog kills the game when it is frozen for more than
+            # ~3.5 s.
+            self._release()
+            raise
         self.held = True
         return self
+
+    def _release(self):
+        """Stop the holder and put the byte back. Used by __exit__ and by __enter__'s
+        failure path, because __exit__ does not run when __enter__ raises."""
+        self.hook.device.stop_holdbyte()
+        time.sleep(0.4)
+        try:
+            if self._saved is not None:
+                self.hook.memory.device.write_mem(self.hook.pid, self.addr, self._saved)
+        except Exception:
+            # CORRECT, and the counterpart to the one removed from is_held(): a restore
+            # that raises is a restore that gets interrupted, and interrupting it is how
+            # a live game is left holding a byte it did not ask for.
+            pass
+        self.held = False
 
     def is_held(self) -> bool:
         """Still held? Cheap, and worth checking between phases.
@@ -83,22 +110,19 @@ class Gate:
                 "here describes a closed gate.")
 
     def __exit__(self, *exc):
-        self.hook.device.stop_holdbyte()
-        time.sleep(0.4)
-        try:
-            if self._saved is not None:
-                self.hook.memory.device.write_mem(self.hook.pid, self.addr, self._saved)
-        except Exception:
-            # CORRECT, and the counterpart to the one removed from is_held().
-            #
-            # A restore that raises is a restore that gets interrupted, and interrupting
-            # it is how a live game is left holding a byte it did not ask for. The gate
-            # is the last thing standing between a failed experiment and a mutated
-            # target, so this path is allowed to fail silently and nowhere else is.
-            #
-            # The asymmetry is the point: is_held() exists to answer a question and a
-            # wrong answer there misleads; __exit__ exists to put the world back and a
-            # raised error there prevents that. Same exception, opposite requirement.
-            pass
-        self.held = False
+        # The same work as Gate._release(), which is also what __enter__'s failure path
+        # calls -- because __exit__ is NOT called when __enter__ raises, and a gate that
+        # failed to stick must not leave a holder running.
+        #
+        # The restore is allowed to fail silently, and that is the counterpart to the
+        # one removed from is_held(): a restore that raises is a restore that gets
+        # interrupted, and interrupting it is how a live game is left holding a byte it
+        # did not ask for. The gate is the last thing standing between a failed
+        # experiment and a mutated target, so this path may fail silently and nowhere
+        # else may.
+        #
+        # The asymmetry is the point: is_held() exists to answer a question and a wrong
+        # answer there misleads; __exit__ exists to put the world back and a raised
+        # error there prevents that. Same exception, opposite requirement.
+        self._release()
         return False        # never swallow the exception that caused this

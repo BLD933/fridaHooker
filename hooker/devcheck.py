@@ -65,7 +65,17 @@ def diagnose(sh, serials=None) -> str or None:
 
     # `id -u` is the question that separates rooted from not, and unlike anything
     # about the target it needs no /proc entry or a running process to answer.
+    #
+    # AN EMPTY ANSWER IS NOT "NOT ROOTED". It is the transport: `Device.sh` raises when
+    # the su shell never ran, so an empty result here means the shell ran and `id -u`
+    # printed nothing -- which on a working device it never does. Saying "this device
+    # is not rooted" and telling the user the phone needs root, when the truth is that
+    # the connection dropped, is a confident wrong answer about the hardware.
     uid = sh("id -u")
+    if not uid:
+        return (f"the shell ran but `id -u` printed nothing, so the device's state is\n"
+                f"    UNKNOWN -- not 'not rooted'. Either the su shell is refusing, or\n"
+                f"    the connection dropped. Attached: {', '.join(serials)}.")
     if uid != "0":
         return (f"the attached device is not rooted: `id -u` returned {uid!r}, not '0'.\n"
                 f"    Attached: {', '.join(serials)}.\n"

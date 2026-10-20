@@ -89,11 +89,20 @@ class Hook:
         Every address in this project is per-process, so a relaunch invalidates all of
         them. A stale pid read as "the code never runs" more than once. Memory's binding
         goes with it: the next `pid` access rebinds to the new process.
+
+        THE TID GOES WITH THEM. A thread id is per-process too, and the new process
+        allocates thread ids from the same counter -- so the old tid number is often
+        LIVE in the new process, on a different thread. require_tid checks that the tid
+        EXISTS, not that it is the right thread, so a stale tid passes every check and
+        every measurement is then about the wrong thread with no error anywhere. The
+        project's own note: "Engine thread is MCRenderer, not the pid -- tid changes per
+        launch."
         """
         self._pid = None
         self._base = None
         self._modules = None
         self._regions = None
+        self.tid = None
         self.memory.pid = None
 
     @property

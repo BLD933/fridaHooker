@@ -140,8 +140,32 @@ def start():
         if not sh("pidof btshape").split():
             break
         time.sleep(0.5)
+    # THE FIFO, MADE HERE.  btshape gates on /data/local/tmp/btg, and this script never
+    # created it -- it worked only when another script happened to leave one behind, and
+    # failed with "GATE open failed" otherwise.  A test that depends on another test's
+    # leftovers is a test that fails for a reason that has nothing to do with what it
+    # checks.
+    sh("rm -f /data/local/tmp/btg")
+    sh("mkfifo /data/local/tmp/btg")
     sh("chmod 755 /data/local/tmp/btshape")
     sh("nohup /data/local/tmp/btshape </dev/null > /data/local/tmp/btsh.out 2>&1 &")
+    # AND THE GATE, RELEASED.  btshape parks on the FIFO before it calls spin(), so it
+    # never reached the loop -- and this script waited for spin()'s LOOPX19 line, which
+    # is printed from inside the loop.  The wait could not succeed, and the script
+    # reported "btshape did not start" -- which reads as a broken fixture rather than as
+    # a script that never released the gate it had just made.
+    #
+    # Releasing it is safe here even though the gate exists for one-shot paths: spin()
+    # is an INFINITE loop, so the loop head is reached again on the next iteration and
+    # a breakpoint armed at it fires whether the arming happened before or after the
+    # first pass.  The gate is load-bearing for a function that RETURNS -- there the
+    # arming has to land first -- and not for a loop.
+    for _ in range(40):
+        out = sh("cat /data/local/tmp/btsh.out")
+        if "GATE" in out:
+            break
+        time.sleep(0.5)
+    sh("sh -c 'echo go > /data/local/tmp/btg'")
     out = ""
     for _ in range(40):
         out = sh("cat /data/local/tmp/btsh.out")

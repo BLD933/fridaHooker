@@ -210,7 +210,7 @@ class ExitHook:
 
         A failed validation drops the fields, for the reason in hooker/types.py.
         """
-        if regions is not None and not regions.is_mapped(ret):
+        if regions is not None and regions.region(ret) is None:
             return {"ok": False,
                     "why": f"{ret:#x} is not mapped, so it cannot be a pointer to a "
                            f"{struct.name}"}

@@ -30,6 +30,9 @@ pt_tolerate:pt_tolerate.c
 pt_call:pt_call.c
 pt_target_call:pt_target_call.c
 ptrace_onleave:ptrace_onleave.c
+btvia:btvia.c
+btshape:btshape.c
+btgated:btgated.c
 "
 
 stale=0

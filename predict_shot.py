@@ -25,6 +25,7 @@ advances, so the ball loop only runs while balls are actually moving. The window
 therefore has to be opened by firing a shot, which is what --gesture does.
 """
 import argparse
+import json
 import os
 import struct
 import subprocess
@@ -35,6 +36,7 @@ PKG = "com.miniclip.eightballpool"
 
 # Offsets inside the ball struct, all confirmed live on this build.
 BALL_HALFWIDTH = 0x10     # double, reads 136.0 -- used to validate a ball
+BALL_INSTANCE = 0x18      # uint64, the ball's engine instance (see CRASH-LOCATED.md)
 BALL_POS = 0x20           # double x, double y
 BALL_VEL = 0x30           # double vx, double vy
 BALL_RADIUS = 0x40        # double, reads 3.8005
@@ -58,47 +60,146 @@ SUKEY = "bouloud2006"   # KernelPatch/APatch superkey; adb has no cached su cred
 # surfaces as an empty pid and looks like the game not running. Override with ADB_DEV.
 ADB_DEV = os.environ.get("ADB_DEV", "R9YRB07CKZH")
 
+_ADB = None          # the resolved adb argv, cached after the first call
+
 
 def _adb():
-    return ["adb", "-s", ADB_DEV] if ADB_DEV else ["adb"]
+    """The adb command for THIS module.
 
+    hooker.Device falls back to whichever device is actually attached when the
+    configured serial is not reachable, and prints a notice when it does. This
+    module kept the configured serial, so the two disagreed: Device talked to
+    the phone, predict_shot talked to a serial adb no longer knows, and every
+    root() call came back empty with "device not found" on stderr. The empty
+    return was the visible symptom -- an empty read of a file that has content,
+    an empty pid, and a probe that "found nothing".
 
-def root(cmd, timeout=60):
-    """Run a shell command as root, feeding su its password.
-
-    `su -c CMD` with no stdin cannot authenticate over adb: su prompts, gets EOF,
-    and every call fails with "Authentication failure". Passing the key on stdin
-    is what makes it work. Kept separate from sh() so non-root calls do not pay
-    for a password write.
+    So the two now agree: if the configured serial is not attached and exactly
+    one device is, use that one.  The answer is cached -- this is on the path of
+    every single memory read.
     """
-    return subprocess.run(_adb() + ["shell", "su -c 'sh -s'"],
-                          input=f"{SUKEY}\n{cmd}\n", capture_output=True,
-                          text=True, timeout=timeout).stdout.strip()
+    global _ADB
+    if _ADB is not None:
+        return _ADB
+    if ADB_DEV and _reachable(ADB_DEV):
+        _ADB = ["adb", "-s", ADB_DEV]
+    elif ADB_DEV:
+        attached = _attached()
+        if len(attached) == 1:
+            _ADB = ["adb", "-s", attached[0]]
+        elif len(attached) > 1:
+            raise RuntimeError(
+                f"ADB_DEV={ADB_DEV} is not attached and {len(attached)} devices are: "
+                f"{', '.join(attached)}. Set ADB_DEV -- picking one would be a guess.")
+        else:
+            _ADB = ["adb"]
+    else:
+        _ADB = ["adb"]
+    return _ADB
 
 
-def sh(cmd, timeout=60):
+def _attached():
+    r = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=30)
+    return [ln.split()[0] for ln in r.stdout.splitlines()[1:]
+            if len(ln.split()) >= 2 and ln.split()[1] == "device"]
+
+
+def _reachable(serial):
+    try:
+        r = subprocess.run(["adb", "-s", serial, "get-state"],
+                           capture_output=True, text=True, timeout=20)
+        return r.stdout.strip() == "device"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def root(cmd, timeout=60, tries=3):
+    """Run a shell command as root on the device.
+
+    The password goes on stdin, ahead of the command: `su -c 'sh -s'` runs
+    whatever arrives on stdin as shell input, and this device's su does NOT
+    consume the key. So the first stdin line is executed as a command and fails
+    with "sh: <stdin>[1]: <key>: inaccessible or not found" on stderr -- every
+    single time, and harmlessly, because the command is on the NEXT line and
+    still runs. That noise is expected and is why stderr is not inspected.
+
+    The retry is the valuable part: this device intermittently drops the su
+    shell and returns EMPTY stdout, which is indistinguishable from a command
+    that legitimately printed nothing. An empty read of a file that has content
+    then looks like "the probe found nothing", and the caller goes looking for a
+    bug in the probe instead of in the transport. So an empty result is retried.
+    """
+    out = ""
+    for attempt in range(tries):
+        r = subprocess.run(_adb() + ["shell", "su -c 'sh -s'"],
+                           input=f"{SUKEY}\n{cmd}\n", capture_output=True,
+                           text=True, timeout=timeout)
+        out = (r.stdout or "").strip()
+        if out:
+            return out
+        time.sleep(0.4)
+    return out
+
+
+def sh(cmd, timeout=60, must=False):
     """Run a shell command as root. Alias of root(), kept because every call site
-    already says sh() and the distinction is rarely what you care about."""
-    return root(cmd, timeout)
+    already says sh() and the distinction is rarely what you care about.
+
+    `must=True` turns an empty result into an error. It is for reading a file
+    whose content is known to be there: an empty read of a non-empty file means
+    the transport dropped the su shell, and treating that as "the file is empty"
+    sends the caller looking for a bug in the wrong place. Commands whose output
+    is legitimately empty -- `pidof` on a dead process -- must not use it.
+    """
+    out = root(cmd, timeout)
+    if must and not out:
+        raise RuntimeError(f"root({cmd!r}) returned no output")
+    return out
 
 
-def read_mem(pid, addr, n):
+def read_mem(pid, addr, n, tries=3):
     """Read n bytes from the game.
 
     The size must keep its 0x prefix: procread parses it with strtoul(.., 0), so
     a bare "b0" reads as invalid decimal, becomes 0, and yields an empty read that
     looks exactly like a block of zeros. That masquerade cost real time here.
+
+    The remote file is REMOVED before each read. It is a fixed path, so a read
+    that fails leaves the PREVIOUS read's bytes sitting there -- and the caller
+    gets a perfectly well-formed block of data belonging to a different address.
+    That is a wrong answer about a live object, delivered as bytes, and nothing
+    downstream can tell it from a good read. hooker.Device.read_mem removes its
+    file for the same reason.
+
+    The pull is retried because it fails silently and intermittently on this
+    device -- under load the pull returns nothing, and the caller sees a short
+    read. A short read of .text is reported as "cannot read .text", which sent
+    the shot pipeline looking for a mapping that was there all along.
     """
     tmp = "/data/local/tmp/ps.bin"
-    root(f"/data/local/tmp/procread {pid} {addr:x} 0x{n:x} {tmp}")
-    subprocess.run(_adb() + ["pull", tmp, "/tmp/ps.bin"], capture_output=True)
-    data = open("/tmp/ps.bin", "rb").read()
-    if len(data) != n:
-        # A short read means the address is not mapped, not that the read failed.
-        # Callers walking a pointer array need to see that as "no ball here" and
-        # stop; raising turned one dead slot into a lost prediction.
-        return None
-    return data
+    for attempt in range(tries):
+        root(f"rm -f {tmp}; /data/local/tmp/procread {pid} {addr:x} 0x{n:x} {tmp}")
+        # The LOCAL file goes too. Removing the remote one is not enough: a pull
+        # that fails leaves the previous pull's bytes in /tmp/ps.bin, and when
+        # the two reads asked for the same number of bytes the length check
+        # passes and the caller is handed a previous address's data as if it
+        # were this one. Nothing downstream can tell that apart.
+        try:
+            os.remove("/tmp/ps.bin")
+        except OSError:
+            pass
+        subprocess.run(_adb() + ["pull", tmp, "/tmp/ps.bin"], capture_output=True)
+        try:
+            data = open("/tmp/ps.bin", "rb").read()
+        except OSError:
+            data = b""
+        if len(data) == n:
+            return data
+        time.sleep(0.3)
+    # A short read means the address is not mapped, not that the read failed.
+    # Callers walking a pointer array need to see that as "no ball here" and
+    # stop; raising turned one dead slot into a lost prediction.
+    return None
 
 
 def write_mem(pid, addr, data):
@@ -109,6 +210,11 @@ def write_mem(pid, addr, data):
     the test had already mutated the game, which stranded the cue at x=100.883 for the
     rest of a session. A restore path that fails on a type is not a restore path, so
     this fails loudly at the call instead of quietly at the end.
+
+    CHUNKED at 4096 bytes, because procwrite parses into a fixed 4096-byte buffer and
+    the parse loop STOPS at the buffer's end: a longer payload is silently truncated,
+    the process exits 0, and the caller sees success. hooker.Device.write_mem chunks
+    for the same reason.
     """
     if isinstance(data, dict):
         raise TypeError(
@@ -118,7 +224,11 @@ def write_mem(pid, addr, data):
         )
     if not isinstance(data, (bytes, bytearray)):
         raise TypeError(f"write_mem expects bytes at {addr:#x}, got {type(data).__name__}")
-    root(f"/data/local/tmp/procwrite {pid} {addr:x} {bytes(data).hex()}")
+    raw = bytes(data)
+    CHUNK = 4096
+    for off in range(0, len(raw), CHUNK):
+        piece = raw[off:off + CHUNK]
+        root(f"/data/local/tmp/procwrite {pid} {addr + off:x} {piece.hex()}")
 
 
 def parse_ball(blob):
@@ -208,8 +318,75 @@ def physics_tid(pid):
     return cands
 
 
-def pick_physics_tid(pid, base, step):
+_TID_CACHE = {}
+_TID_CACHE_FILE = "/tmp/physics_tid_cache.json"
+_ARRAY_CACHE_FILE = "/tmp/ball_array_cache.json"
+
+
+def cached_array(pid, step):
+    """The ball-pointer array, if it was found for THIS pid and step already."""
+    try:
+        d = json.load(open(_ARRAY_CACHE_FILE))
+    except (OSError, ValueError):
+        return None
+    v = d.get("%d:%x" % (pid, step))
+    return int(v, 16) if v else None
+
+
+def cache_array(pid, step, array):
+    try:
+        d = json.load(open(_ARRAY_CACHE_FILE))
+    except (OSError, ValueError):
+        d = {}
+    d["%d:%x" % (pid, step)] = "%x" % array
+    try:
+        with open(_ARRAY_CACHE_FILE, "w") as f:
+            json.dump(d, f)
+    except OSError:
+        pass
+
+
+def _tid_from_disk(pid, step, cache_secs):
+    """The cache has to live on DISK, not in this module.
+
+    Each shot is three separate processes -- aim_predict, sample_traj and
+    fire_real -- so a module-level dict is emptied before it is ever reused and
+    the 8.5 s all-thread scan is paid three times per shot.  Keyed on the pid
+    AND the step address, so a relaunch or a rebase cannot hit a stale entry.
+    """
+    if not cache_secs:
+        return None
+    try:
+        d = json.load(open(_TID_CACHE_FILE))
+    except (OSError, ValueError):
+        return None
+    v = d.get("%d:%x" % (pid, step))
+    if not v:
+        return None
+    return int(v[0]), int(v[1]), float(v[2])
+
+
+def _tid_to_disk(tid, hits, when, pid, step):
+    try:
+        d = json.load(open(_TID_CACHE_FILE))
+    except (OSError, ValueError):
+        d = {}
+    d["%d:%x" % (pid, step)] = [tid, hits, when]
+    try:
+        with open(_TID_CACHE_FILE, "w") as f:
+            json.dump(d, f)
+    except OSError:
+        pass
+
+
+def pick_physics_tid(pid, base, step, cache_secs=600):
     """The thread that reaches the step entry, found by hit count.
+
+    The answer is cached for this pid: the scan arms a breakpoint on every one of
+    ~290 threads and takes 8.5 s, and it is asked the same question three times per
+    shot (scan, clone ask, fire).  A thread does not change identity while the
+    process lives, and the cache is keyed on the pid, so a relaunch re-scans.
+    Set cache_secs=0 to force a fresh scan.
 
     Every thread in the process is armed at once and counted, rather than being narrowed
     by name and then probed one at a time. The name filter was never the answer -- two
@@ -229,12 +406,19 @@ def pick_physics_tid(pid, base, step):
     # This module carries its own ADB_DEV/SUKEY, and a default-constructed Device would
     # re-derive them from the environment -- a second, possibly different, definition of
     # "the device". Pass them in explicitly so a scan can never land on the wrong serial.
+    key = (pid, step)
+    hit = _TID_CACHE.get(key) or _tid_from_disk(pid, step, cache_secs)
+    if hit and cache_secs and time.time() - hit[2] < cache_secs:
+        _TID_CACHE[key] = hit
+        return hit[0], hit[1]
     dev = Device(serial=ADB_DEV, sukey=SUKEY)
     counts = dev.tid_scan(pid, step)
     live = [(t, c) for t, c in counts.items() if c > 0]
     if not live:
         return None, 0
     live.sort(key=lambda kv: -kv[1])
+    _TID_CACHE[key] = (live[0][0], live[0][1], time.time())
+    _tid_to_disk(*_TID_CACHE[key], pid=pid, step=step)
     return live[0][0], live[0][1]
 
 
@@ -259,9 +443,13 @@ def capture_array(pid, fetch_addr, secs, gesture):
     kill the game in a vendor GL teardown race.
     """
     mask = (1 << R_X8) | (1 << R_X22) | (1 << R_X26)
-    cmd = (f"timeout {secs + 10} /data/local/tmp/rdwatch {PHYS_TID} "
-           f"{fetch_addr:x} {mask:#x} {secs} {N_SAMPLES} 2>&1")
-    return sh(cmd, timeout=secs + 30)
+    # The probe writes to a FILE: rdwatch's stdout is block-buffered when it is not
+    # a tty, so `timeout` killing it discards the buffer and the caller reads an
+    # EMPTY result -- indistinguishable from "the loop never ran".
+    sh(f"timeout {secs + 10} /data/local/tmp/rdwatch {PHYS_TID} "
+       f"{fetch_addr:x} {mask:#x} {secs} {N_SAMPLES} "
+       f">/data/local/tmp/rdwatch_out.txt 2>&1", timeout=secs + 30)
+    return sh("cat /data/local/tmp/rdwatch_out.txt", timeout=60)
 
 
 def parse_probe(out):

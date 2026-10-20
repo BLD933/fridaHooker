@@ -1010,6 +1010,19 @@ class Watch:
                 # measurement. -1 is what the no-block case above already used for exactly
                 # this, so the two refusals are reported the same way.
                 res.traps = -1
+            elif res.traps == 0 and "traps=" not in "\n".join(body):
+                # A TRUNCATED site. The block has no terminal "traps=<n> shown=<n>" line,
+                # so the count is unknown -- and 0 is the one value that must not survive
+                # that, because 0 means "armed, and the code did not run". The whole-run
+                # gate in trap_multi only requires that SOME site produced a summary, so
+                # a run where site 0 has one and site 1 was cut off passes that gate and
+                # would otherwise report site 1 as a cold address.
+                #
+                # -1 is the same answer the no-block and refused cases give, and it means
+                # "no count exists", not "zero".
+                res.traps = -1
+                res.armed = False
+                res.raw = "\n".join(body)
             results[want] = res
 
         return results
@@ -1243,9 +1256,15 @@ class Watch:
             if "no return address" in line:
                 r["why"] = f"the walk found no return address at {line}"
                 continue
-            m = re.search(r"x0=(0x[0-9a-fA-F]+)", line)
+            m = re.search(r"x0=(0x[0-9a-fA-F]+|\d+)", line)
             if m:
-                r["ret"] = int(m.group(1), 16)
+                # The VALUE's own base, not the offset's. rdbt prints with "%#lx", which
+                # gives "0" and NOT "0x0" for a zero return -- so a pattern that required
+                # the 0x prefix never matched a zero, and a function that RETURNED ZERO
+                # was reported as "the device reported no exit sample". That is the same
+                # confusion the docstring above is about, in the opposite direction: a
+                # real zero must not read as a miss.
+                r["ret"] = int(m.group(1), 0)
             m = re.search(r"frame (\d+) at (0x[0-9a-fA-F]+)", line)
             if m:
                 r["frame"] = int(m.group(1))
@@ -1264,28 +1283,56 @@ class Watch:
               +0x10 f64 136.000000
               +0x20 f64 412.500000
               via +0x8 -> 0x7f1a2b4d80
-                +0x0 u64 0x1234
+                +0x0 0x1234
+
+        NOTE THE VIA LEVEL'S SHAPE.  It has NO TYPE TOKEN.  The first level prints
+        "    +0x10 f64 136.000000" -- offset, type, value -- but the second level prints
+        "      +0x0 0x1234", because rdbt.c prints it with
+
+            printf("\\n      +%#llx %#lx", (unsigned long long)off, (unsigned long)raw);
+
+        with no type.  So the via level's value is ALWAYS the raw bytes as hex, whatever
+        the declared type was, and it must be read as hex.  A parser that demands a type
+        token here drops every via-level field -- which is the whole point of the via
+        machinery, and which made @via= useless while looking like it worked.
         """
         entries, cur, via = [], None, False
         for line in out.splitlines():
             s = line.strip()
             if s.startswith("chase "):
-                # Two shapes, and both matter:
-                #   "chase x0 = 0x7f1a..."   the register held a pointer
-                #   "chase x0 -- register is zero"   it did not
-                # The second has no "=" and no value. Parsing only the first made a
-                # refused chase parse as no chase at all, so "the register was zero" and
-                # "the chase never ran" became the same empty list.
+                # Three shapes, and all three matter:
+                #   "chase x0 = 0x7f1a..."                      the register held a pointer
+                #   "chase x0 -- register is zero"               it did not
+                #   "chase x0 = 0x7f1a... -- not mapped, ..."    the pointer was not mapped
+                # The third was matched by the FIRST pattern, because re.match anchors
+                # at the start and the refusal tail is simply not matched by anything --
+                # so an unmapped pointer parsed as a chase with an EMPTY field list,
+                # which is exactly what "the chase never ran" looks like.
+                #
+                # So the refusal-with-a-value shape is matched FIRST, and it records
+                # the reason, the way the "register is zero" shape does.
+                m = re.match(r"chase (x\d+) = (0x[0-9a-f]+) -- (.+)$", s)
+                if m:
+                    cur = [m.group(1), int(m.group(2), 16), []]
+                    entries.append(cur)
+                    via = False
+                    cur[2].append((None, "refused", m.group(3), False))
+                    cur = None
+                    continue
                 m = re.match(r"chase (x\d+) = (0x[0-9a-f]+)", s)
                 if m:
-                    cur = (m.group(1), int(m.group(2), 16), [])
+                    # A LIST, not a tuple: the "via" branch below assigns to cur[1],
+                    # and item assignment on a tuple raises TypeError -- so a chase that
+                    # followed a pointer through a via chain crashed the parser instead
+                    # of returning a result.
+                    cur = [m.group(1), int(m.group(2), 16), []]
                     entries.append(cur)
                     via = False
                     continue
                 m = re.match(r"chase (x\d+) -- (.+)$", s)
                 if m:
                     # ptr 0 with the reason, so the entry exists and says why it is empty
-                    cur = (m.group(1), 0, [])
+                    cur = [m.group(1), 0, []]
                     entries.append(cur)
                     via = False
                     cur[2].append((None, "refused", m.group(2), False))
@@ -1307,14 +1354,57 @@ class Watch:
             # The VALUE alternation puts hex FIRST. Decimal first matches the leading "0" of
             # "0xdeadbeef" and stops there, leaving "xdeadbeef" unconsumed -- so a u64
             # came back as 0, while the same field printed correctly a line above.
+            #
+            # THE BASE IS TAKEN FROM THE VALUE, NOT FROM THE OFFSET. The offset is
+            # printed with "%#llx", so it ALWAYS carries an "0x" prefix -- and the old
+            # code used that prefix to decide how to read the VALUE, so every u8 and u32
+            # (which the device prints in DECIMAL) was parsed as hex:
+            #
+            #     +0xa8 u32 15   -> 21        (should be 15)
+            #     +0x48 u8 200  -> 512       (should be 200)
+            #
+            # ball_index lives at +0xA8 and reads 0..15, so indexes 10..15 came back as
+            # 16..21: six of sixteen balls reporting the wrong index. The validator did
+            # not catch it because the fields it checks are halfwidth (f64, unaffected)
+            # and state (1 or 4, single digits that read the same in either base).
+            #
+            # THE VIA LEVEL IS A DIFFERENT SHAPE, AND NEEDS ITS OWN PATTERN.  rdbt.c
+            # prints the second level with
+            #
+            #     printf("\n      +%#llx %#lx", (unsigned long long)off, raw)
+            #
+            # -- offset and value, and NO TYPE.  The first level prints its type
+            # ("+0x10 f64 136.000000"); the second level does not, because it prints the
+            # RAW BYTES rather than a decoded number.  So a pattern that requires a type
+            # token matches the first level and not the second, and every via-level field
+            # was DROPPED -- silently, into an entry that looked complete.  That is the
+            # failure this whole module is about: a plausible empty result read as
+            # "nothing there" rather than "nothing was read".
+            #
+            # The value there is ALWAYS hex, whatever the declared type was: it is the
+            # raw bytes, and rdbt prints them with "%#lx".  A zero prints as "0", which
+            # is why the value pattern takes the "0" form as well.
+            if via:
+                m = re.match(r"\+?(0[xX])?([0-9a-f]+)\s+(0x[0-9a-f]+|0)$", s)
+                if m:
+                    digits, raw = m.group(2), m.group(3)
+                    try:
+                        val = int(raw, 16) if raw[:2].lower() == "0x" else int(raw, 10)
+                    except ValueError:
+                        val = None
+                    # The type is not on the wire, so it is not invented: the field is
+                    # recorded as "raw", which says the value is the bytes and not a
+                    # decoded number of any particular type.
+                    cur[2].append((int(digits, 16), "raw", val, via))
+                continue
             m = re.match(r"\+?(0[xX])?([0-9a-f]+)\s+(u8|u32|u64|f32|f64)\s+"
                          r"(0x[0-9a-f]+|-?[\d.]+)", s)
             if m:
-                prefix, digits, typ, raw = m.groups()
+                _offset_prefix, digits, typ, raw = m.groups()
                 try:
                     if "." in raw:
                         val = float(raw)                    # f32/f64 print with a point
-                    elif prefix:
+                    elif raw[:2].lower() == "0x":
                         val = int(raw, 16)                  # u64 prints as 0x...
                     else:
                         val = int(raw, 10)                  # u8/u32 print in decimal
@@ -1366,9 +1456,26 @@ class Watch:
         one is what sent this project after dead code for hours. The caller who genuinely
         wants the raw number -- a caller already holding a control of their own, or one
         measuring a rate where 0 is a legitimate sample -- says so by name.
+
+        THE NO-CONTROL PATH USED TO RETURN THE AMBIGUOUS VALUE ANYWAY. It returned
+        `trap(...).traps`, which is 0 for "armed, and the code did not run" -- the very
+        ambiguity the docstring says is unrepresentable. It returns -1 instead, which is
+        this package's standing "no count exists": the probe never armed, the probe's
+        output was truncated, or the address was not mapped. A caller that wants the
+        bare number asks for `count_unchecked`, by name.
         """
         if control is None:
-            return self.trap(tid, addr, ["x0"], secs, n_want=1).traps
+            res = self.trap(tid, addr, ["x0"], secs, n_want=1)
+            if not res.armed or res.traps < 0:
+                return -1
+            if res.traps == 0:
+                raise RuntimeError(
+                    f"{addr:#x} was armed and trapped ZERO times in {secs}s. That is "
+                    "ambiguous between 'this code does not run', 'the gate is not held', "
+                    "'the tid is wrong' and 'the process exited', and the four need four "
+                    "different responses. Pass a control=(tid, addr) that must fire, or "
+                    "use count_unchecked() if a bare zero is a legitimate sample.")
+            return res.traps
         counts = self.liveness(tid, [addr], secs, control=control)
         return counts.get(addr, -1)
 

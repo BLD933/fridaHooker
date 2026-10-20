@@ -91,11 +91,20 @@ class SymbolTable:
         a function, and resolving one through the same nearest-entry search as an entry
         is what makes a frame that lands on `ball_fetch` say so instead of naming
         whatever function encloses it.
+
+        THE KEY IS "_sites", and it was read as "sites", so the merge was a no-op and
+        the one site the file carried -- 0x3A95224 = ball_loop_caller -- was dropped.
+        A frame landing there then resolved to the nearest entry BELOW it, which is
+        ball_fetch, reported as "ball_fetch+0x2d4": the enclosing function, which is
+        the exact wrong-name answer the site was added to prevent. The file's own
+        comment key is skipped, because it is a list and `int("_comment", 16)` raises.
         """
         with open(path or DEFAULT_PATH) as f:
             doc = json.load(f)
         merged = dict(doc.get("symbols") or {})
-        merged.update(doc.get("sites") or {})
+        sites = doc.get("_sites") or doc.get("sites") or {}
+        merged.update({k: v for k, v in sites.items()
+                       if not str(k).startswith("_")})
         return cls(merged, build=doc.get("build"))
 
     @property

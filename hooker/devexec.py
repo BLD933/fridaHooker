@@ -24,17 +24,38 @@ so a probe cannot outlive the script that started it -- which is the whole probl
 a leaked probe holds a thread's six execute-breakpoint slots and turns every later probe
 into a null result.
 """
+import os
 import subprocess
+import tempfile
 
 DEV = "R9YRB07CKZH"
 SCRIPT = "/data/local/tmp/hooks_run.sh"
 
 
 def _push(cmd):
-    with open("/tmp/hooks_run_src.sh", "w") as f:
-        f.write(cmd + "\n")
-    subprocess.run(["adb", "-s", DEV, "push", "/tmp/hooks_run_src.sh", SCRIPT],
-                   capture_output=True)
+    """Write the command to a script and push it.
+
+    THE PATHS ARE PER-CALL, NOT FIXED. They used to be `/tmp/hooks_run_src.sh` and
+    `/data/local/tmp/hooks_run.sh`, which is a race between two overlapping calls:
+    `_push(A)` writes A, `_push(B)` overwrites it with B, and then A's `adb shell`
+    executes B. The caller gets B's output labelled as A's.
+
+    A unique name per call removes the overlap. The device file is removed afterwards,
+    because the device's /data/local/tmp is shared by everything this project runs.
+    """
+    fd, local = tempfile.mkstemp(prefix="hooks_run_", suffix=".sh")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(cmd + "\n")
+        remote = SCRIPT + ".%d" % os.getpid()
+        subprocess.run(["adb", "-s", DEV, "push", local, remote],
+                       capture_output=True)
+        return remote
+    finally:
+        try:
+            os.remove(local)
+        except OSError:
+            pass
 
 
 def run(cmd, root=True, timeout=None):
@@ -44,18 +65,22 @@ def run(cmd, root=True, timeout=None):
     unit, which is the only way to reach a grandchild -- and rdmulti IS a grandchild
     here, because it is started by the script that `su` runs, not by `su` itself.
     """
-    _push(cmd)
-    if root:
-        shell = f"su -c 'sh {SCRIPT}'"
-    else:
-        shell = f"sh {SCRIPT}"
-    inner = f"setsid {shell}"
-    if timeout:
-        inner = f"timeout -k 2 {timeout} {inner}"
-    p = subprocess.Popen(["adb", "-s", DEV, "shell", inner],
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    out, _ = p.communicate(timeout=timeout + 15 if timeout else 600)
-    _kill_group()
+    remote = _push(cmd)
+    try:
+        if root:
+            shell = f"su -c 'sh {remote}'"
+        else:
+            shell = f"sh {remote}"
+        inner = f"setsid {shell}"
+        if timeout:
+            inner = f"timeout -k 2 {timeout} {inner}"
+        p = subprocess.Popen(["adb", "-s", DEV, "shell", inner],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        out, _ = p.communicate(timeout=timeout + 15 if timeout else 600)
+    finally:
+        subprocess.run(["adb", "-s", DEV, "shell", f"rm -f {remote}"],
+                       capture_output=True)
+        _kill_group()
     return out
 
 
@@ -82,8 +107,16 @@ def _kill_group():
 
     Narrow on purpose. `pkill -f` matches the whole command line, and none of these is a
     substring of anything Unity or AppDome runs.
+
+    "readsnap" IS ON THIS LIST, and it was missing. It is the one probe the shot
+    pipeline launches in the BACKGROUND -- it holds an open /proc/<pid>/mem fd for the
+    whole sampling window -- and this function's entire purpose is "leave NOTHING
+    running". A name in this list must be a name that exists on the device: the first
+    version of this function listed `hooks_rdmulti`, which appears nowhere on the
+    device, so it killed nothing and the leak survived every call.
     """
-    for name in ("rdmulti", "rdwatch", "tidscan", "rdbt",
+    for name in ("rdmulti", "rdwatch", "rdwatchd", "tidscan", "rdbt", "readsnap",
+                 "rdsample", "shotwatch", "btshape",
                  "ptrace_onleave", "onleave2", "pt_spin", "pt_target", "pt_fpsimd"):
         subprocess.run(["adb", "-s", DEV, "shell", f"pkill -9 -f {name} 2>/dev/null"],
                        capture_output=True)

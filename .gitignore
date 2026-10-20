@@ -59,3 +59,13 @@ zygisk-module-sample/
 pt_call
 pt_target_call
 pt_tolerate
+
+# The test fixtures and the ptrace call tools: the SOURCES are tracked, the
+# binaries are not. Same rule as the other probes -- a build product in the index is a
+# file whose contents are derived from a tracked source.
+btgated_arm64
+btshape_arm64
+btvia_arm64
+pt_call
+pt_target_call
+pt_tolerate

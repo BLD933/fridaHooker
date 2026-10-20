@@ -483,6 +483,26 @@ static void bind_chase_slots(uint64_t mask)
 		g_chase[i].slot = slot_of(mask, g_chase[i].reg);
 }
 
+/* How many bytes a chased field of this type occupies.
+ *
+ * ONE function, used by BOTH levels of a chase.  The two levels each had their own
+ * width expression, and they disagreed: the first level knew a u8 is one byte, and
+ * the second level thought everything that is not a double or a u64 is four bytes
+ * wide.  So a u8 chased through a pointer came back with three bytes of whatever
+ * followed it in the struct, and the value was not the field at all.
+ *
+ * The two levels print DIFFERENT SHAPES -- the first prints the decoded number with
+ * its type, the second prints the raw bytes -- so a difference in the output cannot
+ * show you that the width differed.  That is what made it worth folding into one
+ * function: the output no longer has to be trusted to agree with itself.
+ */
+static int chase_width(int type)
+{
+	if (type == T_F64 || type == T_U64) return 8;
+	if (type == T_F32 || type == T_U32) return 4;
+	return 1;
+}
+
 /* Read and print one spec's fields. Returns bytes read, so the caller can enforce the
  * per-trap cap rather than trusting the spec to be small. */
 static int do_chase_spec(int memfd, const struct chasedef *c, uint64_t got[])
@@ -525,8 +545,7 @@ static int do_chase_spec(int memfd, const struct chasedef *c, uint64_t got[])
 
 	for (i = 0; i < c->nfields; i++) {
 		uint64_t off = c->f[i].off, raw = 0;
-		int width = (c->f[i].type == T_F64 || c->f[i].type == T_U64) ? 8 :
-			    (c->f[i].type == T_F32 || c->f[i].type == T_U32) ? 4 : 1;
+		int width = chase_width(c->f[i].type);
 
 		if (spent + width > MAXBYTES) {
 			printf("\n    (stopped: would exceed the %d byte per-trap cap)",
@@ -575,8 +594,23 @@ static int do_chase_spec(int memfd, const struct chasedef *c, uint64_t got[])
 			printf("\n    via +%#x -> %#lx", c->via_off, (unsigned long)p);
 			for (i = 0; i < c->nfields; i++) {
 				uint64_t off = c->f[i].off, raw = 0;
-				int width = (c->f[i].type == T_F64 ||
-					     c->f[i].type == T_U64) ? 8 : 4;
+				/* THE SAME WIDTH EXPRESSION AS THE FIRST LEVEL.
+				 *
+				 * This one said "(f64 || u64) ? 8 : 4", while the first level
+				 * said "(f64 || u64) ? 8 : (f32 || u32) ? 4 : 1".  So a u8 was
+				 * read as ONE byte at the first level and as FOUR at the
+				 * second, and the value at the second level carried three
+				 * bytes of whatever followed it in the struct:
+				 *
+				 *     the field is the single byte 0xc8
+				 *     the via level printed 0xccbbaa00
+				 *
+				 * A u8 through a pointer was therefore not a wrong value --
+				 * it was a value from somewhere else entirely, and the
+				 * difference between the two levels is invisible in the
+				 * output.  ONE width function, used by both levels, so
+				 * they cannot drift apart again. */
+				int width = chase_width(c->f[i].type);
 				if (spent + width > MAXBYTES) break;
 				if (pread(memfd, &raw, (size_t)width,
 					  (off_t)(p + off)) != width) continue;
