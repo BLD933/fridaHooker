@@ -173,18 +173,30 @@ tid in, the way `sample_traj.py` already does.
 
 ---
 
-## 9. OPEN — `clear()` skips the cue unconditionally, on both legs
+## 9. FIXED — the cue was skipped on the OBJECT leg too, so cut shots reported clear
 
-**File:** `aim_predict.py`, `line_clear()`.
+**File:** `aim_predict.py`. **Commit:** `b4eb7ea`.
 
-`if bid == 0: continue` skips the cue ball whether the segment starts at the cue or not.
-So the cue never blocks the **object** leg. For a cut shot where the cue is in the way of
-the object ball's line to the pocket, the scan reports the shot as clear.
+`line_clear` skipped the cue ball unconditionally, so the cue never blocked the object
+ball's line to the pocket. With the cue placed on that line, the shot came out **CLEAR in
+199,017 of 199,017 cases** — every one.
 
-**Quantified impact: unknown.** It needs a table where the cue sits between an object ball
-and a pocket, which the device-free geometry can enumerate but which I have not measured
-on a real rack. The fix is to skip the cue only when it is the segment's own start point,
-and it needs the measurement before it is changed.
+The clone ask caught it (the shot did not pot), so **no wrong shot was fired**. The cost was
+an ask burned per false candidate and a table that looked blocked when it was not.
+
+### A note on how this was fixed, because the first fix was wrong
+
+The first attempt added a `skip_cue` parameter and passed `skip_cue=False` at the object
+leg's call site. The test called `line_clear` directly, so it could not see the call site
+at all — **and the test passed while the bug was still there.**
+
+The fix now decides from the geometry inside `line_clear`: the cue is the segment's own
+start point, and only then is it skipped. One function, one behaviour, and the test calls
+the same function the scan calls. The test was proven to fail when the unconditional skip
+is put back.
+
+**The general lesson, which this project has now paid for three times: a test that does
+not exercise the same code path as the production caller cannot see a call-site defect.**
 
 ---
 
