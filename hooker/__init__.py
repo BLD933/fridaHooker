@@ -57,21 +57,38 @@ finding and a non-finding four times in this project.
     true here first, and Interceptor's per-call shape was only exercised here.
 
   DEVICE-VERIFIED against the live game (com.miniclip.eightballpool, 374 threads)
-    HotRegionHunter, HotRegion, SymbolResolver.
+    HotRegionHunter, HotRegion, SymbolResolver, Call, CallError.
     profile/profile_variant/profile_thread/report_vaddr/callers_of all ran against
     pid 18921 with the libc control firing 178830-196303 traps per run. The hunter's
     hunt() found the 66MB engine mapping at 5676 samples and verified it by trap;
     SymbolResolver dumped the image and disassembled the hot window to valid ARM64.
+    Call called arbitrary functions on the live game's physics thread (MCRenderer):
+    a constant-returning leaf gave its exact constant and an `add x0,x0,#0x1b8` leaf
+    gave 448 from an argument of 8, with the game alive and no crash afterwards. The
+    argument registers, the park gadget, the FP save/restore and the return value are
+    all exercised there; the raw primitive behind it is proven against known answers in
+    call_check.sh (5/5, including a bit-exact 64-double result).
 
   HOST-UNIT-TESTED ONLY -- never run against a phone
     SymbolTable, ModuleMap, RegionMap, mask_for, Violation, KpmError, capture_live,
-    replay, replay_multi, save_capture, load_capture, Resolver, LibSymbols, resolver,
+    replay, replay_multi, save_capture, load_capture, save_recording, Resolver,
+    LibSymbols, resolver,
     ParseError, MemoryReadError, ResolveError.
     The last four DID read a real mapped libc off the device (4168 symbols from the
     game's own symtab), but only the lookup path -- no hook was ever built from a symbol
     they resolved. RegionMap and ModuleMap classification edges are fixtures.
     The two error types are pure host-side control flow, and their entire job is what
     they REFUSE -- so they stay host-tested until parser_device_check.py runs on hardware.
+
+  DEVICE-VERIFIED, and also HOST-VERIFIED by EXECUTION
+    SoFile, SoError.
+    The .so loader's parser and relocator. On the host, proven by executing a relocated
+    library in Unicorn (tests/test_so.py, 21 tests, including a mutation test proving the
+    relocations are load-bearing). On the device: a compiled .so was loaded into the live
+    game and its functions called -- add3(1,2,3) = 6, dmul(2.5,4.0) = 10.0, and
+    say(21) = 42, which means the call went through the GOT to the REAL libc puts.
+    free() released the page and the game survived. Three bugs were found by running it
+    and are recorded in LOAD-SO.md.
 
   NOT VERIFIED AT ANY TIER
     Reading FP/SIMD registers through the KPM. `struct pt_regs` has no d0/s0, so the
@@ -96,7 +113,7 @@ from .memory import Memory, MemoryReadError
 from . import profile
 from .method import Method, Observation, Violation
 from .parse import ParseError
-from .recorder import capture_live, replay, replay_multi
+from .recorder import capture_live, replay, replay_multi, save as save_recording
 from .watch import Watch, WatchResult, mask_for, POOL_SIZE
 from .symbols import SymbolTable
 from .modules import ModuleMap
@@ -106,15 +123,17 @@ from .resolver import Resolver, LibSymbols, resolver
 from .kpm import Kpm, KpmError
 from .intercept import Interceptor, Invocation
 from .ptraceleave import PtraceLeave, PtraceLeaveError
+from .call import Call, CallError
+from .so import SoFile, SoError
 
 __all__ = [
     "Hook", "Device", "Memory", "Watch", "WatchResult", "Gate", "mask_for",
     "Method", "Observation", "Violation", "POOL_SIZE", "StaleAddressError",
-    "capture_live", "replay", "replay_multi",
+    "capture_live", "replay", "replay_multi", "save_recording",
     "SymbolTable", "ModuleMap", "RegionMap", "save_capture", "load_capture",
     "Resolver", "LibSymbols", "resolver",
     "Kpm", "KpmError", "Interceptor", "Invocation",
-    "PtraceLeave", "PtraceLeaveError",
+    "PtraceLeave", "PtraceLeaveError", "Call", "CallError", "SoFile", "SoError",
     "HotRegion", "HotRegionHunter", "SymbolResolver", "ResolveError",
     "ParseError", "MemoryReadError",
 ]

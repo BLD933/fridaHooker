@@ -5894,3 +5894,191 @@ def test_write_mem_rejects_a_dict_before_writing_anything():
     except TypeError:
         pass
     assert d._fake.cmds == [], "nothing may be written before the type is checked"
+
+
+# ===========================================================================
+# Call -- the NativeFunction wrapper
+#
+# These test the REFUSALS, not the calling. The device half is proven against known
+# answers in call_check.sh (5/5) and live against the game; what a host suite can
+# check is that this wrapper never invents a result when it could not make the call.
+# ===========================================================================
+
+class _CallDevice(FakeDevice):
+    """A fake whose /proc/pid/maps is a supplied string and whose reads come from mem."""
+
+    def __init__(self, maps=""):
+        super().__init__()
+        self._maps = maps
+        self.pushes = []
+
+    def sh(self, cmd, timeout=60):
+        self.commands.append(cmd)
+        if "maps" in cmd:
+            return self._maps
+        return self.sh_out
+
+
+def _call_dev(maps=""):
+    from hooker.call import Call
+    d = _CallDevice(maps)
+    c = Call(d, pid=1234, tid=5678)
+    # Bypass the push: the binary is built by make, and a host test must not depend on
+    # an artifact being present, let alone push it to a phone.
+    c._pushed = True
+    return c, d
+
+
+def test_call_refuses_without_a_gadget():
+    """No gadget means no x30 target, which means a jump into unmapped memory.
+
+    The refusal is the feature: a default of 0 would jump to address zero in the target
+    and fault it, which is indistinguishable from the target being broken.
+    """
+    from hooker.call import CallError
+    c, _ = _call_dev()
+    try:
+        c.call(0x1000, [1])
+        assert False, "a call with no gadget must be refused"
+    except CallError as e:
+        assert "gadget" in str(e).lower()
+
+
+def test_call_refuses_more_than_eight_arguments():
+    """x0..x7 is the whole argument window -- a 9th has nowhere to go.
+
+    Silently ignoring it would return a correct-looking result for the wrong question,
+    which is the failure mode this package keeps having to correct.
+    """
+    from hooker.call import CallError
+    c, _ = _call_dev()
+    c.gadget = 0x2000
+    try:
+        c.call(0x1000, list(range(9)))
+        assert False, "9 arguments must be refused"
+    except CallError as e:
+        assert "8" in str(e)
+
+
+def test_gadget_scan_ignores_an_unaligned_match():
+    """The alignment check is the whole point of the scan.
+
+    A `b .` word found at an offset that is not a multiple of 4 is a byte pattern inside
+    some other instruction. Jumping there executes garbage. Measured on a real engine
+    dump: 6982 word matches, 4 of them instructions.
+    """
+    import struct
+    from hooker.call import B_ALIGNED
+    # An unaligned decoy at +3, a real one at +8. Both are the same four bytes; only the
+    # second is at an address a multiple of 4.
+    blob = b"\x00" * 3 + struct.pack("<I", B_ALIGNED) + b"\x00" + struct.pack("<I", B_ALIGNED)
+    # Padded to the full 4KB the scanner asks for, and seeded byte-per-key the way
+    # FakeDevice models memory: it returns None for a span reaching past anything written
+    # (as /proc/<pid>/mem does for unmapped memory), so a short blob would be a FAILED read
+    # and the scan would report "nothing found" -- passing for the wrong reason.
+    blob = blob.ljust(0x1000, b"\x00")
+    maps = "1000-2000 r-xp 00000000 00:00 0                          /fake\n"
+    c, d = _call_dev(maps)
+    d.mem.setdefault("1234", {}).update({0x1000 + i: b for i, b in enumerate(blob)})
+    g = c.gadget_in()
+    assert g % 4 == 0, f"gadget {g:#x} is not 4-byte aligned"
+    assert g == 0x1008, "should skip the unaligned decoy and take the aligned one"
+    assert c.gadget == g
+
+
+def test_gadget_scan_refuses_when_no_mapping_is_executable():
+    """A maps read with no r-x line is not "no gadget" -- it is nothing to scan.
+
+    Distinguished because the responses differ: an unreadable maps means the process is
+    gone, and scanning harder cannot help.
+    """
+    from hooker.call import CallError
+    c, _ = _call_dev("1000-2000 rw-p 00000000 00:00 0 /fake\n")
+    try:
+        c.gadget_in()
+        assert False, "no executable mapping must be refused"
+    except CallError as e:
+        assert "executable" in str(e)
+
+
+def test_gadget_scan_refuses_and_says_which_mappings_it_skipped():
+    """A skip that is not reported reads as "there is no gadget".
+
+    On a real game the executable set is ~400MB of apk, odex and system libraries; the
+    size limit is what keeps the scan from taking minutes, so a run that skipped
+    everything must say so rather than reporting an absence it did not establish.
+    """
+    from hooker.call import CallError
+    # 200MB mapping, over the default 80MB limit.
+    lo, hi = 0x1000, 0x1000 + 200 * 1024 * 1024
+    c, _ = _call_dev(f"{lo:x}-{hi:x} r-xp 00000000 00:00 0 /big\n")
+    try:
+        c.gadget_in()
+        assert False, "must refuse"
+    except CallError as e:
+        assert "Skipped" in str(e) and "big" in str(e)
+
+
+def test_call_raises_rather_than_returning_a_plausible_result():
+    """A probe that did not report a return value has no result -- not result 0.
+
+    This is the package's rule 3 applied to the newest route: a failed read is not a
+    measurement of zero. Returning 0 here would be read as "the function returned 0".
+    """
+    from hooker.call import CallError
+    c, d = _call_dev()
+    c.gadget = 0x2000
+    d.sh_out = "pt_call pid=1 ...\nRESULT: did not reach the gadget\n"
+    try:
+        c.call(0x1000)
+        assert False, "a call that did not land must raise"
+    except CallError as e:
+        assert "did not reach the gadget" in str(e), "the probe's own report must survive"
+
+
+def test_call_parses_the_return_register():
+    c, d = _call_dev()
+    c.gadget = 0x2000
+    d.sh_out = ("pt_call pid=1 func=0x1000\n"
+                "  LANDED at the gadget after 1 polls (0.00s)\n"
+                "  RETURN  x0=0x1c0  (448 signed)\n"
+                "RESULT: CALL COMPLETE\n")
+    assert c.call(0x1000, [8]) == 448
+
+
+def test_call_returns_the_float_when_asked():
+    """d0 is a different register from x0, and asking for one must not give the other.
+
+    x0 after `fmul(2.5,4.0)` holds whatever the callee left there (2 in the real run --
+    the AAPCS-independent return of some helper), so reading x0 as the answer would be a
+    confidently wrong number rather than an obvious failure.
+    """
+    c, d = _call_dev()
+    c.gadget = 0x2000
+    d.sh_out = ("  RETURN  x0=0x2  (2 signed)\n"
+                "  RETURN  d0=10\n"
+                "RESULT: CALL COMPLETE\n")
+    got = c.call(0x1000, [2.5, 4.0], fp=True)
+    assert got == 10.0 and isinstance(got, float), f"got {got!r}"
+
+
+def test_call_asks_for_a_float_that_the_probe_never_reported():
+    """A float result that was not reported must raise, not fall back to x0."""
+    from hooker.call import CallError
+    c, d = _call_dev()
+    c.gadget = 0x2000
+    d.sh_out = "  RETURN  x0=0x2  (2 signed)\nRESULT: CALL COMPLETE\n"
+    try:
+        c.call(0x1000, [1.0], fp=True)
+        assert False, "a missing d0 must raise"
+    except CallError as e:
+        assert "d0" in str(e)
+
+
+def test_the_two_new_exports_are_importable_from_the_package():
+    """Integration, asserted rather than assumed: the wrapper is only in the tool if
+    `from hooker import Call` works."""
+    import hooker
+    assert callable(hooker.Call)
+    assert issubclass(hooker.CallError, Exception)
+    assert "Call" in hooker.__all__ and "CallError" in hooker.__all__
