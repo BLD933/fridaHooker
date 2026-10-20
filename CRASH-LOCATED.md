@@ -49,13 +49,13 @@ Two corrections fell out of this:
 ```
 0x3dba2bc  cbz  x0, 0x3dba300     ; param_1 == NULL -> return the stub
 0x3dba2c0  stp  x29,x30,[sp,#-0x20]!
-...
+0x3dba2c4  stp  x20,x19,[sp,#0x10]   ; save the CALLER's x20
 0x3dba2cc  ldr  x20,[x0]          ; x20 = *(param_1)   <- the inner object's vtable
 0x3dba2d0  mov  x19,x1
 0x3dba2d4  cbz  x20, 0x3dba2ec    ; vtable == NULL -> FALL THROUGH
 0x3dba2e8  bl   0x3db9524
 0x3dba2ec  mov  x0,x20            ; x0 = the vtable, i.e. NULL
-0x3dba2f4  ldp  x20,x19,[sp,#0x10]
+0x3dba2f4  ldp  x20,x19,[sp,#0x10]   ; RESTORE the caller's x20
 0x3dba2f8  ldp  x29,x30,[sp],#0x20
 0x3dba2fc  b    0x3dba338         ; TAIL CALL the cache with x0 = NULL
 ```
@@ -71,6 +71,21 @@ and the cache dereferences its first argument immediately:
 at — not "param_1 is NULL" and not "param_1 + 0x40 is bad". The `cbz` branch is the faulting
 path: it is the code that says "there is no vtable", and it then calls a function that
 requires one.
+
+Because the resolver restores `x20` from the stack before the tail call, the `x20` in the
+tombstone is **the caller's `x20`, not the vtable**. In frame #01 that is the inner object
+itself, and it is passed on as `x0` to the method that was resolved. So the fault address
+`0x40` is `inner_object + 0x40`, and the tombstone's own memory dump at `x20` shows the
+vtable word — the first word of the inner object — is zero:
+
+```
+memory near x20 ([anon:libc_malloc]):
+    000000754a588300 00000000ffffffff 0000000000000000   <- the word AT x20 is NULL
+    000000754a588310 c4ceb9fe1a85ec53 0000007546593200
+```
+
+`0x00000000ffffffff` immediately before the vtable slot is the shape of a chunk that has been
+freed and recycled.
 
 ## What `param_1` is
 
@@ -107,25 +122,27 @@ The tombstone proves it was reached through the clone:
 | the word at `0x754a588308` | `0x0000000000000000` | **the vtable — NULL** |
 
 `0x754a588308` is also the value at `+0x18` of **the real cue** in the rack snapshot taken
-1.5 s earlier (`/tmp/aim_wpchbgwj/tm_2306_1/0.bin`, the `procread` of the pristine rack).
-The clone carried it over verbatim, and the engine had zeroed the vtable of that shared
-object in the meantime.
+before the shot (`/tmp/aim_wpchbgwj/tm_2306_1/0.bin`, the `procread` of the pristine rack,
+whose slot 0 is at (-63.5, 0) with velocity 0 and state 1 — the cue, at rest, before the
+fire). The clone carried it over verbatim, and the engine had zeroed the vtable of that
+shared object in the meantime.
 
 The cue clone was at position **(50.37, 23.83)** at the fault, having started at (-63.5, 0):
 it was in flight, and the physics step called its method, and the method hit the null vtable.
 
-**So: the engine mutated the shared inner object (zeroing its vtable) while it was
-integrating the CLONE, and the clone's next call through that object faulted. The same
-object belongs to the real cue, so the real cue was corrupted too.**
+**So: the engine freed and recycled the shared inner object while it was integrating the
+CLONE, and the clone's next call through that object faulted. The same object belongs to the
+real cue, so the real cue was corrupted too.**
 
 ## What is not yet established
 
-* **Which engine action zeroes the vtable.** A ball being potted, a ball being removed from
-  play, a table reset — the run had four balls already potted (`state 4`) and the cue was
-  mid-flight, but the exact call that zeroes it was not isolated. `FUN_03dba338`'s sibling
-  `FUN_03dba494` and the 666 callers of it are the obvious place to look.
+* **Which engine action frees the inner object.** The vtable word is zero and the word
+  before it is `0x00000000ffffffff` — the shape of a freed and recycled chunk — so
+  something released it. The run had four balls already potted (`state 4`) and the cue was
+  mid-flight, but the exact call was not isolated. `FUN_03dba494` (the sibling that calls the
+  cache directly, 666 callers) and the teardown path are where to look.
 * **Whether the real cue survived.** The process died at the fault, so the question is moot
-  for this run, but a table where the real cue's inner object was zeroed and the clone was
+  for this run, but a table where the real cue's inner object was freed and the clone was
   not used would show it.
 * **Whether a clone can be made safe** by giving each clone its own inner object rather than
   the real ball's. That is the obvious fix and it is not free: the inner object is an engine
