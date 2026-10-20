@@ -343,6 +343,65 @@ read 16 slots.
 
 ---
 
+## 15. TWO implementations of "the engine base", with different acceptance criteria
+
+**Files:** `hooker/device.py` (`_pick_engine`, line 392), `predict_shot.py`
+(`engine_base`, line 250). **Severity: medium.**
+
+The careful one, in `Device`:
+
+```python
+exact = [c for c in cands if c[3] == "r-xp" and "deleted" in c[2]]
+if exact:
+    pool = exact
+else:
+    raise RuntimeError("no r-xp (deleted) mapping over ... MB in pid ...")
+```
+
+The one the shot pipeline uses, in `predict_shot`:
+
+```python
+def engine_base(pid):
+    maps = sh(f"cat /proc/{pid}/maps | grep -i VHx1KJM | head -1")
+    return int(maps.split("-")[0], 16)
+```
+
+They differ in what they accept:
+
+| | `Device._pick_engine` | `predict_shot.engine_base` |
+|---|---|---|
+| selection | by **shape**: `r-xp` AND `(deleted)`, largest, name only as a tiebreaker | by **name**: `grep -i VHx1KJM`, first line |
+| if not found | raises, listing what WAS there | `ValueError: invalid literal for int() with base 16: ''` |
+| wrong-base defence | refuses to guess | takes whatever the first line says |
+
+**Both are correct on this build today**, for reasons neither states:
+
+* `predict_shot.engine_base` is safe against the decoys because they have a different
+  **name**, and because `/proc/<pid>/maps` is sorted by address and the engine's `r-xp`
+  mapping is the **lowest** of the file's five. `head -1` therefore gets the right one —
+  but by two properties of this build and this kernel, neither of which is written down.
+* `Device._pick_engine` requires `(deleted)`, so on a build where the engine is NOT
+  deleted it raises while `predict_shot.engine_base` succeeds.
+
+**The risk:** the live pipeline mixes them.
+
+* `sample_traj.py` line 400: `base = hook.base` → `Device._pick_engine` (strict)
+* `aim_predict.py` line 128: `base = P.engine_base(pid)` → the grep (permissive)
+* `fire_real.py` line 46: `base = P.engine_base(pid)` → the grep (permissive)
+
+`aim_predict` computes the ghost point and the direction, and `sample_traj` finds the
+step and the ball array — **from two different bases.** They agree today because both
+find the same mapping. On a build where they disagree, `aim_predict` aims at a ghost
+computed from one base and `sample_traj` probes addresses derived from another, and the
+clone ask answers about a table that is not the one being aimed at.
+
+**The fix:** one implementation, called by both. `predict_shot.engine_base` should
+delegate to `Device._pick_engine`, and `sample_traj` should use the same one. A wrong
+base here makes *every* address in the project wrong — which is the single most
+expensive error class in its history, and the reason `STATIC-CROSSCHECK.md` exists.
+
+---
+
 ## What was NOT found
 
 * `hooker/parse.py`, `hooker/watch.py`'s result model, `hooker/gate.py`'s `is_held()` and
