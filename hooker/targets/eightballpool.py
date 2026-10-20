@@ -10,6 +10,8 @@ A PoolPredictor-style aiming layer, if one is ever built, belongs beside this.
     with PhysicsGate(hook) as g:
         g.cue()          # the leftmost ball on the table
 """
+import sys
+
 import predict_shot as P
 
 from ..gate import Gate
@@ -153,14 +155,24 @@ class PhysicsGate(Gate):
         # The flip side, and the reason the flag byte goes back LAST: restoring it while
         # a holder is still alive just gets overwritten by the next write.
         self.hook.device.stop_holdbyte()
+        # The restore is NOT allowed to fail silently here. It used to be wrapped in
+        # `except Exception: pass`, so a restore that wrote nothing -- because the
+        # engine had already recycled the ball's memory -- left the target holding
+        # whatever the experiment put there, and the caller was never told. The count
+        # from restore() is now honest, so it can be compared against what was saved.
+        restored = 0
         try:
             if self._gold:
-                self.hook.memory.restore(self._gold)
+                restored = self.hook.memory.restore(self._gold)
+                if restored != len(self._gold):
+                    print(f"[hooker] WARNING: only {restored} of {len(self._gold)} "
+                          f"ball structs were restored -- the others were not written "
+                          f"back. The table may be corrupt.", file=sys.stderr)
             if self._dt is not None:
                 self.hook.memory.device.write_mem(
                     self.hook.pid, self.addr + 8, self._dt)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[hooker] WARNING: the restore failed: {e}", file=sys.stderr)
         Gate.__exit__(self, *exc)
 
     def verify_restored(self) -> tuple:

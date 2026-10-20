@@ -5848,7 +5848,10 @@ class _ChunkDevice:
         if n > 4096:                      # the C loop stops here, silently
             n = 4096
         self.mem[addr - self.base:addr - self.base + n] = bytes.fromhex(hexs[:n * 2])
-        return ""
+        # procwrite prints "wrote N bytes in M range(s)" on STDOUT when it worked,
+        # and reports a failure on stderr with a non-zero exit. write_mem checks that
+        # line, so the fake has to produce it -- an empty return is now a FAILED write.
+        return "wrote %d bytes in 1 range(s)" % n
 
 
 def _chunk_dev():

@@ -59,6 +59,10 @@ class Memory:
         self.pid = None
         self.min_pos = min_pos
         self.max_pos = max_pos
+        # False until a bind() actually MEASURED the range from /proc/<pid>/maps.
+        # The default range is a guess, and a guess that looks like a measurement is
+        # how a sixteen-ball rack came back empty.
+        self.range_is_measured = False
 
     def bind(self, pid) -> "Memory":
         """Bind to a target process, so calls need no pid argument.
@@ -74,6 +78,12 @@ class Memory:
         which is wide enough for any heap and narrow enough to still reject a clearly
         bogus value (a small integer, an unmapped address). If the maps cannot be read the
         previous range is kept, so this never makes things worse than not trying.
+
+        BUT "KEPT" IS NOT THE SAME AS "MEASURED", AND THE CALLER CANNOT TELL. The
+        hardcoded default range is the one that made `read_pointer_array` return ZERO
+        elements from a sixteen-ball rack whose heap sat outside it -- and the default
+        looks exactly like a measured range that happens to be wide. So the range now
+        records whether it was measured, and `range_is_measured` says so.
         """
         self.pid = str(pid)
         lo = hi = None
@@ -90,6 +100,11 @@ class Memory:
             lo = hi = None
         if lo is not None and hi is not None:
             self.min_pos, self.max_pos = lo, hi
+            self.range_is_measured = True
+        else:
+            # Not measured. Keep the previous range -- it may be a good one from an
+            # earlier bind -- but say that it is not the one we just took.
+            self.range_is_measured = False
         return self
 
     def _pid(self, pid):
@@ -400,7 +415,20 @@ class Memory:
 
     def restore(self, gold: dict, pid=None) -> int:
         """Write saved bytes back. Never raises -- cleanup that can fail is cleanup that
-        will. Returns how many were restored."""
+        will. Returns how many were restored.
+
+        THE COUNT IS THE HONEST ONE. `Device.write_mem` raises when the device-side
+        write does not confirm itself, so the count is of writes that actually landed.
+        It used to count every attempt, because a failed write raised nothing: procwrite
+        reports its failure on stderr and exits non-zero, and the exit status was
+        discarded. So `restore()` could return 16 for a table where no bytes went back
+        -- and a caller that trusts the count believes the world is back to normal when
+        it is not.
+
+        A failed restore is not a rare thing: it is what happens when the ball's memory
+        has already been recycled by the engine, which is exactly the case this whole
+        mechanism exists to avoid.
+        """
         n = 0
         for a, blob in gold.items():
             try:

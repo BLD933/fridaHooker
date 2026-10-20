@@ -241,7 +241,16 @@ class Device:
         CHUNK = 4096
         for off in range(0, len(raw), CHUNK):
             piece = raw[off:off + CHUNK]
-            self.sh(f"/data/local/tmp/procwrite {pid} {addr + off:x} {piece.hex()}")
+            out = self.sh(f"/data/local/tmp/procwrite {pid} {addr + off:x} {piece.hex()}")
+            # procwrite reports a failure on STDERR and exits non-zero; it prints
+            # "wrote N bytes in M range(s)" on stdout only when it worked. So an
+            # empty stdout is a write that did NOT happen, and a caller that counts
+            # it as done is counting a lie -- which is what made a failed
+            # whole-rack restore invisible.
+            if not out.startswith("wrote "):
+                raise RuntimeError(
+                    f"procwrite did not confirm the write at {addr + off:#x}: "
+                    f"{out!r}. The bytes are NOT in the target.")
 
     # ---------------------------------------------------------------- layout
 

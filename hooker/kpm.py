@@ -307,7 +307,7 @@ class Kpm:
 
     @staticmethod
     def _val(value: int) -> str:
-        """A value in the form the module's parser will not truncate.
+        """A value in the form the module's parser will not truncate or misread.
 
         THE MODULE CLAMPS DECIMAL AT 18 DIGITS. k_parse_num (kfrida.c:201) counts
         digits and stops at 18; the hex branch has no such clamp. So a 64-bit value
@@ -316,8 +316,16 @@ class Kpm:
         intact and the top 34 gone. A write that returns "OK" and puts the wrong
         number in the register is worse than one that fails, so the wire format is
         hex everywhere, always.
+
+        A NEGATIVE value is masked to 64 bits and sent unsigned, because the module's
+        hex parser (k_strtoull_hex) has no sign handling: it breaks on the '-' and
+        returns 0. `f"{-1:#x}"` is '-0x1', so `write_ret(addr, -1)` used to put 0 in
+        the register and answer "OK: spoof return value set". The register holds the
+        bit pattern, so the two's-complement form is what the caller meant.
         """
-        return f"{value:#x}" if isinstance(value, int) else str(value)
+        if isinstance(value, int):
+            return f"{value & 0xFFFFFFFFFFFFFFFF:#x}"
+        return str(value)
 
     def write_ret(self, addr: int, value: int) -> str:
         """Overwrite x0 when the function at `addr` RETURNS. This is onLeave.

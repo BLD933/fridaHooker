@@ -128,8 +128,16 @@ class Struct:
         Sorted by offset so the device reads them in address order -- which also means the
         output order matches the struct, and a field that moved shows up as a reordering
         rather than as a silently shifted decode.
+
+        THE TYPES ARE THE DEVICE'S, NOT THE STRUCT'S. The device's chase parser knows
+        exactly five type names -- u8, u32, u64, f32, f64 -- and `parse_chase` ABANDONS
+        THE WHOLE SPEC on anything else. So a signed field has to be rendered as its
+        unsigned counterpart here, which is what `_device_type` does. Rendering the raw
+        type put "i32" in the spec for the ball's state and ball_index, and the device
+        threw away the entire chase -- not just those two fields -- so nothing was read
+        at all.
         """
-        return ",".join(f"{f.off:#x}={f.type}"
+        return ",".join(f"{f.off:#x}={_device_type(f.type)}"
                         for f in sorted(self.fields, key=lambda x: x.off))
 
     def decode(self, buf: bytes, run_validator: bool = True) -> dict:
@@ -175,12 +183,24 @@ def _ball_validator(got: dict) -> str or None:
     # and this field is the ONLY thing standing between a wrong pointer and a struct
     # that decodes to plausible positions and velocities -- so a loose gate here
     # makes every other field untrustworthy at once.
-    if abs(hw - 136.0) > 0.05:
+    #
+    # THE COMPARISON IS `not (x <= tol)`, NOT `x > tol`. A NaN halfwidth is exactly the
+    # case where the pointer is wrong, and `abs(nan - 136.0) > 0.05` is False -- so the
+    # NaN passed the one gate this validator has, and every other field of a struct
+    # that was not a ball became untrustworthy at once. `not (nan <= 0.05)` is True, so
+    # a NaN is rejected.
+    if not (abs(hw - 136.0) <= 0.05):
         return (f"halfwidth reads {hw!r}, not ~136.0 -- this is not a ball struct. "
                 f"The pointer is wrong, or the layout does not match this build.")
     st = got.get("state")
-    if st is not None and st not in (1, 4):
-        return f"state reads {st}, not 1 (on table) or 4 (parked) -- wrong struct or build"
+    # 1 = resting on the table, 2 = MOVING, 4 = parked (potted). 2 is a real state of
+    # a real ball -- LIVE-PHYSICS.md: "state == 2 means moving, state == 1 resting -- the
+    # integrator branches on both" -- and a ball caught in flight is the one worth
+    # catching. Rejecting it reported "wrong struct or build", which sent the reader
+    # looking for an offset mismatch instead of at the state value they were reading.
+    if st is not None and st not in (1, 2, 4):
+        return (f"state reads {st}, not 1 (resting), 2 (moving) or 4 (parked) -- "
+                f"wrong struct or build")
     return None
 
 
