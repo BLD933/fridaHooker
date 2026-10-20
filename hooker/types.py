@@ -225,7 +225,18 @@ BALL = Struct(
         Field(0x30, "f64", "vel_x"),
         Field(0x38, "f64", "vel_y"),
         Field(0x40, "f64", "radius"),       # 3.800
-        Field(0x48, "f64", "spin"),
+        # SPIN IS A 3-VECTOR, not a scalar.  This was declared as ONE f64 at +0x48
+        # and that was WRONG -- the engine's own accessor reads three:
+        #
+        #     spin          impl 0x2c49934   ldur q0,[x0,#0x48]  +  ldr d1,[x0,#0x58]
+        #     setSpin:      impl 0x2c49918   str d0,[x0,#0x48]  #0x50  #0x58
+        #
+        # so the field is +0x48, +0x50, +0x58, and only the first was ever named.
+        # See SELECTORS.md for the getters and the controls that prove them.
+        Field(0x48, "f64", "spin_x"),
+        Field(0x50, "f64", "spin_y"),
+        Field(0x58, "f64", "spin_z"),
+        Field(0x60, "f64", "mass"),
         Field(0x70, "f64", "path_len"),
         Field(0xA4, "i32", "state"),         # 1 on-table, 4 parked -- VALIDATED
         # VERIFIED 2026-10-18, read-only against a live rack. Both halves of the test
