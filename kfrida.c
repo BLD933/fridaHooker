@@ -2374,7 +2374,31 @@ static int (*p_hw_breakpoint_slots)(int type) = 0;
 /* v2.8.0: per-CPU MDSCR_EL1 programming. MDE (bit15) + KDE (bit13)
  * must be set or the CPU never raises monitor debug exceptions:
  * breakpoints "register" but stay silent (proven by bpinfo
- * mdscr=0x1000 on this Samsung 4.19). HDE (bit14) stays 0. */
+ * mdscr=0x1000 on this Samsung 4.19). HDE (bit14) stays 0.
+ *
+ * ---------------------------------------------------------------------------
+ * FORBIDDEN ON THIS DEVICE.  DO NOT ENABLE THIS PATH.
+ *
+ * `msr mdscr_el1, 1` PANICKED THE PHONE on 2026-10-03.  The write below is a
+ * different value (cur | MDE|KDE) rather than 1, and on every online CPU at
+ * every arm -- so whether THAT value is safe on this Samsung 4.19 is UNKNOWN
+ * and untestable without risking the device.
+ *
+ * The prohibition used to live only in four sibling files' comments
+ * (onleave2.c, pt_hwbreak.c, ptrace_onleave.c, hooker/ptraceleave.py) and in a
+ * memory note that pinned it to LINE NUMBERS, which move.  A prohibition that
+ * does not travel with the code is not a prohibition.
+ *
+ * The shot pipeline does not use this module at all -- it is /proc/<pid>/mem
+ * plus ptrace -- so the default path stays OFF and the BRK engine simply
+ * registers silently, which is what it did before v2.8.0.
+ *
+ * If you need this on a device where it is known to be safe, build with
+ * -DKF_ALLOW_MDSCR_PROGRAMMING=1 and say in the commit why.
+ * --------------------------------------------------------------------------- */
+#ifndef KF_ALLOW_MDSCR_PROGRAMMING
+#define KF_ALLOW_MDSCR_PROGRAMMING 0      /* OFF. The default is the safe one. */
+#endif
 #define KF_MDSCR_MDE (1ULL << 15)
 #define KF_MDSCR_KDE (1ULL << 13)
 #define KF_MDSCR_WANT (KF_MDSCR_MDE | KF_MDSCR_KDE)
@@ -2386,8 +2410,10 @@ static unsigned char g_mdscr_touched[KF_MAX_CPUS];
 static void (*p_on_each_cpu)(void (*func)(void *info), void *info, int wait) = 0;
 static uint64_t g_mdscr_saved[KF_MAX_CPUS];
 static int g_mdscr_enabled = 0;
+#if KF_ALLOW_MDSCR_PROGRAMMING
 static void kf_mdscr_enable_all(void);
 static void kf_mdscr_restore_all(void);
+#endif
 
 /* ---- DIAG: read the real debug registers ----
  * Settles the question the whole hw-bp investigation turns on: is the
@@ -2400,6 +2426,7 @@ static void kf_mdscr_restore_all(void);
 #define KF_DBGBVR0 0x1e30
 #define KF_MAX_BP_REGS 8
 
+#if KF_ALLOW_MDSCR_PROGRAMMING
 static void kf_dump_debug_regs(void)
 {
     unsigned long long mdscr = 0, bcr = 0, bvr = 0;
@@ -2438,6 +2465,7 @@ static void kf_dump_debug_regs(void)
     pr_info("[kfrida] armed target vaddr = 0x%llx\n",
             (unsigned long long)(g_perf_bp[0].vaddr));
 }
+#endif /* KF_ALLOW_MDSCR_PROGRAMMING -- see the prohibition above. */
 /* v2.8.2 DIAG: DIE_DEBUG notifier probe. If the kernel routes HW-breakpoint
  * exceptions through notify_die (hw_breakpoint_exceptions_notify exists
  * in kallsyms), our notifier observes the exact delivery path and its
@@ -2696,8 +2724,18 @@ static int perf_arm(uint64_t vaddr, int nargs)
         !p_register_user_hw_bp || !p_unregister_hw_bp)
         return -2;
     /* v2.8.0: without MDE+KDE the CPU never raises the exception and
-     * registration stays silent (bpinfo mdscr=0x1000). Enable first. */
+     * registration stays silent (bpinfo mdscr=0x1000). Enable first.
+     *
+     * FORBIDDEN ON THIS DEVICE -- see the KF_MDSCR_WANT comment above. Writing
+     * MDSCR_EL1 panicked the phone on 2026-10-03, and the value this writes is a
+     * different one that has never been tried. The write is compiled OUT unless
+     * someone builds with -DKF_ALLOW_MDSCR_PROGRAMMING=1 and says why.
+     *
+     * Without it the breakpoint registers but stays silent, which is the
+     * pre-v2.8.0 behaviour and is safe. */
+#if KF_ALLOW_MDSCR_PROGRAMMING
     kf_mdscr_enable_all();
+#endif
     task = p_find_get_task_by_vpid((int)g_target_tgid);
     if (!task || kf_is_err(task))
         return -2;
@@ -2844,7 +2882,10 @@ static int kf_mpidr_cpu(void)
     return cpu;
 }
 
-/* IPI body: runs on each CPU (atomic, no sleep, no kallsyms). */
+/* IPI body: runs on each CPU (atomic, no sleep, no kallsyms).
+ * FORBIDDEN on this device -- see the KF_MDSCR_WANT comment. Compiled out
+ * unless someone opts in explicitly. */
+#if KF_ALLOW_MDSCR_PROGRAMMING
 static void kf_mdscr_ipi_set(void *info)
 {
     uint64_t cur = 0, want;
@@ -2914,10 +2955,20 @@ static void kf_mdscr_restore_all(void)
     g_mdscr_enabled = 0;
     pr_info("[kfrida] MDSCR restored on all CPUs\n");
 }
+#endif /* KF_ALLOW_MDSCR_PROGRAMMING */
 
 /* v2.8.0 DIAG: snapshot physical DBGBVR/BCR on every CPU. Read-only
  * (BCR untouched) — proves whether the perf core actually installed
- * our breakpoint anywhere. */
+ * our breakpoint anywhere.
+ *
+ * FORBIDDEN ON THIS DEVICE.  Reading DBGBCR<n>_EL1 and DBGBVR<n>_EL1 is part of the
+ * same prohibition as writing MDSCR_EL1, which panicked the phone on 2026-10-03. This
+ * is the SECOND independent reader of those registers (the first is
+ * kf_dump_debug_regs), and guarding only one of them left fourteen forbidden reads in
+ * the default build -- which is why audit/verify_msr.py checks the MACHINE CODE rather
+ * than the source. Compiled out with everything else.
+ */
+#if KF_ALLOW_MDSCR_PROGRAMMING
 static uint64_t g_hwb_bvr[KF_MAX_CPUS][6];
 static uint64_t g_hwb_bcr[KF_MAX_CPUS][6];
 #define KF_MRS_BR(n, cpu, arr) do { uint64_t __t = 0; \
@@ -2948,6 +2999,7 @@ static void kf_hwb_ipi_read(void *info)
         KF_MRS_BC(i, cpu, g_hwb_bcr);
     }
 }
+#endif /* KF_ALLOW_MDSCR_PROGRAMMING */
 
 static void perf_clear_all(void)
 {
@@ -3944,8 +3996,12 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
         dbg_hook_remove();
         remove_all_syscall_hooks();
         /* L4: MDSCR was enabled system-wide by the first hook_hw; detach
-         * leaves no users, so restore now (not only at unload). */
+         * leaves no users, so restore now (not only at unload).
+         * Compiled out with the rest of the MDSCR path -- see the
+         * prohibition at KF_MDSCR_WANT. */
+#if KF_ALLOW_MDSCR_PROGRAMMING
         kf_mdscr_restore_all();
+#endif
         if (g_target_mm && p_mmput)
             p_mmput(g_target_mm);
         g_target_mm = 0;
@@ -4524,7 +4580,16 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
         /* EL1-true hardware debug capability readout (EL0 reads of the
          * ID regs may be emulated/sanitized by the kernel, so do it here).
          * ID_AA64DFR0: BRPs = bits[15:12], WRPs = bits[23:20].
-         * MDSCR_EL1: MDE = bit15 (monitor debug exceptions for breakpoints). */
+         * MDSCR_EL1: MDE = bit15 (monitor debug exceptions for breakpoints).
+         *
+         * FORBIDDEN ON THIS DEVICE: this reads MDSCR_EL1 and DBGBCR0_EL1, which is
+         * the same prohibition as writing them (it panicked the phone on
+         * 2026-10-03). ID_AA64DFR0_EL1 is NOT forbidden -- it is a capability
+         * register, not a debug register -- so the capability half of the
+         * readout survives; only the forbidden two are compiled out. Compiled out
+         * with everything else by default.
+         */
+#if KF_ALLOW_MDSCR_PROGRAMMING
         uint64_t dfr0 = 0, mdscr = 0, bcr0 = 0, ttbr0 = 0, ttbr1 = 0;
         char dbuf[32], mbuf[32], cbuf[32], t0buf[32], t1buf[32];
         __asm__ volatile("mrs %0, ID_AA64DFR0_EL1" : "=r"(dfr0));
@@ -4552,8 +4617,30 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
                 (unsigned long long)dfr0, (unsigned long long)mdscr,
                 (unsigned long long)bcr0, (unsigned long long)ttbr0,
                 (unsigned long long)ttbr1);
+#else
+        /* The capability half is NOT forbidden, so it still answers the question
+         * the command exists for: how many hardware breakpoint slots does this
+         * CPU have? ID_AA64DFR0: BRPs = bits[15:12], WRPs = bits[23:20]. */
+        {
+            uint64_t dfr0 = 0;
+            char dbuf[32];
+            __asm__ volatile("mrs %0, ID_AA64DFR0_EL1" : "=r"(dfr0));
+            k_utoa_hex(dfr0, dbuf);
+            k_strncpy(resp, "BPINFO dfr0=", sizeof(resp));
+            k_strncat(resp, dbuf, sizeof(resp));
+            k_strncat(resp, "\n", sizeof(resp));
+            k_strncat(resp, "    (mdscr and bcr0 are omitted: reading MDSCR_EL1 "
+                            "and DBGBCR0_EL1 is forbidden on this device -- it "
+                            "panicked the phone on 2026-10-03)\n", sizeof(resp));
+        }
+#endif /* KF_ALLOW_MDSCR_PROGRAMMING */
     } else if (!k_strcmp(args, "hwb_regs")) {
-        /* Snapshot DBGBVR/BCR on all CPUs (read-only). */
+        /* Snapshot DBGBVR/BCR on all CPUs (read-only).
+         *
+         * FORBIDDEN ON THIS DEVICE: reading DBGBVR<n>_EL1 / DBGBCR<n>_EL1 is part of
+         * the same prohibition as writing MDSCR_EL1 (which panicked the phone on
+         * 2026-10-03). Compiled out with everything else. */
+#if KF_ALLOW_MDSCR_PROGRAMMING
         int i, j;
         if (!p_on_each_cpu) {
             k_strncpy(resp, "ERR: no on_each_cpu\n", sizeof(resp));
@@ -4580,12 +4667,30 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
             }
             k_strncpy(resp, "OK: hwb_regs dumped to dmesg\n", sizeof(resp));
         }
+#else
+        k_strncpy(resp, "ERR: hwb_regs reads DBGBVR/DBGBCR_EL1, which is forbidden on "
+                        "this device (it panicked the phone on 2026-10-03). Rebuild "
+                        "with -DKF_ALLOW_MDSCR_PROGRAMMING=1 if you have a device where "
+                        "that is safe.\n", sizeof(resp));
+#endif /* KF_ALLOW_MDSCR_PROGRAMMING */
     } else if (!k_strncmp(args, "bp_regs", 7)) {
         /* Read MDSCR_EL1 + DBGBCR/DBGBVR to see whether the breakpoint is
          * actually programmed on this CPU. Run on the CPU that has the
-         * game's thread; the result is in dmesg. */
+         * game's thread; the result is in dmesg.
+         *
+         * FORBIDDEN ON THIS DEVICE: reading DBGBCR<n>_EL1 and DBGBVR<n>_EL1 is
+         * part of the same prohibition as writing MDSCR_EL1, which panicked the
+         * phone on 2026-10-03. Compiled OUT unless someone builds with
+         * -DKF_ALLOW_MDSCR_PROGRAMMING=1 and says why. */
+#if KF_ALLOW_MDSCR_PROGRAMMING
         kf_dump_debug_regs();
         k_strncpy(resp, "OK: debug regs dumped (see dmesg)\n", sizeof(resp));
+#else
+        k_strncpy(resp, "ERR: bp_regs reads DBGBCR/DBGBVR/MDSCR_EL1, which is "
+                        "forbidden on this device (it panicked the phone on "
+                        "2026-10-03). Rebuild with -DKF_ALLOW_MDSCR_PROGRAMMING=1 "
+                        "if you have a device where that is safe.\n", sizeof(resp));
+#endif
     } else if (!k_strncmp(args, "selftest", 8)) {
         /* Validate p_probe_kernel_write against a kernel buffer in
          * sleepable CTL context (distinguishes bogus pointer (e.g. weak
@@ -4871,7 +4976,9 @@ static long kfrida_exit(void *__user reserved)
     remove_all_syscall_hooks();
     dbg_hook_remove();
     perf_clear_all();
+#if KF_ALLOW_MDSCR_PROGRAMMING
     kf_mdscr_restore_all();
+#endif
     if (g_target_mm && p_mmput)
         p_mmput(g_target_mm);
     g_target_mm = 0;
