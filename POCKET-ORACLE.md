@@ -831,3 +831,42 @@ The residual to worry about is no longer the physics. It is everything else: whi
 gate route can express, whether the *game logic* (L2) accepts the result, and the per-ball
 identity assignment in the overlay. Those are bookkeeping problems, and they are open. The
 call "what will the engine do with this velocity" is closed.
+
+## A pot, aimed and drawn
+
+`aim_predict.py --target 2 --pocket TL --power 450` on the broken rack:
+
+```
+  ghost (-83.34, -48.94)   direction (-0.9999, 0.0158)  dist 112.22
+  balls that moved: 2/16   target potted: yes
+  ball 2 state: 1 -> 2 -> 4 at t = 1630 ms
+```
+
+The object ball travelled the pocket line into the bottom-left corner and was removed by
+the engine; the cue took the tangent and ran the rail. `/tmp/pot2.png` is that shot.
+
+### Four things that had each been answering wrong
+
+Each of these read as a physics limit and was a bug in the ask, not in the engine:
+
+- **The aim point is not the pocket vertex.** A ball's *centre* cannot reach
+  `(-127, -63.5)`: it meets the touch line at `y = -(63.5 - R)` first and bounces. Ball 2
+  aimed at the vertex was watched crossing that line at `x = -117.4` and coming back off the
+  rail. The aim point is the vertex pulled in one radius per rail.
+- **The shooter position has to travel with the velocity.** `sample_traj` defaults
+  `--shooter` to `(-63.5, 0.0)` and *moves the cue clone there*, so a direction computed
+  from the cue's real spot arrived displaced by the whole gap and the contact never came.
+- **"Potted" was measured on the wrong ball.** `sample_traj` reported the pot for the first
+  non-cue ball in *array order*, not the ball aimed at. Ball 2 fell and the run printed
+  `target potted: no`. There is now `--target`.
+- **A clearance check that cannot say why is not a measurement.** On the packed rack the
+  scan returns zero clear shots and that is correct — every pocket line runs through the
+  rack. `--why` prints the blocker id, which is what separates "this rack is packed" from
+  "the geometry is broken". On the broken rack the same scan returns nine.
+
+### Firing a real break without killing the process
+
+`fire_real.py` writes a velocity into the real cue and restores **nothing** — only the gate
+byte is dropped on release. The whole-rack restore is what ended the process on a fired
+shot, and putting the balls back is the opposite of a break. The table opens and the process
+survives.
