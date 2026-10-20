@@ -11,6 +11,87 @@ Ordered by severity.
 
 ---
 
+## 0. THE FORBIDDEN REGISTER WRITES ARE STILL IN THE KERNEL MODULE
+
+**File:** `kfrida.c`, lines 2389, 2403, 2700, 2886, 4587. **Severity: highest.**
+
+The project has a standing prohibition, recorded in the memory file *"`kf_mdscr_enable_all()`
+(line 2653) and `kf_dump_debug_regs()` (line 2348) are both forbidden"* and in
+`hooker/ptraceleave.py`'s module docstring:
+
+> "NOT USED, on purpose. Nothing here touches MDSCR_EL1, DBGBCR<n>_EL1 or DBGBVR<n>_EL1:
+> `msr mdscr_el1, 1` panicked the phone on 2026-10-03 and kfrida.c's
+> `kf_mdscr_enable_all()` is forbidden."
+
+**Both functions are still in `kfrida.c`, and one of them is on the live path.**
+
+```c
+/* line 2700, inside the perf arm path */
+kf_mdscr_enable_all();
+```
+
+which reaches:
+
+```c
+static void kf_mdscr_ipi_set(void *info)      /* line 2848 */
+{
+    ...
+    __asm__ volatile("mrs %0, MDSCR_EL1" : "=r"(cur));
+    want = cur | KF_MDSCR_WANT;                 /* MDE (bit15) | KDE (bit13) */
+    if (want != cur) {
+        __asm__ volatile("msr MDSCR_EL1, %0" :: "r"(want));
+        __asm__ volatile("isb" ::: "memory");
+    }
+}
+```
+
+So **every `perf_arm` through the KPM writes `MDSCR_EL1` on every online CPU**, via an
+IPI. The comment at line 2698 says why it was added:
+
+> "v2.8.0: without MDE+KDE the CPU never raises the exception and registration stays
+> silent (bpinfo mdscr=0x1000). Enable first."
+
+And `kf_dump_debug_regs()` (line 2403) reads `MDSCR_EL1`, `DBGBCR<n>_EL1` and
+`DBGBVR<n>_EL1` — the second half of the prohibition — and is reachable from the CLI:
+
+```c
+} else if (!k_strncmp(args, "bp_regs", 7)) {
+    kf_dump_debug_regs();
+```
+
+**Why this matters more than any other finding in this audit:**
+
+1. The prohibition exists because `msr mdscr_el1, 1` **panicked the phone** on 2026-10-03.
+   The write here is `mdscr | (MDE|KDE)`, not `mdscr = 1` — a *different* value, on *every*
+   CPU, at *every* arm. Whether that specific value panics on this Samsung 4.19 is
+   **unknown and untestable without risking the device**; the user has said the phone is
+   not to be rebooted or risked.
+2. The prohibition was recorded against a *specific line number* (2653) that no longer
+   matches (the function is at 2886 and the call at 2700). A prohibition pinned to a line
+   number silently stops applying when the file changes — and this file has changed.
+3. `ptraceleave.py`'s docstring says "NOT USED, on purpose" about the register accesses,
+   and that is true **of `ptraceleave.py`**. It is not true of the KPM that lives in the
+   same repository, and the two are loaded by different scripts
+   (`write_reg_verify.py`, `tool_check2.py`).
+
+**What is NOT claimed:** that this has ever panicked the device. The panic was
+`msr mdscr_el1, 1`; this is `msr mdscr_el1, (cur | 0x6000)`. They are different writes.
+The finding is that **the code the prohibition names is still there, still reachable, and
+still on the arming path** — so the protection is a convention in a memory file, not a
+property of the code.
+
+**The fix (a decision, not a patch):** either
+(a) delete `kf_mdscr_enable_all()`, `kf_mdscr_restore_all()`, `kf_mdscr_ipi_set()`,
+`kf_mdscr_ipi_restore()`, `kf_dump_debug_regs()` and the `bp_regs` CLI branch, and let the
+BRK path fail silently rather than touch an MSR that panicked the device once; or
+(b) keep them behind a compile-time flag that is **off by default**, and record in the
+file why the default is off.
+
+Either way the prohibition belongs **in the source**, next to the code, not in a memory
+file with a stale line number.
+
+---
+
 ## 1. `Hook.refresh()` clears 4 of the 7 things it caches
 
 **File:** `hooker/hook.py`, line 86. **Severity: high.**
