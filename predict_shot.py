@@ -178,6 +178,15 @@ def read_mem(pid, addr, n, tries=3):
     tmp = "/data/local/tmp/ps.bin"
     for attempt in range(tries):
         root(f"rm -f {tmp}; /data/local/tmp/procread {pid} {addr:x} 0x{n:x} {tmp}")
+        # The LOCAL file goes too. Removing the remote one is not enough: a pull
+        # that fails leaves the previous pull's bytes in /tmp/ps.bin, and when
+        # the two reads asked for the same number of bytes the length check
+        # passes and the caller is handed a previous address's data as if it
+        # were this one. Nothing downstream can tell that apart.
+        try:
+            os.remove("/tmp/ps.bin")
+        except OSError:
+            pass
         subprocess.run(_adb() + ["pull", tmp, "/tmp/ps.bin"], capture_output=True)
         try:
             data = open("/tmp/ps.bin", "rb").read()
