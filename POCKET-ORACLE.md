@@ -870,3 +870,29 @@ Each of these read as a physics limit and was a bug in the ask, not in the engin
 byte is dropped on release. The whole-rack restore is what ended the process on a fired
 shot, and putting the balls back is the opposite of a break. The table opens and the process
 survives.
+
+## Blind prediction, verified on the real table
+
+Two shots, each chosen by the clone alone and then fired into the real cue with the same
+velocity.  Nothing was restored afterwards.
+
+| target | pocket | velocity | clone | real |
+|---|---|---|---|---|
+| 2 | BL | `(-449.94, 7.13)` | potted | **state 4** |
+| 8 | TL | `(-446.07, -59.38)` | potted | **state 4** |
+
+The process survived both.  The cue's readback after the real shot reads `(-63.50, 0.00)` —
+that is **not** a failed write: the game resets the cue to the baulk spot as its own shot
+cycle completes.  Reading it as a bad write cost a round.
+
+### One non-reproducing run, and what it was
+
+The first ball-8 attempt moved **one ball, not the cue**, with the cue stationary at the
+baulk spot for all 22 s.  Rerun, the identical shot gave 8/16 and potted.  So it is not the
+aim.  The single mover was ball **10, at `x = 154.95`, state 1** — a ball that had already
+been potted and was parked **off the table**, and which had drifted 4.8 units.  It is the
+same `154.95` x-coordinate that an off-table ball showed in the shot-2 run.
+
+An off-table ball carrying a residual position is a candidate source of a non-deterministic
+ask: it is outside the cloth, and whatever the engine does with it is not the shot.  Worth
+excluding from a clone rack rather than chasing as a physics effect.
