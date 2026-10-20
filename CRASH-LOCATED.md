@@ -149,7 +149,21 @@ block (`memory near x26`, which is `clone0`) decodes to a perfect ball struct:
 ```
 
 Every field matches the ball struct the project has measured, including the radius to five
-decimal places. The engine was integrating **our clone** when it died.
+decimal places. The tail fields match too, which is the check that the clone was built
+correctly and was not corrupted on the way in:
+
+| field | pristine cue | the faulting clone |
+|---|---|---|
+| `+0xA0` | `0x0000000100000000` | `0x0000000100000000` |
+| `+0xA4` (state) | 1 | 1 |
+| `+0xA8` (ball index) | 0 | 0 |
+| `+0xB0` (mask) | `0x0000000101000101` | `0x0000000101000101` |
+
+(That dump also pins the tail layout: `+0xA0` holds the ball's number in its low half and a
+mirror of the state in its high half, `+0xA8` holds the ball index in both halves, and
+`+0xB0` is the same mask on all sixteen balls — a constant, not a per-ball field.)
+
+The engine was integrating **our clone** when it died.
 
 **So: the engine freed the shared engine instance while it was integrating the CLONE, and
 the clone's next call through that instance faulted. The same instance belongs to the real
