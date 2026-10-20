@@ -11,6 +11,7 @@ import atexit
 import os
 import subprocess
 import sys
+import time
 
 import predict_shot as P
 
@@ -96,17 +97,33 @@ class Device:
 
     # ---------------------------------------------------------------- shell
 
-    def sh(self, cmd: str, timeout: int = 60) -> str:
+    def sh(self, cmd: str, timeout: int = 60, tries: int = 3) -> str:
         """Run a shell command as root on the device.
 
-        `su -c CMD` with no stdin cannot authenticate over adb: su prompts, gets EOF and
-        fails with "Authentication failure". The key goes on stdin, which is the whole
-        reason this is a function rather than a subprocess call at each site.
+        The key goes on stdin, ahead of the command: `su -c 'sh -s'` runs whatever
+        arrives on stdin as shell input, and this device's su does NOT consume the
+        key. So the first stdin line is executed as a command and fails with
+        "sh: <stdin>[1]: <key>: inaccessible or not found" on stderr -- every time,
+        and harmlessly, because the command is on the NEXT line and still runs. That
+        noise is expected and is why stderr is not inspected.
+
+        An EMPTY result is retried. This device intermittently drops the su shell and
+        returns nothing, which is indistinguishable from a command that legitimately
+        printed nothing; an empty read of a file that has content then looks like
+        "the probe found nothing", and the caller goes looking for a bug in the probe
+        instead of in the transport.
         """
-        return subprocess.run(
-            self._adb + ["shell", "su -c 'sh -s'"],
-            input=f"{self.sukey}\n{cmd}\n",
-            capture_output=True, text=True, timeout=timeout).stdout.strip()
+        out = ""
+        for _ in range(max(1, tries)):
+            r = subprocess.run(
+                self._adb + ["shell", "su -c 'sh -s'"],
+                input=f"{self.sukey}\n{cmd}\n",
+                capture_output=True, text=True, timeout=timeout)
+            out = (r.stdout or "").strip()
+            if out:
+                return out
+            time.sleep(0.4)
+        return out
 
     root = sh          # alias; every call site here says sh()
 
