@@ -530,8 +530,14 @@ def run(args):
                 log("  ball array %#x (cached, verified)" % array)
     if array is None:
         for _ in range(12):
-            o = P.sh("timeout 25 /data/local/tmp/rdwatch %d %x %x 12 1 2>&1"
-                     % (tid, fetch, 1 << 8))
+            # The probe writes to a FILE: rdwatch's stdout is block-buffered when
+            # it is not a tty, so `timeout` killing it discards the buffer and the
+            # caller reads an EMPTY result -- which reads exactly like "the ball
+            # loop never ran".  Twelve of those is a five-minute hang that ends in
+            # "could not read the ball-pointer array".
+            P.sh("timeout 25 /data/local/tmp/rdwatch %d %x %x 12 1"
+                 " >/data/local/tmp/rdwatch_array.txt 2>&1" % (tid, fetch, 1 << 8))
+            o = P.sh("cat /data/local/tmp/rdwatch_array.txt", must=True)
             a, _, _traps = P.parse_probe(o)
             if a:
                 array = a
