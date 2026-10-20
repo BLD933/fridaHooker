@@ -455,15 +455,32 @@ def run(args):
     #      at rest, on the table; then the shooter is moved.  The three fields are
     #      patched into the copied blob and written ONCE per clone, so the clone is
     #      never briefly half-built, and +0x18 is never touched ----
+    #
+    #      A ball in state 4 is OFF THE TABLE.  Copying its stale position into a
+    #      clone puts a live ball outside the cloth, and the engine is then free to
+    #      do something with it that is not the shot being asked about -- one run
+    #      moved such a ball 4.8 units while the cue never moved at all.  An
+    #      already-potted ball is parked on the cushion and pinned there, so it
+    #      cannot influence the shot and the ask is a function of the rack.
+    PARK = (HL - 1.0, 0.0)
     start = []
+    parked = []
     for i in range(N):
         blob = bytearray(pristine[i])
         b = parse_ball(pristine[i])
-        struct.pack_into("<dd", blob, P.BALL_POS, b["x"], b["y"])
+        if b["state"] == 1:
+            px, py = b["x"], b["y"]
+        else:
+            px, py = PARK
+            parked.append(b["id"])
+        struct.pack_into("<dd", blob, P.BALL_POS, px, py)
         struct.pack_into("<dd", blob, P.BALL_VEL, 0.0, 0.0)
         struct.pack_into("<i", blob, P.BALL_STATE, 1)
         hook.device.write_mem(pid, copies[i], bytes(blob))
-        start.append([b["x"], b["y"]])
+        start.append([px, py])
+    if parked:
+        log("  %d already-potted ball(s) parked at (%g, %g): %s"
+            % (len(parked), PARK[0], PARK[1], parked))
     put(copies[cue_i] + P.BALL_POS, "<dd", args.shooter[0], args.shooter[1])
     start[cue_i] = [args.shooter[0], args.shooter[1]]
 
