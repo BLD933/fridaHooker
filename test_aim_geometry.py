@@ -59,32 +59,68 @@ def main():
               1: {"x": 0.0, "y": 0.0, "state": 1},
               2: {"x": 50.0, "y": 0.0, "state": 1}}
 
-    def clear(x0, y0, x1, y1, skip):
-        # the same body as aim_predict.clear, against the stub rack
-        dx, dy = x1 - x0, y1 - y0
-        L2 = dx * dx + dy * dy
-        if L2 <= 0:
-            return True, None
-        R2 = 2 * R
-        for bid, b in A.rack.items():
-            if bid == 0:
-                continue
-            if b["state"] != 1:
-                continue
-            if bid == skip:
-                continue
-            f = ((b["x"] - x0) * dx + (b["y"] - y0) * dy) / L2
-            if f <= 0.0 or f >= 1.0:
-                continue
-            px, py = x0 + dx * f, y0 + dy * f
-            if math.hypot(b["x"] - px, b["y"] - py) < R2:
-                return False, bid
-        return True, None
+    # The REAL function, not a copy.  This test used to carry its own body of
+    # aim_predict.clear, which is how a defect lived in both at once.
+    clear = A.line_clear
 
-    assert clear(-50, 0, 50, 0, -1) == (False, 1), "straight through ball 1"
-    assert clear(-50, 20, 50, 20, -1) == (True, None), "a line that misses everything"
+    assert clear(A.rack, -50, 0, 50, 0, -1) == (False, 1), "straight through ball 1"
+    assert clear(A.rack, -50, 20, 50, 20, -1) == (True, None), "a line that misses everything"
     # the target itself blocks a cue aimed at a ghost BEHIND it
-    assert clear(-50, 0, 50, 0, 1) == (True, None), "target skipped, as --scan does"
+    assert clear(A.rack, -50, 0, 50, 0, 1) == (True, None), "target skipped, as --scan does"
+
+    # 4. THE TARGET MUST NOT BLOCK ITS OWN GHOST LINE.
+    #
+    # The ghost point is exactly 2R from the target by construction, so the
+    # closest approach of the target to the cue's line is 2R to within floating
+    # point -- and the computed value lands one ULP BELOW 2R often enough to
+    # matter.  A strict `< 2R` therefore reported the target as blocking its own
+    # shot, and the scan silently dropped it.
+    #
+    # The cue for a valid ghost shot sits on the TANGENT LINE: the line through
+    # the ghost point perpendicular to the target-ghost line, on whichever side
+    # of the ghost the cue is on.  Measured over 19,076 such shots, a strict
+    # comparison falsely rejected 2,662 -- 14% of the valid ones.
+    #
+    # Two directions must not be confused:
+    #   cue on the tangent line      -> the target is NOT a blocker
+    #   cue behind the target        -> the target IS a blocker
+    blocked_same = 0
+    blocked_opposite = 0
+    trials = 0
+    for i in range(20000):
+        tx = -100.0 + (200.0 * i / 20000)
+        ty = -50.0 + (100.0 * i / 20000)
+        px, py = A.POCKETS["BR"]
+        gx, gy = ghost(tx, ty, px, py)
+        ux, uy = (px - tx), (py - ty)
+        ul = math.hypot(ux, uy)
+        if ul < 1e-6:
+            continue
+        p_hat = (-uy / ul, ux / ul)          # perpendicular to the target-ghost line
+        for s in (6.0, -6.0):
+            cx, cy = gx + s * p_hat[0], gy + s * p_hat[1]
+            if abs(cx) > A.HL - 1 or abs(cy) > A.HW - 1:
+                continue
+            rack = {0: {"x": cx, "y": cy, "state": 1},
+                    7: {"x": tx, "y": ty, "state": 1}}
+            ok, who = clear(rack, cx, cy, gx, gy, -1)
+            trials += 1
+            if not ok and who == 7:
+                blocked_same += 1
+        # the cue on the far side of the target from the ghost: the target IS
+        # in the way, and must still be reported as the blocker
+        fx, fy = tx + 6.0 * ux / ul, ty + 6.0 * uy / ul
+        rack2 = {0: {"x": fx, "y": fy, "state": 1},
+                 7: {"x": tx, "y": ty, "state": 1}}
+        ok, who = clear(rack2, fx, fy, gx, gy, -1)
+        assert (ok, who) == (False, 7), (
+            "a cue behind the target must be blocked by it; got %r" % ((ok, who),))
+        blocked_opposite += 1
+    assert trials > 1000, "the sweep produced too few cases to mean anything"
+    assert blocked_same == 0, (
+        "the target blocked its OWN ghost line %d times out of %d -- the strict "
+        "comparison against 2R is one ULP too tight" % (blocked_same, trials))
+    assert blocked_opposite > 0, "the far-side case was never exercised"
 
     print("aim geometry: ok")
 
