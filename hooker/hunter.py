@@ -205,7 +205,13 @@ class HotRegionHunter:
                 f"busiest address. Per-event totals: "
                 + ", ".join(f"{ev}={p['total']}" for ev, p in profs.items()))
 
-        clusters = self._cluster([(a, sum(d.values())) for a, d in per_addr.items()])
+        # _cluster is a MODULE-LEVEL function, not a method. Calling it as
+        # self._cluster(...) is an AttributeError, which is what happened: hunt() had
+        # never been run against a live target through this path, so the mistake sat
+        # there unnoticed. The clustering is the whole point of hunt() -- it turns
+        # scattered addresses into regions -- so this broke the feature, not a corner of
+        # it.
+        clusters = _cluster([(a, sum(d.values())) for a, d in per_addr.items()])
         regions = []
         for grp in clusters:
             addrs = [(a, per_addr[a].get(ev, 0)) for a, _ in grp]

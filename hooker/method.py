@@ -32,6 +32,25 @@ nothing else in the package needs to change.
 """
 from dataclasses import dataclass, field
 
+
+def _control_addr(control):
+    """The control's ADDRESS, accepting either convention.
+
+    `Method.observe` takes an ADDRESS, because it already has the tid -- the probe is
+    on one thread. `HotRegionHunter.hunt` takes a (tid, addr) TUPLE, because it has to
+    find the thread first.
+
+    Both spellings are in active use, so both are accepted. A tuple reaching the address
+    path used to be formatted as an address -- a TypeError at best, and at worst a
+    control silently read from the wrong element of the tuple.
+    """
+    if isinstance(control, (tuple, list)):
+        if len(control) < 2:
+            raise ValueError(
+                f"control={control!r} looks like a (tid, addr) pair but has no address")
+        return control[1]
+    return control
+
 __all__ = ["Method", "Observation", "Violation"]
 
 
@@ -148,14 +167,15 @@ class Method:
         ct = None
         if control is not None:
             # release our own claim for the control, arm it, read it, release
-            self._armed = [x for x in self._armed if x[1] != control]
-            self._claim(tid, control, "control")
-            r = self.hook.watcher.count(tid, control, secs=control_secs)
-            self._armed = [x for x in self._armed if x[1] != control]
+            caddr = _control_addr(control)
+            self._armed = [x for x in self._armed if x[1] != caddr]
+            self._claim(tid, caddr, "control")
+            r = self.hook.watcher.count(tid, caddr, secs=control_secs)
+            self._armed = [x for x in self._armed if x[1] != caddr]
             ct = r
             if ct <= 0:
                 raise Violation(
-                    f"the control at {control:#x} fired 0 times in {control_secs}s on "
+                    f"the control at {caddr:#x} fired 0 times in {control_secs}s on "
                     f"tid {tid}. This measurement is INVALID -- it says nothing about "
                     f"the target. Rule 1: a silent control means the probe measured "
                     f"nothing, not that the target is quiet. Check the gate is held, the "
@@ -205,13 +225,14 @@ class Method:
         addrs = list(addrs)
         ct = None
         if control is not None:
-            self._armed = [x for x in self._armed if x[1] != control]
-            self._claim(tid, control, "control")
-            ct = self.hook.watcher.count(tid, control, secs=control_secs)
-            self._armed = [x for x in self._armed if x[1] != control]
+            caddr = _control_addr(control)
+            self._armed = [x for x in self._armed if x[1] != caddr]
+            self._claim(tid, caddr, "control")
+            ct = self.hook.watcher.count(tid, caddr, secs=control_secs)
+            self._armed = [x for x in self._armed if x[1] != caddr]
             if ct <= 0:
                 raise Violation(
-                    f"the control at {control:#x} fired 0 times in {control_secs}s on "
+                    f"the control at {caddr:#x} fired 0 times in {control_secs}s on "
                     f"tid {tid}. This measurement is INVALID -- it says nothing about any "
                     f"of the {len(addrs)} targets. Rule 1: a silent control means the "
                     f"probe measured nothing, not that the targets are quiet. Check the "
