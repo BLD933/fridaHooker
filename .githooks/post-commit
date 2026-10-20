@@ -1,0 +1,52 @@
+#!/bin/sh
+# post-commit: keep hooker/ identical in every worktree.
+#
+# WHY THIS EXISTS.  hooker/ is a real directory in every checkout, not a symlink, so
+# each worktree carries its own copy and they DRIFT.  That drift cost a session: the
+# worktree was nine commits behind and had no Call, no so.py, no hunt() fix, and the
+# wrong spin width -- while the main checkout had all of it.  Nothing caught it,
+# because there was no hook and no shared path.
+#
+# WHAT IT DOES.  After any commit, copy hooker/ from the committing worktree into
+# every OTHER worktree.  It is deliberately one-directional (the committing tree is
+# the source of truth) and it is deliberately silent on success.
+#
+# WHY IT IS SAFE.  It refuses to overwrite uncommitted work: a worktree with a dirty
+# hooker/ is SKIPPED and named, not clobbered.  That is the one way this could lose
+# data, and it is the one thing that is checked.
+#
+# WHY IT IS NOT A SUBMODULE.  A submodule would need a remote (there is none) and
+# would make every worktree's hooker/ a gitlink, which is worse than the drift.
+# A copy is what the worktrees actually are.
+
+set -u
+
+SELF=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+[ -d "$SELF/hooker" ] || exit 0
+
+# Every worktree of this repository, including this one.
+git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | while read -r wt; do
+    [ -n "$wt" ] || continue
+    [ -d "$wt/hooker" ] || continue
+    [ "$wt" = "$SELF" ] && continue
+
+    # REFUSE TO CLOBBER.  A dirty hooker/ in the target means there is work there
+    # that is not in the committing tree, and copying over it would destroy it.
+    if [ -n "$(git -C "$wt" status --porcelain -- hooker/ 2>/dev/null)" ]; then
+        echo "[hooker-sync] SKIPPED $wt -- its hooker/ has uncommitted changes" >&2
+        continue
+    fi
+
+    if command -v rsync >/dev/null 2>&1; then
+        rsync -a --delete "$SELF/hooker/" "$wt/hooker/" 2>/dev/null ||
+            echo "[hooker-sync] rsync failed for $wt" >&2
+    else
+        # No rsync: a plain copy.  It does not remove files that no longer exist in
+        # the source, which is a weaker sync, but it is better than nothing and it
+        # is the fallback on a machine without rsync.
+        cp -a "$SELF/hooker/." "$wt/hooker/" 2>/dev/null ||
+            echo "[hooker-sync] copy failed for $wt" >&2
+    fi
+done
+
+exit 0
