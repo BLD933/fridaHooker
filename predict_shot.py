@@ -36,6 +36,7 @@ PKG = "com.miniclip.eightballpool"
 
 # Offsets inside the ball struct, all confirmed live on this build.
 BALL_HALFWIDTH = 0x10     # double, reads 136.0 -- used to validate a ball
+BALL_INSTANCE = 0x18      # uint64, the ball's engine instance (see CRASH-LOCATED.md)
 BALL_POS = 0x20           # double x, double y
 BALL_VEL = 0x30           # double vx, double vy
 BALL_RADIUS = 0x40        # double, reads 3.8005

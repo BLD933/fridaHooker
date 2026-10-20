@@ -132,6 +132,7 @@ def parse_ball(blob, off=0):
         "type": struct.unpack_from("<i", blob, off + 0xA0)[0],
         "state": struct.unpack_from("<i", blob, off + P.BALL_STATE)[0],
         "id": struct.unpack_from("<i", blob, off + P.BALL_ID)[0],
+        "instance": struct.unpack_from("<Q", blob, off + P.BALL_INSTANCE)[0],
     }
 
 def sane(b):
@@ -142,6 +143,27 @@ def sane(b):
             return False
     return (abs(b["x"]) <= 200.0 and abs(b["y"]) <= 200.0
             and abs(b["vx"]) < 5000.0 and abs(b["vy"]) < 5000.0)
+
+
+def instance_alive(b):
+    """Is this ball's engine instance still alive?
+
+    The instance at ball+0x18 is the ball's per-ball engine object, and the ENGINE
+    free()s it when it takes the ball out of play.  A freed instance is a glibc
+    chunk whose first word is the free-chunk poison -- so the class pointer the
+    resolver reads is NULL, and the next physics step on that ball faults in
+    MCRenderer.  That is exactly how the game died on 2026-10-20 (see
+    CRASH-LOCATED.md).
+
+    A clone copies the instance POINTER, so the clone shares the real ball's
+    instance: if the engine frees the real ball's instance while the clone is in
+    play, the clone is the thing that faults.
+
+    So this is not a validity check on the struct -- it is a check on whether the
+    thing the struct points at has been recycled.  A NULL instance is the state
+    that precedes the crash; reading it is what this exists to catch.
+    """
+    return b.get("instance", 0) != 0
 
 def at_rest(balls):
     """Every ball has stopped moving.  A pocketed ball is skipped: it travels down the
@@ -577,6 +599,25 @@ def run(args):
         raise SystemExit("no cue (id 0) or no object ball in the rack")
     log("  cue slot %d   target slot %d (id %d)"
         % (cue_i, obj_i, parse_ball(pristine[obj_i])["id"]))
+
+    # ---- refuse to clone a rack with a DEAD engine instance ----
+    #
+    # The clone copies the instance POINTER, so the clone and the real ball
+    # share one engine object.  If the engine has already free()d that object --
+    # which is what it does to a ball it takes out of play -- then the clone is
+    # pointing at a recycled chunk, and the physics step on that clone
+    # dereferences a NULL class pointer and kills MCRenderer.  That is the
+    # crash of 2026-10-20, exactly (CRASH-LOCATED.md).
+    #
+    # So this is checked BEFORE anything is built, and the run stops.  A dead
+    # instance is a fact about the table, not something to work around.
+    dead = [i for i, blob in enumerate(pristine)
+            if not instance_alive(parse_ball(blob))]
+    if dead:
+        raise SystemExit(
+            "ball(s) %s have a freed engine instance (ball+0x18 is NULL). The engine "
+            "has already released them, so a clone would point at a recycled chunk "
+            "and crash the physics thread. Restart the table." % (dead,))
 
     # ---- the clones ----
     with Call(dev, pid, tid) as c:
