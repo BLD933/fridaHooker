@@ -155,29 +155,71 @@ decimal places. The engine was integrating **our clone** when it died.
 the clone's next call through that instance faulted. The same instance belongs to the real
 cue, so the real cue was corrupted too.**
 
+## The instance was a freed glibc chunk, not a nulled object
+
+The tombstone dumps the instance's memory, and it is a textbook freed chunk:
+
+```
+memory near x20 ([anon:libc_malloc]):
+    000000754a5882e0 0000000000000000 0000000000000000
+    000000754a5882f0 0000000000000000 0000000000000000
+    000000754a588300 00000000ffffffff 0000000000000000
+    000000754a588310 c4ceb9fe1a85ec53 0000007546593200
+    000000754a588320 0000007546593510 0000000000000000
+    000000754a588330 0000000000000007 0000000000000006
+    000000754a588340 0000000000000020 c4ceb9fe1a85ec53
+    000000754a588350 0000007582321200 00000075823212e0
+```
+
+The instance is at `0x754a588308`, so its chunk header is at `0x754a588300`:
+
+* the **size word is `0x00000000ffffffff`** — not a size at all;
+* the words at `+0x08` and `+0x40` of the instance are **`0xc4ceb9fe1a85ec53`** — the same
+  value twice — and it repeats every `0x38` bytes down the block.
+
+That value is not random: it is **glibc's free-chunk poison** for a chunk freed into a
+non-main arena (`NON_MAIN_ARENA` is set in the size word), laid down in the pattern glibc
+uses for a freed chunk. A live engine object would have a real pointer at `+0x08` and at
+`+0x40` — the class pointer, and the resolver's lookup cache.
+
+**So the instance was not zeroed by the engine: it was `free()`d, and glibc poisoned it.**
+The class pointer read as NULL because the freed chunk's first word is the poison, not a
+class pointer.
+
+## Why the clone causes the free
+
+`fire_real.py` — the harness that shoots the *real* cue — never touches the clones, and it
+did not run in this crash. The only thing pointing at the real cue's instance at that
+moment was **our clone**.
+
+The engine integrates the clone as if it were the cue. The clone's instance IS the real
+cue's instance, so the engine's own bookkeeping on that instance is the bookkeeping for a
+ball it thinks is the cue — reached through a pointer that is not in the game's ball list.
+When the engine released it, the real cue was left pointing at a freed chunk, and the next
+physics step on the clone dereferenced it.
+
 ## What is not yet established
 
-* **Which engine action frees the inner object.** The vtable word is zero and the word
-  before it is `0x00000000ffffffff` — the shape of a freed and recycled chunk — so
-  something released it. The run had four balls already potted (`state 4`) and the cue was
-  mid-flight, but the exact call was not isolated. `FUN_03dba494` (the sibling that calls the
-  cache directly, 666 callers) and the teardown path are where to look.
+* **Which engine action frees the instance.** The memory is unmistakably a freed glibc
+  chunk, but the call that freed it was not isolated. The run had four balls already potted
+  (`state 4`) and the cue was mid-flight. `FUN_03dba494` (the sibling that calls the cache
+  directly, 666 callers) and the teardown path are where to look.
 * **Whether the real cue survived.** The process died at the fault, so the question is moot
-  for this run, but a table where the real cue's inner object was freed and the clone was
-  not used would show it.
-* **Whether a clone can be made safe** by giving each clone its own inner object rather than
-  the real ball's. That is the obvious fix and it is not free: the inner object is an engine
-  object with its own identity, and cloning one correctly is a different problem from
+  for this run, but a table where the real cue's instance was freed and the clone was not
+  used would show it.
+* **Whether a clone can be made safe** by giving each clone its own engine instance rather
+  than the real ball's. That is the obvious fix and it is not free: the instance is an
+  engine object with its own identity, and cloning one correctly is a different problem from
   cloning a 0x180-byte struct.
 
 ## What this changes about the harness
 
 The clone oracle's premise — "copy the ball struct, point the array at the copy, the real
 table is never written" — is **false at the level of the engine object**. The real ball's
-struct is never written; the real ball's *engine object* is shared with the clone and is
-mutated through it. Every result this harness has produced is therefore a result about a
-shot in which the real table's balls were, at the engine level, the same objects as the
-clones.
+struct is never written; the real ball's *engine instance* is shared with the clone and is
+mutated, and freed, through it. Every result this harness has produced is therefore a result
+about a shot in which the real table's balls were, at the engine level, the same objects as
+the clones.
 
 That is consistent with what was actually observed: the clone and the real shot agreed to
 0.014 units on the path and potted the same ball three times out of three. The agreement was
