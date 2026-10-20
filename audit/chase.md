@@ -484,3 +484,50 @@ This one is worth stating as a rule, because it is the cheapest of the failures 
 the most expensive to read: **a check that reports a failure is not necessarily
 reporting a defect.** Three of them were reporting that the check itself was out of
 date.
+
+---
+
+## What was verified ON THE DEVICE, and how
+
+Three live checks, all against the real phone, all with the same discipline the
+offline verifier uses: **the check must fail against the old code.**
+
+| check | what it proves | old code |
+|---|---|---|
+| `via_check.py` | the second level of a via chain is read; a `u8` through a pointer is ONE byte; a decimal value is decimal; a function that returns ZERO reads as zero | **FAILS** — "the via-level fields SURVIVED the parse (0 of them)", and the `u8` reads `0xccbbaac8` against the old device binary |
+| `ball_chase.py` | the game's own ball struct, chased on a live table, including a via chain through the ball-pointer array | **FAILS** — "the via level produced fields (0 of them)" |
+| `exit_check.py` | a function that returns a known address has that address in `x0` at the caller's resume address | — (it was failing for a different reason; see finding 9) |
+
+`ball_chase.py` is the one worth the most, because it runs on the game's own data:
+
+```
+  x26 = 0x783323e708
+        +0x0010 f64  136.0          <- the halfwidth: the validator
+        +0x0020 f64  -63.5          <- the cue ball's position
+        +0x0040 f64  3.800475       <- the radius
+        +0x00a4 u32  1              <- state
+        +0x00a8 u32  0              <- ball index
+    via +0x0010 raw  4638989091168321536    <- 136.0's IEEE-754 bits
+    via +0x00a4 raw  1
+    via +0x00a8 raw  0
+```
+
+and, through the array's element 10:
+
+```
+  ok   the via chase at +0x50 reached the ball with index 10 (0x75659bab88 vs 0x75659bab88)
+  ok   the ball with index 10 reads 10, not 16 (got 10)
+```
+
+**That last line is finding 1, closed on the game's own data.** `ball_index` lives at
+`+0xA8` and reads 0..15; read in the wrong base, indexes 10..15 come back as 16..21.
+Index 10 is the first one where the two bases differ, and it now reads **10** — through
+a via chain, on a live table, with the pointer matching the game's own snapshot.
+
+Two things had to be right for that, and both were wrong at first:
+
+* **the via level had to be parsed at all** (finding 7), and
+* **the arming had to be one instruction past the load.** The fetch is
+  `ldr x26, [x8, x27, lsl #3]` — the load IS the ball pointer — so a trap *at* that
+  instruction reads the PREVIOUS iteration's `x26`. It came back as a halfwidth of
+  `-0.0` and a state of `120`: a stale pointer, read as a wrong struct.
