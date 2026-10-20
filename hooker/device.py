@@ -107,23 +107,51 @@ class Device:
         and harmlessly, because the command is on the NEXT line and still runs. That
         noise is expected and is why stderr is not inspected.
 
-        An EMPTY result is retried. This device intermittently drops the su shell and
-        returns nothing, which is indistinguishable from a command that legitimately
-        printed nothing; an empty read of a file that has content then looks like
-        "the probe found nothing", and the caller goes looking for a bug in the probe
-        instead of in the transport.
+        AN EMPTY RESULT IS NOT RETRIED, and that is deliberate.  An earlier version
+        retried on empty, which was wrong in a way that only shows up on the
+        commands that legitimately print nothing:
+
+          * `procread <pid> <addr> <n> <file>` prints "wrote N bytes to <file>" on
+            STDERR and nothing at all on stdout -- so every read of the game ran
+            procread THREE TIMES, tripling the device work on the hottest path.
+          * `hold_byte(..., background=True)` launches
+            `nohup /data/local/tmp/holdbyte ... >/dev/null 2>&1 &`, which prints
+            nothing -- so the retry started THREE holdbyte processes, each
+            rewriting the gate byte at ~460k writes/s until its own alarm.
+
+        A retry is the right idea and the wrong trigger.  This device intermittently
+        drops the su shell, and the question is how to tell that from a command that
+        legitimately printed nothing or legitimately failed.
+
+        THE DISCRIMINATOR IS WHETHER `sh` EVER RAN.  The password line is executed
+        BY `sh`, so the "sh: <stdin>[1]: <key>: inaccessible or not found" error is
+        on stderr EVERY time the shell ran -- including when the command itself
+        failed.  If that line is absent, `sh` never started: the device was
+        unreachable, or su refused.  That is the transport failure worth retrying.
+
+        Which means a command that FAILS is not an error here: `pidof` on a dead
+        package exits 1 and prints nothing, and `grep` with no match exits 1.  Those
+        are answers, and the caller is entitled to see the empty stdout.  Only a
+        shell that never ran is an error.
         """
         out = ""
-        for _ in range(max(1, tries)):
+        last_err = ""
+        for attempt in range(max(1, tries)):
             r = subprocess.run(
                 self._adb + ["shell", "su -c 'sh -s'"],
                 input=f"{self.sukey}\n{cmd}\n",
                 capture_output=True, text=True, timeout=timeout)
             out = (r.stdout or "").strip()
-            if out:
+            err = (r.stderr or "").strip()
+            if P.SUKEY in err or not err:
+                # `sh` ran (or produced no diagnostic at all, which is the same
+                # thing for a command that neither printed nor failed).
                 return out
-            time.sleep(0.4)
-        return out
+            # `sh` never ran.  This is the transport failure.
+            last_err = err.replace("\n", "; ")
+            if attempt + 1 < max(1, tries):
+                time.sleep(0.4)
+        raise RuntimeError(f"root({cmd!r}) did not run: {last_err}")
 
     root = sh          # alias; every call site here says sh()
 
