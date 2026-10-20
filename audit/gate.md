@@ -300,6 +300,49 @@ package.
 
 ---
 
+## 14. `predict_shot.snapshot()` uses the UNCHECKED array walk
+
+**File:** `predict_shot.py`, line 548. **Severity: high.**
+
+```python
+for p in mem.read_pointer_array(array, limit=16, pid=pid):
+```
+
+`read_pointer_array` stops at the first slot that cannot be read and returns a shorter
+list. `read_pointer_array_checked()` exists for exactly this and its docstring names this
+bug:
+
+> "The distinction that matters: the game fetches balls through `ldr x26, [x8, x27,
+> lsl #3]`, and a caller asking 'how many balls are in this array' gets a DIFFERENT
+> answer depending on whether the walk stopped at a real end or at a read that did not
+> happen. The first is a fact about the game; the second is a fact about the access, and
+> reporting it as the first is how sixteen became fourteen."
+
+**`snapshot()` uses the unchecked one, and no caller checks the count.** `snapshot()`
+returns a list of `(addr, blob, parsed)` triples, and the callers that matter are:
+
+* `capture_shots.py` lines 55, 71, 147 — `before = P.snapshot(pid, arr)`,
+  `after = P.snapshot(pid, arr)`, `balls = P.snapshot(pid, arr)`
+* `predict_open.py` lines 68, 86
+* `archive/commit_balls.py` line 55 — `gold = {p: blob for p, blob, _ in P.snapshot(pid, arr)}`,
+  which is **the whole-rack gold snapshot** whose restore is what killed the game on
+  2026-10-18.
+
+**Failure scenario:** the transport drops one read while the walk is in progress. The walk
+stops at slot 11 instead of 16. `snapshot()` returns eleven balls, the caller treats the
+table as an eleven-ball table, and the comparison "before" vs "after" is between two
+different tables. A ball that did not move looks like it disappeared.
+
+**Not live in the shot pipeline** — `sample_traj.py` reads the array with
+`fresh_read_many`, which returns `None` per address and is checked per slot, and
+`aim_predict.py` asserts the ids are exactly `0..15`. But `capture_shots.py` and
+`archive/commit_balls.py` are on the path that produced the 2026-10-18 crash.
+
+**The fix:** `snapshot()` should use `read_pointer_array_checked()`, or assert that it
+read 16 slots.
+
+---
+
 ## What was NOT found
 
 * `hooker/parse.py`, `hooker/watch.py`'s result model, `hooker/gate.py`'s `is_held()` and
