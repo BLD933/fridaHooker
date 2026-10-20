@@ -51,11 +51,30 @@ def main():
         raise SystemExit("no gate byte")
 
     def freeze():
+        """Hold the gate SHUT so the write lands on a table nothing is stepping.
+
+        Launching holdbyte with 01 is the opposite of this -- it pins the byte
+        high, which is running.  Naming this freeze while doing that let the
+        readback come back as (16.56, -20.02) against a written (-449.94, 7.13):
+        the engine had already integrated the shot before the check.
+        """
+        P.sh("pkill -9 -f holdbyte")
+        time.sleep(0.35)
+        P.write_mem(pid, x22, b"\x00")
+        time.sleep(0.3)
+
+    def release():
         P.root("nohup /data/local/tmp/holdbyte %s %X 01 900 >/dev/null 2>&1 &"
                % (pid, x22))
         time.sleep(1.2)
 
-    freeze()
+    # The array probe needs the gate OPEN -- the fetch only traps when the body
+    # runs, so probing a frozen table spins out the whole retry budget and
+    # reports "no ball array" on a perfectly good table.  Hold it, probe, then
+    # shut it for the write.
+    P.root("nohup /data/local/tmp/holdbyte %s %X 01 900 >/dev/null 2>&1 &"
+           % (pid, x22))
+    time.sleep(1.2)
     array = None
     for _ in range(12):
         o = P.sh("timeout 25 /data/local/tmp/rdwatch %d %x %x 12 1 2>&1"
@@ -80,12 +99,13 @@ def main():
     if cue_addr is None:
         raise SystemExit("no cue ball")
 
+    freeze()
     P.write_mem(pid, cue_addr + P.BALL_VEL, struct.pack("<dd", args.vx, args.vy))
     back = ST.parse_ball(P.read_mem(pid, cue_addr, ST.BALL))
     print("wrote velocity; readback (%.2f, %.2f) state %d"
           % (back["vx"], back["vy"], back["state"]))
 
-    P.sh("pkill -9 -f holdbyte")
+    release()
     print("released")
     time.sleep(args.settle)
 
