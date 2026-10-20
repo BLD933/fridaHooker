@@ -215,6 +215,64 @@ the fresh scan. Still a wrong answer, and the fix is to delete the file before t
 
 ---
 
+## 10b. OPEN — `sample_traj.restore()` reports "array restored" without restoring anything
+
+**File:** `sample_traj.py`, line 458. **Severity: high.**
+
+```python
+def restore():
+    if restored["done"]:
+        return
+    try:
+        freeze()
+        if array and real_ptrs and alive():
+            put_many([(array + i * 8, "<Q", p) for a, p in enumerate(real_ptrs)])
+        log("  array restored to the real balls")
+        restored["done"] = True      # only now is a retry pointless
+```
+
+**Two things are wrong, and they compound.**
+
+* The log line is outside the `if`, so it prints "array restored to the real balls" even
+  when `array` is `None` — that is, when there was nothing to restore because the array
+  was never redirected. Harmless on its own, but it makes the log a lie about what
+  happened.
+* `put_many` **cannot report a failed write.** It shells out to `procwrite`, which
+  reports failure on stderr and exits non-zero, and `P.root()` returns stdout with the
+  exit status discarded. So a `procwrite` that wrote nothing raises nothing, the log
+  says "array restored", and `restored["done"] = True` makes a retry pointless.
+
+**The consequence is the one this project has already lived through:** the array is left
+pointing at the clone block, the game goes on rendering copies of balls in a `malloc`'d
+region while the real rack falls off the table, and the run reports a clean restore. The
+project's own note on this exact symptom:
+
+> "Kill left the array pointing at the clone block (game rendered clones, real rack fell
+> off) — `atexit` does not run on SIGTERM."
+
+The signal handler was added for that. **This is the other half of it**: the handler runs,
+the restore runs, and the restore reports success while the array is still redirected.
+
+**The fix:** `put_many` must check the command's exit status, and `restore()` must verify
+by reading the array back — the same read the "real balls moved?" check does at the end of
+a run, applied to the pointers.
+
+---
+
+## 10c. OPEN — the clone block is never freed
+
+**File:** `sample_traj.py`. **Severity: low.**
+
+`blk = c.call(malloc_addr, [BLOCK])` allocates 0x1800 bytes per ask and nothing ever
+frees it. A run of twenty asks leaks 96 KB — trivial on a phone. But the leak is the
+*symptom* of the real defect: the clone block cannot be freed while the engine holds a
+pointer into it, and the engine holds one for as long as the array points at the clones.
+
+Recorded because it is the shape of the fix: once the clone has its **own** engine
+instance, the block becomes freeable, and the leak goes with it.
+
+---
+
 ## 11. OPEN — the answer is carried in free text, not in a structured file
 
 **File:** `clear_table.py`, `predict()`.
