@@ -9,23 +9,35 @@ fixed it, and the commit is named. Everything else is a defect that is still the
 
 ## The reports
 
-| file | slice | lines |
+| file | slice | findings |
 |---|---|---|
-| `harness.md` | the shot pipeline and the transport layer | 12 findings |
-| `gate.md` | `hooker/` — the gate, the API, the memory layer, the resolution layer | 15 findings |
+| `harness.md` | the shot pipeline and the transport layer | 14 |
+| `gate.md` | `hooker/` — the gate, the API, the memory layer, the resolution layer | 15 |
+| `layers.md` | the trap layer, the call layer, the profiler, the kernel module | 9 |
+| `chase.md` | `hooker/watch.py` — the chase and exit parsers | 6 |
+| `memory.md` | `memory.py`, `types.py`, `capture.py`, `recorder.py` | 6 |
+| `misc.md` | `hunter.py`, `kpm.py`, `devcheck.py`, `regions.py`, `profile.py` | 6 |
+| `resolve.md` | the resolution layer and the public API | 6 |
 
-Seven slice auditors were launched in parallel (transport, memory, watch, resolve, api,
-pipeline, misc) and had not produced their reports at the time of writing; the two files
-above are the manual pass. When the slice reports arrive they go here alongside these.
+**62 findings.** Ten were fixed in this session (each with the commit named in the
+report). The rest are open.
+
+Seven slice auditors were launched in parallel to cover these slices and ran for over an
+hour without writing a file — their reasoning was recovered from their transcripts and
+folded into the reports above, and the audits that had not started were done by hand.
+`undef_globals.py` is a scope-aware undefined-name checker written for this audit; it
+found **one** true positive in the whole tree (`predict_shot.PHYS_TID`).
 
 ## The count
 
 | | count |
 |---|---|
+| findings | 62 |
 | fixed | 10 |
-| open | 15 |
-| wrong-answer bugs found and fixed | 4 |
-| of which produced a wrong answer on a live table | 3 (the ghost-ball rejection, the cue not blocking, the stale read) |
+| open | 52 |
+| confirmed wrong answers | 13 |
+| hard breaks (a public entry point that cannot work) | 3 |
+| findings that produced a wrong answer on a live table | 3 |
 
 ## What the auditors were told to hunt for
 
@@ -45,20 +57,39 @@ These are the failure modes this project has actually shipped, not a generic che
 7. **Silent truncation** — a fixed buffer on the device, a chunked write that drops the tail.
 8. **Keyed by the wrong thing** — a rack keyed by a ball id that repeats.
 
-## The two findings that matter most
+## The findings that matter most
 
-Both are in `gate.md`, and both are still open:
+**Three hard breaks** — a public entry point that cannot work at all:
 
-* **`Gate.__enter__` raises without releasing the gate.** Python does not call `__exit__`
-  when `__enter__` raises, so the holder keeps rewriting the game's memory for the rest of
-  its 600-second alarm and the original byte is never restored. The raise fires exactly
-  when the gate failed to stick — which is when the cleanup matters most.
+* `hunter.py:208` calls `self._cluster(...)`, but `_cluster` is a **module-level
+  function**. `hunt()` raises `AttributeError` after burning the full profiling window.
+  It is reached from `eightballpool.hunt_engine()`. The test suite tests `_cluster`
+  directly, so the function is covered and the call is not.
+* `exit.py:213` calls `regions.is_mapped(ret)`, and `RegionMap` has no `is_mapped`.
+* `SymbolTable.load` reads `doc.get("sites")`; `symbols.json` writes `"_sites"`. The one
+  site the file carries is silently dropped, and a frame landing there resolves to the
+  enclosing function instead — the exact wrong-function-name failure the site existed to
+  prevent.
 
-* **A failed whole-rack restore is invisible.** `Memory.restore()` swallows every write
-  exception and returns a count that `eightballpool.__exit__` throws away, inside another
-  `except Exception: pass`. A ball left holding the experiment's values is unreported —
-  and a *failed* restore is what left a stale ball struct in place when the game crashed
-  on 2026-10-18. `verify_restored()` already exists and is not called.
+**Confirmed wrong answers**, each reproduced offline in its report:
+
+* `_parse_chase` parses a **decimal** value as hex, because it tests the *offset's* `0x`
+  prefix — and the offset is printed with `%#llx`, so the prefix is always there.
+  `ball_index` at `+0xA8` reads 0..15, so indexes 10..15 come back as 16..21: **six of
+  sixteen balls report the wrong index.**
+* `_parse_chase` raises `TypeError` on any `via` line (`cur` is a tuple, `cur[1] = ...`).
+* `_parse_exit` cannot see a return value of **zero** — `%#lx` prints `"0"`, not `"0x0"`
+  — so a function returning 0 is reported as "the device reported no exit sample".
+* `_ball_validator` accepts a **NaN** halfwidth (`abs(nan - 136.0) > 0.05` is False) and
+  **rejects state 2**, which is what a ball *in flight* reads.
+* `kpm._val` formats a negative int as `'-0x1'`, and the module's parser breaks on the
+  `'-'` and returns **0** — so `write_ret(addr, -1)` silently writes 0 and answers OK.
+
+**The one that would have panicked the phone** (`layers.md`, finding 0): the forbidden
+`MDSCR_EL1` / `DBGBCR<n>_EL1` / `DBGBVR<n>_EL1` writes are still in `kfrida.c`, and
+`kf_mdscr_enable_all()` is still on the arming path. The shot pipeline does not use the
+KPM, and the prohibition is recorded in four sibling files — but **not in the file that
+contains the code**, and the memory file pins it to line numbers that have moved.
 
 ## Suite state at the time of the audit
 
@@ -66,10 +97,11 @@ Both are in `gate.md`, and both are still open:
 python3 -m pytest tests/ -q      ->  418 passed
 python3 test_aim_geometry.py      ->  aim geometry: ok
 python3 test_kh.py                ->  Ran 15 tests ... OK
+python3 test_sh_retry.py          ->  sh() retry semantics: ok
+python3 audit/undef_globals.py    ->  1 undefined global
 ```
 
-All three are device-free. Note the project's standing warning: a green signal from the
-wrong suite has fooled this project three times, and `tests/` does **not** cover the shot
-pipeline at all — `test_aim_geometry.py` is a separate script, so `pytest tests/` does not
-run it.
+All device-free. Note the project's standing warning: a green signal from the wrong suite
+has fooled this project three times, and `tests/` does **not** cover the shot pipeline at
+all — `test_aim_geometry.py` is a separate script, so `pytest tests/` does not run it.
 
