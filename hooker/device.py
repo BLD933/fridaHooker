@@ -157,10 +157,20 @@ class Device:
 
         So: remove the file first, and treat anything already present on entry as
         unusable rather than as a short read.
+
+        The LOCAL file is removed too. The remote file is removed, but a pull that
+        fails leaves the PREVIOUS pull's bytes in LOCAL_READ -- and when the two
+        reads asked for the same number of bytes, the length check passes and the
+        caller is handed a previous address's data as if it were this one. The
+        length check cannot catch it; only removing the file can.
         """
         tmp = "/data/local/tmp/hooker_read.bin"
         self.sh(f"rm -f {tmp}")
         self.sh(f"/data/local/tmp/procread {pid} {addr:x} 0x{n:x} {tmp}")
+        try:
+            os.remove(LOCAL_READ)
+        except OSError:
+            pass
         subprocess.run(self._adb + ["pull", tmp, LOCAL_READ],
                        capture_output=True)
         try:
