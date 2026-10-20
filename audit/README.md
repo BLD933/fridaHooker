@@ -4,21 +4,28 @@ Date: 2026-10-20. Scope: the `hooker/` package (~9,000 lines) and the shot pipel
 (`predict_shot.py`, `sample_traj.py`, `aim_predict.py`, `fire_real.py`, `clear_table.py`,
 `draw_paths.py`).
 
-**This directory holds reports only. Nothing here has been fixed unless the commit log
-says so.** The reports are split by slice; each slice was audited independently against the
-bug classes this project has actually produced.
+**This directory holds reports only.** A finding is marked FIXED in a report when a commit
+fixed it, and the commit is named. Everything else is a defect that is still there.
 
-## The slices
+## The reports
 
 | file | slice | lines |
 |---|---|---|
-| `transport.md` | `device.py`, `devexec.py`, `parse.py` | 1,034 |
-| `memory.md` | `memory.py`, `types.py`, `capture.py`, `recorder.py` | 925 |
-| `watch.md` | `watch.py`, `ptraceleave.py` | 1,690 |
-| `resolve.md` | `resolver.py`, `symbol_resolve.py`, `symbols.py`, `modules.py`, `findpack.py` | 1,366 |
-| `api.md` | `hook.py`, `call.py`, `method.py`, `gate.py`, `exit.py` | 1,469 |
-| `pipeline.md` | the shot pipeline | ~2,900 |
-| `misc.md` | `hunter.py`, `intercept.py`, `profile.py`, `regions.py`, `targets/eightballpool.py`, `devcheck.py`, `kpm.py` | 2,400 |
+| `harness.md` | the shot pipeline and the transport layer | 12 findings |
+| `gate.md` | `hooker/` — the gate, the API, the memory layer, the resolution layer | 15 findings |
+
+Seven slice auditors were launched in parallel (transport, memory, watch, resolve, api,
+pipeline, misc) and had not produced their reports at the time of writing; the two files
+above are the manual pass. When the slice reports arrive they go here alongside these.
+
+## The count
+
+| | count |
+|---|---|
+| fixed | 10 |
+| open | 15 |
+| wrong-answer bugs found and fixed | 4 |
+| of which produced a wrong answer on a live table | 3 (the ghost-ball rejection, the cue not blocking, the stale read) |
 
 ## What the auditors were told to hunt for
 
@@ -38,14 +45,31 @@ These are the failure modes this project has actually shipped, not a generic che
 7. **Silent truncation** — a fixed buffer on the device, a chunked write that drops the tail.
 8. **Keyed by the wrong thing** — a rack keyed by a ball id that repeats.
 
+## The two findings that matter most
+
+Both are in `gate.md`, and both are still open:
+
+* **`Gate.__enter__` raises without releasing the gate.** Python does not call `__exit__`
+  when `__enter__` raises, so the holder keeps rewriting the game's memory for the rest of
+  its 600-second alarm and the original byte is never restored. The raise fires exactly
+  when the gate failed to stick — which is when the cleanup matters most.
+
+* **A failed whole-rack restore is invisible.** `Memory.restore()` swallows every write
+  exception and returns a count that `eightballpool.__exit__` throws away, inside another
+  `except Exception: pass`. A ball left holding the experiment's values is unreported —
+  and a *failed* restore is what left a stale ball struct in place when the game crashed
+  on 2026-10-18. `verify_restored()` already exists and is not called.
+
 ## Suite state at the time of the audit
 
 ```
-python3 -m pytest tests/ -q      ->  418 passed in 7.93s
+python3 -m pytest tests/ -q      ->  418 passed
 python3 test_aim_geometry.py      ->  aim geometry: ok
 python3 test_kh.py                ->  Ran 15 tests ... OK
 ```
 
 All three are device-free. Note the project's standing warning: a green signal from the
 wrong suite has fooled this project three times, and `tests/` does **not** cover the shot
-pipeline at all.
+pipeline at all — `test_aim_geometry.py` is a separate script, so `pytest tests/` does not
+run it.
+
