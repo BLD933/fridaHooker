@@ -1,6 +1,6 @@
 # Findings in `memory.py`, `types.py`, `capture.py`, `recorder.py`
 
-**Nothing here has been fixed.** Each finding names the file and line, the defect, and the
+**Three of the six are fixed.** Each finding names the file and line, the defect, and the
 failure it causes.
 
 Two of these are **confirmed wrong answers**, reproduced offline in this report.
@@ -9,7 +9,7 @@ Two of these are **confirmed wrong answers**, reproduced offline in this report.
 
 ## 1. `_ball_validator` accepts a NaN halfwidth
 
-**File:** `hooker/types.py`, line 176. **Severity: high. CONFIRMED.**
+**File:** `hooker/types.py`, line 176. **Severity: high. CONFIRMED. FIXED in `4ca7254`.**
 
 ```python
 if abs(hw - 136.0) > 0.05:
@@ -53,7 +53,7 @@ if not (abs(hw - 136.0) <= 0.05):      # False for NaN
 
 ## 2. `_ball_validator` rejects a ball that is IN FLIGHT
 
-**File:** `hooker/types.py`, line 181. **Severity: high. CONFIRMED.**
+**File:** `hooker/types.py`, line 181. **Severity: high. CONFIRMED. FIXED in `4ca7254`.**
 
 ```python
 st = got.get("state")
@@ -92,7 +92,7 @@ actually impossible.
 ## 3. `ArgSpec.chase()` emits `i32`/`i64`, which the DEVICE rejects — and rejects the WHOLE spec
 
 **File:** `hooker/types.py`, line 258 (and `Struct.spec()`, line 125). **Severity: medium
-(latent).**
+(latent). FIXED in `4ca7254`.**
 
 ```python
 def chase(self) -> str:
@@ -150,7 +150,7 @@ should be `to_chase()`'s string form.
 
 ## 4. `Memory.restore()` counts a write that never happened as restored
 
-**File:** `hooker/memory.py`, line 401. **Severity: high.**
+**File:** `hooker/memory.py`, line 401. **Severity: high. FIXED in `4ca7254`.**
 
 ```python
 def restore(self, gold: dict, pid=None) -> int:
@@ -197,7 +197,7 @@ because `Device.read_mem` returns `None` or exactly `n` bytes.
 
 ## 6. `Memory.bind()` keeps the previous range when the maps read fails
 
-**File:** `hooker/memory.py`, line 89. **Severity: medium.**
+**File:** `hooker/memory.py`, line 89. **Severity: medium. FIXED in `4ca7254`.**
 
 Already recorded as finding 13 in `gate.md`. Repeated only because it is the same defect
 as `devcheck.diagnose()`'s (finding 5 in `misc.md`): **an empty device read is read as a

@@ -4,14 +4,14 @@ These are the findings from a manual pass over the parts of `hooker/` that the s
 pipeline depends on. The slice auditors were launched in parallel and had not produced
 their reports; this file records what was found by hand in the meantime.
 
-**Nothing here has been fixed.** Each finding names the file and line, the defect, and the
+**Six of the fifteen are fixed.** Each finding names the file and line, the defect, and the
 failure it causes.
 
 ---
 
 ## 1. `Gate.__enter__` raises without releasing the gate — and without restoring the byte
 
-**File:** `hooker/gate.py`, lines 43-56. **Severity: high.**
+**File:** `hooker/gate.py`, lines 43-56. **Severity: high. FIXED in `4ca7254`.**
 
 ```python
 def __enter__(self):

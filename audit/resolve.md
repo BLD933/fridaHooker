@@ -1,6 +1,6 @@
 # Findings in the resolution layer and the public API
 
-**Nothing here has been fixed.** Each finding names the file and line, the defect, and the
+**Three of the six are fixed.** Each finding names the file and line, the defect, and the
 failure it causes.
 
 Two of these are **confirmed wrong answers**, reproduced offline in this report.
@@ -9,7 +9,7 @@ Two of these are **confirmed wrong answers**, reproduced offline in this report.
 
 ## 1. `SymbolTable.load` reads `"sites"`; the file writes `"_sites"` — so one site is silently dropped
 
-**File:** `hooker/symbols.py`, line 98. **Severity: high. CONFIRMED.**
+**File:** `hooker/symbols.py`, line 98. **Severity: high. CONFIRMED. FIXED in `4ca7254`.**
 
 ```python
 merged = dict(doc.get("symbols") or {})
@@ -71,7 +71,7 @@ merged.update({k: v for k, v in (doc.get("_sites") or {}).items()
 
 ## 2. `Hook.refresh()` does not clear `self.tid`
 
-**File:** `hooker/hook.py`, line 86. **Severity: high. CONFIRMED.**
+**File:** `hooker/hook.py`, line 86. **Severity: high. CONFIRMED. FIXED in `4ca7254`.**
 
 `refresh()`'s docstring says: "Forget the cached pid and base -- call after the target
 restarts. **Every address in this project is per-process, so a relaunch invalidates all
@@ -100,7 +100,7 @@ by `thread_reaching()` on the next use.
 
 ## 3. `Gate.__enter__` raises without releasing the gate
 
-**File:** `hooker/gate.py`, line 43. **Severity: high.**
+**File:** `hooker/gate.py`, line 43. **Severity: high. FIXED in `4ca7254`.**
 
 Already recorded in `gate.md` finding 1. Repeated here because it is the highest-severity
 item in the API slice, and because the reasoning is worth stating once, plainly:
@@ -162,7 +162,7 @@ state in the docstring that the two coincide only for the engine's mapping layou
 
 ## 5. `devexec.run()` writes a FIXED device-side script path
 
-**File:** `hooker/devexec.py`, line 40. **Severity: medium.**
+**File:** `hooker/devexec.py`, line 40. **Severity: medium. FIXED in `4ca7254`.**
 
 `_push(cmd)` writes the command to a fixed path (`/data/local/tmp/hooks_run.sh`) and
 pushes it to a fixed device path. Two overlapping `run()` calls race: the second push

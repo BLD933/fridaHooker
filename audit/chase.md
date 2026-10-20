@@ -1,15 +1,23 @@
 # Findings in `hooker/watch.py` — the chase and exit parsers
 
-**Nothing here has been fixed.** Each finding names the file and line, the defect, and the
+**Six of the seven are fixed.** Each finding names the file and line, the defect, and the
 failure it causes.
 
 Three of these are **confirmed wrong answers**, each reproduced offline in this report.
+
+**Every fix here is verified against the device's own output, not against a hand-written
+string.** `audit/verify_parsers.py` takes the printf formats out of `rdbt.c` and
+`rdmulti.c`, compiles them, RUNS them, and feeds the resulting bytes to the parser -- and
+then re-introduces each of the six original bugs into a copy of the real source and
+requires the same check to FAIL on it. A check that has never failed proves nothing, and
+a mutant that is a hand-written stand-in would prove nothing either, so the mutants are
+the real file with one line changed.
 
 ---
 
 ## 1. `_parse_chase` parses a DECIMAL value as HEX, because it tests the OFFSET's prefix
 
-**File:** `hooker/watch.py`, line 1298. **Severity: high. CONFIRMED.**
+**File:** `hooker/watch.py`, line 1298. **Severity: high. CONFIRMED. FIXED in `4ca7254`, verified in `667d421`.**
 
 ```python
 m = re.match(r"\+?(0[xX])?([0-9a-f]+)\s+(u8|u32|u64|f32|f64)\s+"
@@ -88,7 +96,7 @@ missed.
 
 ## 2. `_parse_chase` raises `TypeError` on any `via` line
 
-**File:** `hooker/watch.py`, line 1300. **Severity: high. CONFIRMED.**
+**File:** `hooker/watch.py`, line 1300. **Severity: high. CONFIRMED. FIXED in `4ca7254`, verified in `667d421`.**
 
 ```python
 cur = (m.group(1), int(m.group(2), 16), [])     # a TUPLE
@@ -120,7 +128,7 @@ The fix is a list instead of a tuple: `cur = [m.group(1), int(m.group(2), 16), [
 
 ## 3. A chase of an UNMAPPED pointer parses as a chase that found nothing
 
-**File:** `hooker/watch.py`, line 1290. **Severity: medium. CONFIRMED.**
+**File:** `hooker/watch.py`, line 1290. **Severity: medium. CONFIRMED. FIXED in `4ca7254`, verified in `667d421`.**
 
 `rdbt.c` prints two different refusal shapes:
 
@@ -168,7 +176,7 @@ if m:
 
 ## 4. `_parse_exit` cannot see a return value of ZERO
 
-**File:** `hooker/watch.py`, line 1246. **Severity: high. CONFIRMED.**
+**File:** `hooker/watch.py`, line 1246. **Severity: high. CONFIRMED. FIXED in `4ca7254`, verified in `667d421`.**
 
 ```python
 m = re.search(r"x0=(0x[0-9a-fA-F]+)", line)
@@ -224,7 +232,7 @@ if m:
 
 ## 5. `_parse_multi` reports a TRUNCATED site as "armed, and the code did not run"
 
-**File:** `hooker/watch.py`, line 958. **Severity: high.**
+**File:** `hooker/watch.py`, line 958. **Severity: high. FIXED in `4ca7254`, verified in `667d421`.**
 
 `_parse_multi` calls `self._parse(..., require_summary=False)` per site. With that flag,
 the terminal `traps=<n> shown=<n>` line is **not required**, and when it is absent
@@ -254,7 +262,7 @@ the same treatment the no-block and refused cases already get, and the same trea
 
 ## 6. `Watch.count()` still returns the ambiguous bare 0 its docstring refuses
 
-**File:** `hooker/watch.py`, line 1355. **Severity: medium.**
+**File:** `hooker/watch.py`, line 1355. **Severity: medium. FIXED in `4ca7254`.**
 
 Already recorded in `layers.md` finding 6. Repeated here because it is the same shape as
 finding 5 above, one level up.

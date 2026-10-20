@@ -4,7 +4,7 @@ The second manual pass, over the modules the first two reports did not cover:
 `watch.py`, `ptraceleave.py`, `call.py`, `method.py`, `profile.py`, `intercept.py`,
 `resolver.py`, `modules.py`, `hook.py`, `exit.py`.
 
-**Nothing here has been fixed.** Each finding names the file and line, the defect, and the
+**Three of the nine are fixed.** Each finding names the file and line, the defect, and the
 failure it causes.
 
 Ordered by severity.
@@ -13,7 +13,7 @@ Ordered by severity.
 
 ## 0. THE FORBIDDEN REGISTER WRITES ARE STILL IN THE KERNEL MODULE
 
-**File:** `kfrida.c`, lines 2389, 2403, 2700, 2886, 4587. **Severity: highest.**
+**File:** `kfrida.c`, lines 2389, 2403, 2700, 2886, 4587. **Severity: highest. FIXED in `16ed604`, verified by DISASSEMBLY in `16ed604`.**
 
 The project has a standing prohibition, recorded in the memory file *"`kf_mdscr_enable_all()`
 (line 2653) and `kf_dump_debug_regs()` (line 2348) are both forbidden"* and in
@@ -118,7 +118,7 @@ the file changes — and this file has changed many times since.
 
 ## 1. `Hook.refresh()` clears 4 of the 7 things it caches
 
-**File:** `hooker/hook.py`, line 86. **Severity: high.**
+**File:** `hooker/hook.py`, line 86. **Severity: high. FIXED in `4ca7254` (the tid).**
 
 `refresh()` is documented as: "Forget the cached pid and base -- call after the target
 restarts. Every address in this project is per-process, so a relaunch invalidates all of
@@ -163,7 +163,7 @@ everything before dropping them, so the rules are released rather than abandoned
 
 ## 2. `devexec._kill_group()` does not kill the two probes the live path launches
 
-**File:** `hooker/devexec.py`, line 62. **Severity: medium.**
+**File:** `hooker/devexec.py`, line 62. **Severity: medium. FIXED in `4ca7254`.**
 
 `_kill_group()` exists because of the most expensive bug in the project's history: a
 probe orphaned by `timeout` + `su` keeps its perf fds, holds a thread's six
@@ -268,7 +268,7 @@ and the live pipeline uses both.**
 
 ## 6. `Watch.count()` still returns a bare `0` when no control is supplied
 
-**File:** `hooker/watch.py`, line 1355. **Severity: medium.**
+**File:** `hooker/watch.py`, line 1355. **Severity: medium. FIXED in `4ca7254`.**
 
 The docstring is emphatic:
 

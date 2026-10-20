@@ -1,6 +1,6 @@
 # Findings in `hunter.py`, `kpm.py`, `devcheck.py`, `regions.py`, `profile.py`
 
-**Nothing here has been fixed.** Each finding names the file and line, the defect, and the
+**Four of the six are fixed.** Each finding names the file and line, the defect, and the
 failure it causes.
 
 Two of these are **hard breaks** — a public entry point that cannot work at all.
@@ -9,7 +9,7 @@ Two of these are **hard breaks** — a public entry point that cannot work at al
 
 ## 1. `HotRegionHunter.hunt()` calls a method that does not exist
 
-**File:** `hooker/hunter.py`, line 208. **Severity: high. CONFIRMED.**
+**File:** `hooker/hunter.py`, line 208. **Severity: high. CONFIRMED. FIXED in `4ca7254`.**
 
 ```python
 clusters = self._cluster([(a, sum(d.values())) for a, d in per_addr.items()])
@@ -53,7 +53,7 @@ returns nothing at all: **`hunt()` has no test.**
 
 ## 2. `ExitHook._decode` calls `regions.is_mapped()`, which `RegionMap` does not have
 
-**File:** `hooker/exit.py`, line 213; `hooker/regions.py`. **Severity: high. CONFIRMED.**
+**File:** `hooker/exit.py`, line 213; `hooker/regions.py`. **Severity: high. CONFIRMED. FIXED in `4ca7254`.**
 
 ```python
 # exit.py:213
@@ -75,7 +75,7 @@ but real.
 
 ## 3. `kpm._val()` sends a NEGATIVE value in a form the module's parser reads as zero
 
-**File:** `hooker/kpm.py`, line 309. **Severity: high. CONFIRMED.**
+**File:** `hooker/kpm.py`, line 309. **Severity: high. CONFIRMED. FIXED in `4ca7254`.**
 
 ```python
 def _val(value: int) -> str:
@@ -130,7 +130,7 @@ worth checking against `kpm._val`.
 
 ## 4. `HotRegionHunter._last_profile()` picks the lexicographically largest path, not the newest
 
-**File:** `hooker/hunter.py`, line 290. **Severity: medium.**
+**File:** `hooker/hunter.py`, line 290. **Severity: medium. FIXED in `4ca7254`.**
 
 ```python
 return self._profiles[max(self._profiles)]
@@ -163,7 +163,7 @@ addresses the caller is holding" is precisely the invariant the docstring states
 
 ## 5. `devcheck.diagnose()` reports "not rooted" when the transport dropped
 
-**File:** `hooker/devcheck.py`, line 68. **Severity: medium.**
+**File:** `hooker/devcheck.py`, line 68. **Severity: medium. FIXED in `4ca7254`.**
 
 ```python
 uid = sh("id -u")
