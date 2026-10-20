@@ -163,15 +163,21 @@ def read_mem(pid, addr, n, tries=3):
     a bare "b0" reads as invalid decimal, becomes 0, and yields an empty read that
     looks exactly like a block of zeros. That masquerade cost real time here.
 
-    The adb pull is retried because it fails silently and intermittently on this
-    device -- under load the pull returns nothing, the previous /tmp/ps.bin (or
-    nothing) is left behind, and the caller sees a short read. A short read of
-    .text is reported as "cannot read .text", which sent the shot pipeline
-    looking for a mapping that was there all along.
+    The remote file is REMOVED before each read. It is a fixed path, so a read
+    that fails leaves the PREVIOUS read's bytes sitting there -- and the caller
+    gets a perfectly well-formed block of data belonging to a different address.
+    That is a wrong answer about a live object, delivered as bytes, and nothing
+    downstream can tell it from a good read. hooker.Device.read_mem removes its
+    file for the same reason.
+
+    The pull is retried because it fails silently and intermittently on this
+    device -- under load the pull returns nothing, and the caller sees a short
+    read. A short read of .text is reported as "cannot read .text", which sent
+    the shot pipeline looking for a mapping that was there all along.
     """
     tmp = "/data/local/tmp/ps.bin"
     for attempt in range(tries):
-        root(f"/data/local/tmp/procread {pid} {addr:x} 0x{n:x} {tmp}")
+        root(f"rm -f {tmp}; /data/local/tmp/procread {pid} {addr:x} 0x{n:x} {tmp}")
         subprocess.run(_adb() + ["pull", tmp, "/tmp/ps.bin"], capture_output=True)
         try:
             data = open("/tmp/ps.bin", "rb").read()
