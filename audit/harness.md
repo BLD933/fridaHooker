@@ -215,7 +215,7 @@ the fresh scan. Still a wrong answer, and the fix is to delete the file before t
 
 ---
 
-## 11. OPEN — `clear_table.py` decides "potted" from a regex over free text
+## 11. OPEN — the answer is carried in free text, not in a structured file
 
 **File:** `clear_table.py`, `predict()`.
 
@@ -224,14 +224,26 @@ potted = "target potted: yes" in txt
 m = re.search(r"velocity \((-?\d+\.\d+), (-?\d+\.\d+)\)", txt)
 ```
 
-Both are string matches over the subprocess's combined stdout+stderr. A line that happens
-to contain that text for another reason, or a `velocity (...)` line printed by a
-diagnostic, would be read as the answer. `predict()` returns `(False, None)` if the
-velocity does not match, but a **wrong** velocity in the text would be returned as if it
-were the predicted one — and then fired at the real table.
+**Measured, and it is NOT currently wrong.** Two things were checked:
 
-The fix is to have `aim_predict.py` write its answer as JSON, the way `--rack-out`
-already does, and read that.
+* The regex picks the right line. `aim_predict.py` prints `velocity (%.2f, %.2f)` itself,
+  *before* it runs `sample_traj.py` (which prints its own `velocity (%.3f, %.3f)`), and
+  `re.search` takes the first match — so `aim_predict`'s line wins.
+* The 2-decimal rounding costs nothing. Worst case over 200,000 random shots: 0.0071
+  units/s of velocity error, which at 600 units/s is **0.00009 units** at the ball, against
+  a ghost-ball tolerance of 2R = 7.601 units.
+
+So this is a **robustness** finding, not a wrong-answer finding: the answer is a
+substring match over a subprocess's combined stdout+stderr, so a reworded log line, or a
+diagnostic that prints something matching, silently changes the answer — and the answer it
+changes is the velocity that gets **fired at the real table**.
+
+A second, sharper edge in the same function: `predict()` does not check
+`subprocess.run(..., timeout=400)`'s exit status, and a `TimeoutExpired` is not caught. A
+clone ask that hangs takes the whole run down instead of being treated as "no shot".
+
+The fix is to have `aim_predict.py` write its answer as JSON — the way `--rack-out`
+already does — and to catch the timeout.
 
 ---
 
