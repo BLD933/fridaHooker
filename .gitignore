@@ -40,3 +40,4 @@ onleave2
 pt_fpsimd
 kh.egg-info/
 uv.lock
+audit/__pycache__/
