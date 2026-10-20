@@ -272,6 +272,31 @@ check that the instance's first word is still the live class pointer
 (`0x77cdbc02f0` on that launch) and that the chunk size word is a real size, not
 `0xffffffff`. `probe_inner.py` reads those fields and is the check.
 
+## How this relates to WHY-RESTORE-CRASHES.md
+
+That document concluded from a different crash (a string dereference, 2026-10-18) that
+"restoring the old bytes over a real ball struct is not a safe operation" and that
+"cloning is mandatory".
+
+**That conclusion was right about the RESTORE and wrong about the CLONE.** The restore
+genuinely is unsafe: writing 0x180 bytes over a ball the engine has already released
+corrupts whatever now occupies that memory, and that is what the 2026-10-18 crash showed.
+
+But the alternative it recommended — clone the ball struct and point the array at the copy
+— turned out to be unsafe too, for a different reason, and that is the crash this file
+describes: **the clone copies the instance pointer, so the clone and the real ball share
+one engine object, and the engine frees it.**
+
+So neither route is safe as it stood:
+
+| route | what it breaks | safe form |
+|---|---|---|
+| restore 0x180 bytes over the real ball | the ball's freed memory, which now holds something else | do not restore; re-register four fields instead (`reregister.py`) |
+| clone the 0x180 struct | the ball's engine **instance**, which the engine frees | the clone needs its own instance, created by the engine's own constructor |
+
+The re-register route is the one that survives today. It is what `reregister.py` does and
+what `clear_table.py` should use until a clone can be given an instance of its own.
+
 ## Reproducing the evidence offline
 
 The tombstone and the rack snapshot are both on disk; the claim can be re-derived with no
