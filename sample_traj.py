@@ -88,6 +88,40 @@ def fresh_read(pid, dev, addr, n, with_clock=False):
         return None, clock
     return data, clock
 
+def fresh_read_many(pid, dev, addrs, n):
+    """n bytes at each of `addrs`, in TWO adb calls instead of 2 per address.
+
+    Reading 16 ball structs one at a time was 32 round trips and measured 10.7 s
+    -- more than the rest of a shot put together.  `procread a b c` already takes
+    several ranges in one process, so the reads batch into one `su` call, and the
+    files come back in one `adb pull` of a tar.  Returns a list aligned with
+    `addrs`, each entry bytes or None.
+    """
+    global _read_n
+    _read_n += 1
+    tag = "tm_%d_%d" % (pid, _read_n)
+    remote_dir = "/data/local/tmp/%s" % tag
+    paths = ["%s/%d.bin" % (remote_dir, i) for i in range(len(addrs))]
+    reads = "; ".join("/data/local/tmp/procread %d %x 0x%x %s"
+                      % (pid, a, n, pth) for a, pth in zip(addrs, paths))
+    P.root("mkdir -p %s; %s; tar -cf %s.tar -C %s ."
+           % (remote_dir, reads, remote_dir, remote_dir))
+    local_dir = os.path.join(_scratch, tag)
+    os.makedirs(local_dir, exist_ok=True)
+    dev.pull(remote_dir + ".tar", local_dir + ".tar")
+    subprocess.run(["tar", "-xf", local_dir + ".tar", "-C", local_dir],
+                   capture_output=True)
+    P.sh("rm -rf %s %s.tar" % (remote_dir, remote_dir))
+    out = []
+    for i in range(len(addrs)):
+        try:
+            data = open(os.path.join(local_dir, "%d.bin" % i), "rb").read()
+        except OSError:
+            data = None
+        out.append(data if data is not None and len(data) == n else None)
+    return out
+
+
 def parse_ball(blob, off=0):
     """The fields this script reads, out of one ball struct."""
     return {
@@ -123,8 +157,19 @@ def two_floats(text):
         raise argparse.ArgumentTypeError("expected two numbers, got %r" % text)
     return float(parts[0]), float(parts[1])
 
+_EXPORT_CACHE_FILE = "/tmp/hooker_export_cache.json"
+
+
 def resolve_export(dev, pid, dso, symbol):
-    """The runtime address of an exported symbol, from the device's own library."""
+    """The runtime address of an exported symbol, from the device's own library.
+
+    The ST_VALUE of the symbol is a property of the library file, not of this
+    launch, so it is cached on disk and only the module BIAS is re-derived.  The
+    uncached path copies the whole of libc.so to /data/local/tmp and pulls it back
+    on EVERY call -- 5 s per shot for a number that has not changed since the
+    build, and which was previously mangled by several simultaneous pulls racing
+    on one shared remote path.
+    """
     path = bias = None
     for line in dev.sh("grep '%s' /proc/%d/maps" % (dso, pid)).splitlines():
         parts = line.split()
@@ -138,6 +183,13 @@ def resolve_export(dev, pid, dso, symbol):
             bias = lo - foff
     if not path or bias is None:
         return None
+    cached = None
+    try:
+        cached = json.load(open(_EXPORT_CACHE_FILE)).get("%s:%s" % (dso, symbol))
+    except (OSError, ValueError):
+        pass
+    if cached is not None:
+        return bias + int(cached)
     remote = "/data/local/tmp/tj_libc.so"
     local = os.path.join(_scratch, "libc.so")
     dev.sh("cp %s %s 2>/dev/null; chmod 644 %s" % (path, remote, remote))
@@ -148,7 +200,17 @@ def resolve_export(dev, pid, dso, symbol):
                                text=True, timeout=300).stdout.splitlines():
         f = line.split()
         if len(f) >= 8 and f[-1] == symbol:
-            return bias + int(f[1], 16)
+            st = int(f[1], 16)
+            try:
+                d = json.load(open(_EXPORT_CACHE_FILE))
+            except (OSError, ValueError):
+                d = {}
+            d["%s:%s" % (dso, symbol)] = st
+            try:
+                json.dump(d, open(_EXPORT_CACHE_FILE, "w"))
+            except OSError:
+                pass
+            return bias + st
     return None
 
 def unpack_block(data):
@@ -368,6 +430,23 @@ def run(args):
         log("  gate released")
 
     atexit.register(restore)
+    # atexit does NOT run on SIGTERM/SIGINT -- Python's default handler for those
+    # is to die immediately.  A killed clear_table (SIGTERM) therefore left the
+    # array pointing at the clone block, and the GAME kept rendering copies of
+    # balls in a malloc'd block while the real rack fell off it.  Turn both into
+    # a normal exit so the restore above runs.
+    import signal
+
+    def _bye(signum, _frame):
+        log("  signal %d -- restoring before exit" % signum)
+        restore()
+        raise SystemExit(128 + signum)
+
+    for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        try:
+            signal.signal(_sig, _bye)
+        except (ValueError, OSError):
+            pass
 
     malloc_addr = resolve_export(dev, pid, "libc.so", "malloc")
     if not malloc_addr:
@@ -414,25 +493,24 @@ def run(args):
     log("  ball array %#x" % array)
 
     # ---- the real rack ----
-    real_ptrs = []
-    for i in range(N):
-        b, _ = fresh_read(pid, dev, array + i * 8, 8)
-        if b is None:
-            raise SystemExit("cannot read the ball pointer at slot %d" % i)
-        real_ptrs.append(struct.unpack("<Q", b)[0])
-    pristine = []
-    for i, p in enumerate(real_ptrs):
-        blob, _ = fresh_read(pid, dev, p, BALL)
+    # ONE round trip for the pointer array and ONE for all sixteen structs.
+    # This used to be 32 adb+su round trips and measured 11.5 s, which is the
+    # single largest cost in a shot; the parse below happens on blobs that are
+    # already here, so P.snapshot's own second read of the same sixteen addresses
+    # is gone too.
+    raw, _ = fresh_read(pid, dev, array, 8 * N)
+    if raw is None:
+        raise SystemExit("cannot read the ball pointer array")
+    real_ptrs = list(struct.unpack("<%dQ" % N, raw))
+    pristine = fresh_read_many(pid, dev, real_ptrs, BALL)
+    for i, blob in enumerate(pristine):
         if blob is None:
-            raise SystemExit("cannot read the ball struct at slot %d (%#x)" % (i, p))
-        pristine.append(blob)
+            raise SystemExit("cannot read the ball struct at slot %d (%#x)"
+                             % (i, real_ptrs[i]))
 
-    slot_of = {addr: i for i, addr in enumerate(real_ptrs)}
     cue_i = obj_i = None
-    for addr, _blob, b in P.snapshot(pid, array):
-        i = slot_of.get(addr)
-        if i is None:
-            continue
+    for i, blob in enumerate(pristine):
+        b = parse_ball(blob)
         if b["id"] == 0 and cue_i is None:
             cue_i = i
         elif b["id"] != 0 and obj_i is None:
@@ -464,7 +542,11 @@ def run(args):
     #      cannot influence the shot and the ask is a function of the rack.
     PARK = (HL - 1.0, 0.0)
     start = []
+    # ONE procwrite for all sixteen clones.  Sixteen separate write_mem calls are
+    # sixteen process launches plus sixteen adb round trips -- measured at 3.9 s
+    # with the table frozen for every one of them.
     parked = []
+    writes = []
     for i in range(N):
         blob = bytearray(pristine[i])
         b = parse_ball(pristine[i])
@@ -476,8 +558,10 @@ def run(args):
         struct.pack_into("<dd", blob, P.BALL_POS, px, py)
         struct.pack_into("<dd", blob, P.BALL_VEL, 0.0, 0.0)
         struct.pack_into("<i", blob, P.BALL_STATE, 1)
-        hook.device.write_mem(pid, copies[i], bytes(blob))
+        writes.append((copies[i], bytes(blob).hex()))
         start.append([px, py])
+    P.root("/data/local/tmp/procwrite %d %s"
+           % (pid, " ".join("%x %s" % w for w in writes)))
     if parked:
         log("  %d already-potted ball(s) parked at (%g, %g): %s"
             % (len(parked), PARK[0], PARK[1], parked))
@@ -508,7 +592,17 @@ def run(args):
     snap_file = "/data/local/tmp/traj_%d.bin" % pid
     snap_err = "/data/local/tmp/traj_%d.log" % pid
     snap_local = os.path.join(_scratch, "traj.bin")
-    readsnap_secs = args.timeout + 8.0
+    # The cap is only a backstop: readsnap is SIGTERMed the moment the host
+    # sampler sees rest, so this number is the longest a shot can cost, not the
+    # cost of every shot.  It used to be timeout+8, which is 22 s of sampling for
+    # a 2 s break.
+    # --quick is for the DECISION (does this shot pot?) rather than for a
+    # drawing.  The file is the cost: 10 s at 1 ms is ~62 MB pulled back over
+    # adb, and none of it changes the yes/no, since a pot is read off the final
+    # state.  Sampling at 20 ms still gives ~380 samples across a 7 s shot.
+    readsnap_secs = min(args.timeout + 8.0, 10.0)
+    if args.quick:
+        args.interval = max(args.interval, 20000)
     interval = max(1, args.interval)
     if readsnap_secs * 1e6 / interval * (BLOCK + 12) / 1e6 > args.max_mb:
         interval = int(readsnap_secs * (BLOCK + 12) / args.max_mb) + 1
@@ -526,6 +620,9 @@ def run(args):
     else:
         log("  %s is not on the device -- falling back to the adb poll" % READSNAP)
     # without the fast sampler the slow one IS the trajectory, so it has to be fast
+    # The host loop only decides WHEN TO STOP; the trajectory itself comes from
+    # readsnap at 720 Hz.  So it can poll slowly -- at 0.4 s it was costing up to
+    # a second of dead time at each end of the shot.
     poll_sleep = args.sleep if fast_mode else 0.04
 
     # ---- sample: the fast stream runs on the device, the slow one here ----
@@ -576,7 +673,11 @@ def run(args):
                 else:
                     rest_streak = 0
                     seen_motion = True
-                if seen_motion and rest_streak >= 3 and time.time() - t_release > 1.0:
+                # Two in a row, not three.  Rounds take ~8 s to settle and the
+                # three-in-a-row rule was adding a full poll interval per shot
+                # for no extra confidence -- a single at-rest read can be a
+                # timing artifact, two cannot when the poll is 0.4 s apart.
+                if seen_motion and rest_streak >= 2 and time.time() - t_release > 1.0:
                     # The HOST sampler stops here.  readsnap is NOT killed: it writes
                     # through a stdio FILE*, and a SIGKILL would drop whatever the
                     # buffer still holds.  It is left to finish its own duration,
@@ -587,11 +688,14 @@ def run(args):
         log("  slow sampler: %d samples over %.1f s"
             % (len(slow), time.time() - t_release))
         if fast_mode:
-            log("  waiting for readsnap to finish")
-            wait_readsnap(readsnap_secs + 15)
-            if P.sh("pidof readsnap").strip():
-                log("  readsnap is still running -- stopping it (SIGTERM, so it flushes)")
-                stop_readsnap()
+            # Stop readsnap NOW, not after its own duration.  The shot is over --
+            # the host sampler just watched three consecutive at-rest reads -- and
+            # the remaining ~18 s of the run is 18 s of the same three numbers.
+            # SIGTERM flushes the stdio buffer (which is why stop_readsnap uses it
+            # and not SIGKILL), so the tail is not lost.
+            log("  stopping readsnap at rest (it would have run %.1f s)"
+                % readsnap_secs)
+            stop_readsnap()
             dev.pull(snap_file, snap_local)
             try:
                 dev.pull(snap_err, os.path.join(_scratch, "readsnap.log"))
@@ -712,12 +816,18 @@ def main():
                     help="shot velocity x (overrides --power)")
     ap.add_argument("--vy", type=float, default=None,
                     help="shot velocity y (overrides --power)")
+    ap.add_argument("--quick", action="store_true",
+                    help="coarse sampling (20 ms) for a yes/no pot decision; "
+                         "the default is fine enough to draw")
     ap.add_argument("--target", type=int, default=None,
                     help="ball id to report a pot for; default is the first non-cue "
                          "in array order, which is almost never the ball aimed at")
-    ap.add_argument("--timeout", type=float, default=15.0, help="seconds to sample for")
-    ap.add_argument("--sleep", type=float, default=0.4,
-                    help="slow cross-check sampler interval, seconds")
+    ap.add_argument("--timeout", type=float, default=8.0,
+                    help="cap on sampling seconds; the sampler stops at rest, so "
+                         "this is a backstop, not the usual cost")
+    ap.add_argument("--sleep", type=float, default=0.2,
+                    help="slow cross-check sampler interval, seconds; only the "
+                         "stop decision uses it, the trajectory is readsnap's")
     ap.add_argument("--interval", type=int, default=1000,
                     help="readsnap interval floor, microseconds (default 1000)")
     ap.add_argument("--max-mb", type=float, default=120.0,

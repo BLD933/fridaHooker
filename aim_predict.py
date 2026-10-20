@@ -44,6 +44,8 @@ def main():
                     help="list every pocket/ball pair with a clear line and exit")
     ap.add_argument("--why", action="store_true",
                     help="with --scan, print the reason each pair was rejected")
+    ap.add_argument("--rack-out", default=None,
+                    help="with --scan, also write the rack as JSON")
     args = ap.parse_args()
 
     # a dry rack read needs no gate: sample_traj's own snapshot is the expensive
@@ -84,13 +86,35 @@ def main():
     if not array:
         raise SystemExit("no ball array")
 
-    rack = {}
-    for i in range(16):
-        import struct
-        ptr = struct.unpack("<Q", P.read_mem(pid, array + i * 8, 8))[0]
-        blob, _ = ST.fresh_read(pid, dev, ptr, ST.BALL)
+    # One round trip for all sixteen structs.  Reading them one at a time cost
+    # 10.7 s -- more than everything else in a scan put together.
+    import struct
+    raw = P.read_mem(pid, array, 16 * 8)
+    ptrs = struct.unpack("<16Q", raw)
+    blobs = ST.fresh_read_many(pid, dev, ptrs, ST.BALL)
+    # The ids on a valid rack are exactly 0..15, one per slot.  That is asserted
+    # rather than assumed: a leaked clone block, or an array left pointing at one,
+    # reads as sixteen structs with REPEATED ids (six balls read id=1 while it was
+    # live).  Keying on id would then silently collapse the rack to a handful of
+    # balls and every aim would be computed against a table that does not exist.
+    idblobs = []
+    for i, blob in enumerate(blobs):
+        if blob is None:
+            continue
         b = ST.parse_ball(blob)
-        rack[b["id"]] = b
+        if not ST.sane(b):
+            continue
+        idblobs.append((i, b))
+    ids = sorted(b["id"] for _, b in idblobs)
+    if ids != list(range(len(idblobs))) or len(idblobs) != 16:
+        raise SystemExit(
+            "the ball array does not hold one ball per slot 0..15 (ids %s). "
+            "The array is probably still pointing at an old clone block -- "
+            "restart the game." % (ids,))
+    rack = {i: b for i, b in idblobs}
+    if not rack or 0 not in rack or args.target not in rack:
+        raise SystemExit("rack incomplete: slots %s, asked for %d"
+                         % (sorted(rack), args.target))
     cue = rack[0]
     tgt = rack[args.target]
 
@@ -165,6 +189,9 @@ def main():
         for bid, name, gx, gy, b in rows:
             print("  ball %2d -> %s  ghost (%7.2f,%7.2f)  from (%7.2f,%7.2f)"
                   % (bid, name, gx, gy, b["x"], b["y"]))
+        if args.rack_out:
+            json.dump({str(k): {"x": v["x"], "y": v["y"], "state": v["state"]}
+                       for k, v in rack.items()}, open(args.rack_out, "w"))
         return
     px, py = POCKETS[args.pocket]
     # GHOST BALL: the cue's CENTRE must arrive one ball-diameter short of the
@@ -195,9 +222,9 @@ def main():
     # from the cue's actual spot arrives at the clone displaced by the whole gap.
     subprocess.run([sys.executable, os.path.join(HERE, "sample_traj.py"),
                     "--shooter", "%.4f,%.4f" % (cue["x"], cue["y"]),
-                    "--target", str(args.target),
+                    "--target", str(args.target), "--quick",
                     "--vx", "%.4f" % vx, "--vy", "%.4f" % vy,
-                    "--timeout", "14", "--out", args.out])
+                    "--timeout", "8", "--out", args.out])
     subprocess.run([sys.executable, os.path.join(HERE, "draw_paths.py"),
                     args.out, "-o", args.out.replace(".json", ".png")])
 

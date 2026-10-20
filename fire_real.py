@@ -32,7 +32,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--vx", type=float, default=600.0)
     ap.add_argument("--vy", type=float, default=0.0)
-    ap.add_argument("--settle", type=float, default=14.0)
+    ap.add_argument("--settle", type=float, default=14.0,
+                    help="max seconds to wait for rest (returns as soon as all "
+                         "balls are still)")
     args = ap.parse_args()
 
     pid = int(P.sh("pidof %s" % P.PKG).split()[0])
@@ -101,17 +103,59 @@ def main():
 
     freeze()
     P.write_mem(pid, cue_addr + P.BALL_VEL, struct.pack("<dd", args.vx, args.vy))
-    back = ST.parse_ball(P.read_mem(pid, cue_addr, ST.BALL))
-    print("wrote velocity; readback (%.2f, %.2f) state %d"
-          % (back["vx"], back["vy"], back["state"]))
+    # The readback is retried: adb over USB drops under the load this puts on the
+    # device, and a single failed read was being reported as "no readback", which
+    # the caller reads as a failed fire.  The shot had already been written.
+    back = None
+    for _ in range(5):
+        try:
+            back = ST.parse_ball(P.read_mem(pid, cue_addr, ST.BALL))
+            break
+        except Exception:
+            time.sleep(0.5)
+    if back is not None:
+        print("wrote velocity; readback (%.2f, %.2f) state %d"
+              % (back["vx"], back["vy"], back["state"]))
+    else:
+        print("wrote velocity; readback UNAVAILABLE (the write still went in)")
 
     release()
     print("released")
-    time.sleep(args.settle)
+    # Wait for the table to be STILL, not for a fixed clock.  A break settles in
+    # ~2 s and the old fixed 12-14 s sleep was the single largest cost in a shot;
+    # a shot that has not settled by --settle is reported, not silently truncated.
+    t0 = time.time()
+    settled = False
+    while time.time() - t0 < args.settle:
+        time.sleep(0.5)
+        still = True
+        for p in ptrs:
+            try:
+                b = ST.parse_ball(P.read_mem(pid, p, ST.BALL))
+            except Exception:
+                still = False
+                break
+            if abs(b["vx"]) > 0.5 or abs(b["vy"]) > 0.5:
+                still = False
+                break
+        if still:
+            settled = True
+            break
+    print("settled after %.1f s%s" % (time.time() - t0,
+                                     "" if settled else " (NOT at rest -- reading anyway)"))
 
     print("\nafter the break:")
     for p in ptrs:
-        b = ST.parse_ball(P.read_mem(pid, p, ST.BALL))
+        b = None
+        for _ in range(5):
+            try:
+                b = ST.parse_ball(P.read_mem(pid, p, ST.BALL))
+                break
+            except Exception:
+                time.sleep(0.8)
+        if b is None:
+            print("  ball ?  (unreadable)")
+            continue
         print("  ball %2d  (%7.2f,%7.2f)  state %d" % (b["id"], b["x"], b["y"], b["state"]))
     P.sh("pkill -9 -f holdbyte")
 

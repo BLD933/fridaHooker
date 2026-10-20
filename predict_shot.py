@@ -25,6 +25,7 @@ advances, so the ball loop only runs while balls are actually moving. The window
 therefore has to be opened by firing a shot, which is what --gesture does.
 """
 import argparse
+import json
 import os
 import struct
 import subprocess
@@ -208,8 +209,51 @@ def physics_tid(pid):
     return cands
 
 
-def pick_physics_tid(pid, base, step):
+_TID_CACHE = {}
+_TID_CACHE_FILE = "/tmp/physics_tid_cache.json"
+
+
+def _tid_from_disk(pid, step, cache_secs):
+    """The cache has to live on DISK, not in this module.
+
+    Each shot is three separate processes -- aim_predict, sample_traj and
+    fire_real -- so a module-level dict is emptied before it is ever reused and
+    the 8.5 s all-thread scan is paid three times per shot.  Keyed on the pid
+    AND the step address, so a relaunch or a rebase cannot hit a stale entry.
+    """
+    if not cache_secs:
+        return None
+    try:
+        d = json.load(open(_TID_CACHE_FILE))
+    except (OSError, ValueError):
+        return None
+    v = d.get("%d:%x" % (pid, step))
+    if not v:
+        return None
+    return int(v[0]), int(v[1]), float(v[2])
+
+
+def _tid_to_disk(tid, hits, when, pid, step):
+    try:
+        d = json.load(open(_TID_CACHE_FILE))
+    except (OSError, ValueError):
+        d = {}
+    d["%d:%x" % (pid, step)] = [tid, hits, when]
+    try:
+        with open(_TID_CACHE_FILE, "w") as f:
+            json.dump(d, f)
+    except OSError:
+        pass
+
+
+def pick_physics_tid(pid, base, step, cache_secs=600):
     """The thread that reaches the step entry, found by hit count.
+
+    The answer is cached for this pid: the scan arms a breakpoint on every one of
+    ~290 threads and takes 8.5 s, and it is asked the same question three times per
+    shot (scan, clone ask, fire).  A thread does not change identity while the
+    process lives, and the cache is keyed on the pid, so a relaunch re-scans.
+    Set cache_secs=0 to force a fresh scan.
 
     Every thread in the process is armed at once and counted, rather than being narrowed
     by name and then probed one at a time. The name filter was never the answer -- two
@@ -229,12 +273,19 @@ def pick_physics_tid(pid, base, step):
     # This module carries its own ADB_DEV/SUKEY, and a default-constructed Device would
     # re-derive them from the environment -- a second, possibly different, definition of
     # "the device". Pass them in explicitly so a scan can never land on the wrong serial.
+    key = (pid, step)
+    hit = _TID_CACHE.get(key) or _tid_from_disk(pid, step, cache_secs)
+    if hit and cache_secs and time.time() - hit[2] < cache_secs:
+        _TID_CACHE[key] = hit
+        return hit[0], hit[1]
     dev = Device(serial=ADB_DEV, sukey=SUKEY)
     counts = dev.tid_scan(pid, step)
     live = [(t, c) for t, c in counts.items() if c > 0]
     if not live:
         return None, 0
     live.sort(key=lambda kv: -kv[1])
+    _TID_CACHE[key] = (live[0][0], live[0][1], time.time())
+    _tid_to_disk(*_TID_CACHE[key], pid=pid, step=step)
     return live[0][0], live[0][1]
 
 
