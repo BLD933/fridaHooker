@@ -780,3 +780,54 @@ So the answer to "can we just use the engine and draw the ball paths" is yes, an
 projection error is smaller than a ball. What is left is not the physics. It is the per-ball
 bookkeeping and the identity assignment.
 
+
+# THE CLONE IS FAITHFUL — 0.13 units, measured against a real shot
+
+The section above said the engine simulates. This one says the *clone* simulates the same
+thing the real game does, on a real table, with a real shot. `verify_predict.py`:
+
+1. freeze the engine, snapshot the 16 real ball structs (the pristine rack)
+2. **real run** -- write velocity into the real cue, release, sample the 16 real structs
+   at ~770 Hz with `readsnap16` (they are scattered, so one contiguous read cannot cover them)
+3. **clone run** -- malloc a fresh block, copy the *same pristine blobs* in, write the same
+   velocity, redirect the 16 array pointers, sample the contiguous block with `readsnap`
+4. compare, per ball, by the ball's own `id`
+
+Shot: cue at `(-63.5, 0)` fired at `(+150, 0)` into a full rack.
+
+```
+  id  real moved  clone moved  path dev  final dev  states
+   0     120.218      120.218     0.019      0.000  1 -> 1
+   7      40.207       40.207     0.129      0.000  1 -> 1
+   5      32.181       32.181     0.001      0.000  1 -> 1
+  13      32.013       32.013     0.004      0.000  1 -> 1
+   3      13.543       13.543     0.015      0.000  1 -> 1
+  ...  (all 16 rows)
+
+  path deviation: mean 0.014   max 0.129
+  final deviation: mean 0.000   max 0.000
+```
+
+A ball is 7.6 units across. The worst deviation anywhere on any ball's path is **1.7% of a
+ball diameter**, and every ball ends at the *identical* coordinate. The clone is not an
+approximation of the engine; it is the engine, on copies.
+
+## The measurement itself was wrong twice before it was right
+
+- **Comparisons must be clock-free.** The two captures run at 766 Hz and 740 Hz with a
+  different phase, so a nearest-point query reports 1.18 units on a straight line where the
+  only real difference is where the samples happened to land. Correspondence is by **arc
+  length**: sample `i` of one run answers sample `i` of the other. That is what turned
+  1.18 into 0.019.
+- **A short pread is not end-of-file.** `readsnap` writes a record per successful read; a
+  short read yields a record whose length is not `0x1800`. Breaking on the first of those
+  truncated the clone at ~4.3 s and made the last second look like divergence.
+- **The nearest-point grid must expand until the ring cannot win.** The first version
+  stopped at the first non-empty ring, which is an upper bound, not the minimum.
+
+## What this means for prediction
+
+The residual to worry about is no longer the physics. It is everything else: which shot the
+gate route can express, whether the *game logic* (L2) accepts the result, and the per-ball
+identity assignment in the overlay. Those are bookkeeping problems, and they are open. The
+call "what will the engine do with this velocity" is closed.
