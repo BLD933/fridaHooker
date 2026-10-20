@@ -80,15 +80,39 @@ The finding is that **the code the prohibition names is still there, still reach
 still on the arming path** — so the protection is a convention in a memory file, not a
 property of the code.
 
+**Two mitigating facts, stated so the finding is not overstated:**
+
+* **The shot pipeline does not use the KPM.** `predict_shot.py`, `sample_traj.py`,
+  `aim_predict.py`, `fire_real.py` and `clear_table.py` contain no reference to `kpm`,
+  `Kpm` or `kfrida` at all. The whole-shot path is `/proc/<pid>/mem` plus ptrace, so the
+  forbidden writes are **not** on the path the game is played through.
+* **The prohibition is recorded in four of the five places that matter.** `onleave2.c`,
+  `pt_hwbreak.c`, `ptrace_onleave.c` and `hooker/ptraceleave.py` each carry the note that
+  `kf_mdscr_enable_all()` is forbidden and why. The one place it is missing is
+  **`kfrida.c` itself** — the file that contains the function. `grep -in "forbidden" kfrida.c`
+  returns nothing.
+
+**So the concrete defect is narrower than "the project is about to panic a phone":** the
+prohibition is enforced by four *other* files' comments and by the convention that the
+KPM is not loaded for a shot, and it is **not enforced where the code is**. A future edit
+to `kfrida.c` that touches the MDSCR path gets no warning, because the file does not say
+it is forbidden.
+
 **The fix (a decision, not a patch):** either
 (a) delete `kf_mdscr_enable_all()`, `kf_mdscr_restore_all()`, `kf_mdscr_ipi_set()`,
 `kf_mdscr_ipi_restore()`, `kf_dump_debug_regs()` and the `bp_regs` CLI branch, and let the
 BRK path fail silently rather than touch an MSR that panicked the device once; or
-(b) keep them behind a compile-time flag that is **off by default**, and record in the
-file why the default is off.
+(b) keep them behind a compile-time flag that is **off by default**, and put the
+prohibition **in `kfrida.c`** — at the function, and at the call site — so it travels with
+the code.
 
-Either way the prohibition belongs **in the source**, next to the code, not in a memory
-file with a stale line number.
+Either way the prohibition belongs **in the file that contains the code**, not in four
+sibling files' comments and a memory file with a stale line number.
+
+**A second observation, in the same family:** the prohibition was recorded against a
+*line number* ("line 2653", "line 2348"). The functions are now at 2886 and 2403, and the
+call site is at 2700. A prohibition pinned to a line number silently stops applying when
+the file changes — and this file has changed many times since.
 
 ---
 
