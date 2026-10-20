@@ -1,108 +1,160 @@
-# The MCRenderer crash, located statically
+# The MCRenderer crash: located, and it is ours
 
-Crash observed 2026-10-20 12:01 on pid 2306:
+Crash: 2026-10-20 12:01:30, pid 2306, tid 2602 (`MCRenderer`).
 
 ```
-Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x40 in tid 2602 (MCRenderer)
+signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0000000000000040
 Cause: null pointer dereference
-          #00 pc 0000000003cba348   (engine + 0x3CBA348)
-          #01 pc 0000000002c482cc   (engine + 0x2C482CC)
+    x0  0000000000000000      <- the dereferenced pointer
+    x20 000000754a588308      <- the caller's x20, the shared inner object
+    x26 000000758512a000      <- the ball the physics step was working on
+    #00 pc 0000000003cba348
 ```
 
-`0x3cba348` is a **runtime offset**. The Ghidra address is `offset + 0x100000` =
-**`0x3dba348`** (see STATIC-CROSSCHECK.md for the conversion and why it bites).
+## It was ours
 
-## The instruction
+`/tmp/clear_8_TM.json` was written at **12:01:04** on **pid 2306** — the crashing pid. The
+next local artifact, `/tmp/aim_wpchbgwj`, was created at **12:01:11.709** and the fault came
+at **12:01:30.138**. The game died inside a clone ask that this harness ran. It was never the
+engine's fault and never a "teardown race" in the abstract: the harness broke it.
+
+## The chain, and where the earlier version of this document was wrong
+
+An earlier version of this file blamed `FUN_03dba494`, an "unguarded" caller of the resolver,
+and called the whole thing a race with a node teardown. Both were wrong, and the tombstone
+supplied the evidence that showed it:
+
+| frame | runtime offset | Ghidra | what it is |
+|---|---|---|---|
+| #00 | 0x3cba348 | 0x3dba348 | `ldr x20,[x0,#0x40]` — the fault |
+| #01 | 0x2c482cc | 0x2d482cc | `bl 0x3dba2bc` — the resolver |
+| #02 | 0x3a95548 | 0x3b95548 | `blr x8` — the physics step calling a ball's method |
+| #03 | 0x3a958a8 | 0x3b958a8 | the shot step, `bl 0x3b94dd4` |
+
+Two corrections fell out of this:
+
+1. **The Ghidra address of frame #01 is 0x2d482cc, not 0x3c482cc.** `0x2c482cc + 0x100000 =
+   0x2d482cc`. The earlier version of this file used `0x3c482cc`, which is the same digits
+   with the `0x100000` added to the wrong half — and 0x3c482cc disassembles into perfectly
+   plausible code, which is how the mistake survived. The same class of error as the
+   `physics_step` / `IntegrateBall` mislabels in STATIC-CROSSCHECK.md.
+
+2. **Frame #01 calls the GUARDED resolver, `FUN_03dba2bc`** — not `FUN_03dba494`. The
+   "unguarded path" was never on the stack.
+
+## The defect in the resolver
+
+`FUN_03dba2bc` is 16 instructions and the `cbz` is not a guard:
 
 ```
-0x3dba338  stp x29,x30,[sp,#-0x30]!
-0x3dba348  ldr x20,[x0,#0x40]      <-- fault: x0 == 0, fault addr 0x40
+0x3dba2bc  cbz  x0, 0x3dba300     ; param_1 == NULL -> return the stub
+0x3dba2c0  stp  x29,x30,[sp,#-0x20]!
+...
+0x3dba2cc  ldr  x20,[x0]          ; x20 = *(param_1)   <- the inner object's vtable
+0x3dba2d0  mov  x19,x1
+0x3dba2d4  cbz  x20, 0x3dba2ec    ; vtable == NULL -> FALL THROUGH
+0x3dba2e8  bl   0x3db9524
+0x3dba2ec  mov  x0,x20            ; x0 = the vtable, i.e. NULL
+0x3dba2f4  ldp  x20,x19,[sp,#0x10]
+0x3dba2f8  ldp  x29,x30,[sp],#0x20
+0x3dba2fc  b    0x3dba338         ; TAIL CALL the cache with x0 = NULL
 ```
 
-So `x0` was **NULL**, and the load is `param_1 + 0x40`, *not* the ball's radius
-(`ball+0x40`). Two different structs, same offset — the coincidence is why the
-first reading was "the radius field of a null ball", which is the wrong shape of
-the right idea.
+and the cache dereferences its first argument immediately:
 
-## The function: a handle -> object lookup cache
+```
+0x3dba338  stp  x29,x30,[sp,#-0x30]!
+0x3dba348  ldr  x20,[x0,#0x40]    ; <- FAULT, x0 == 0, fault addr 0x40
+```
 
-`FUN_03dba338` decompiled:
+**The crash condition is `*(param_1) == 0`** — the *vtable* of the object `param_1` points
+at — not "param_1 is NULL" and not "param_1 + 0x40 is bad". The `cbz` branch is the faulting
+path: it is the code that says "there is no vtable", and it then calls a function that
+requires one.
+
+## What `param_1` is
+
+Frame #01 sits inside `FUN_02d48214(ball, ...)` — the method the physics step calls on a
+ball:
 
 ```c
-piVar9 = *(int **)(param_1 + 0x40);        // the cache, lazily allocated
-if (piVar9 == NULL) {
-    lock(0x548b4a8);
-    if (*(long *)(param_1 + 0x40) == 0) {  // double-checked
-        piVar9 = malloc(0x648);
-        *piVar9 = 0;                       // count = 0
-        *(int **)(param_1 + 0x40) = piVar9;
-    } else { piVar9 = NULL; }
-    unlock(0x548b4a8);
-}
-iVar1 = *piVar9;
-for (i = 0; i < iVar1; i++)
-    if (*param_2 == *(long *)(piVar2 + 2)) return piVar2[0xca];   // HIT
-... walk param_1 -> *(param_1+8) -> ... looking in each node's child list ...
-LAB: uVar10 = *puVar7;
-if (iVar1 < 100) { lock; *piVar9 = iVar1+1; store(handle, uVar10); unlock; }  // MISS: cache it
-return uVar10;
+uVar5 = *(undefined8 *)(param_1 + 0x18);       // the ball's inner object
+...
+pcVar4 = (code *)FUN_03dba2bc(uVar5, 0x44e1f68);
+(*pcVar4)(...);
 ```
 
-It is a **100-entry handle→pointer cache**, keyed on a handle in `*param_2`, and it
-fills by walking a chain of parent objects (`param_1 + 8`) and their child tables
-(`param_1 + 0x38`). A miss returns a default and caches it.
+So the chain is: **the physics step calls a method on a ball → the method resolves the ball's
+inner object → the inner object's vtable is NULL → the resolver dereferences NULL.**
 
-The function **guards `param_1 + 0x40` but never guards `param_1` itself.**
+`ball + 0x18` is the field the project has always called "load-bearing, never write". It is
+the ball's engine object: on a live rack all sixteen point at distinct objects whose first
+word is the same vtable (`0x77cdbc02f0` on pid 26879).
 
-## The caller, and the one unguarded path
+## Why the inner object's vtable was NULL: the clone shares it
 
-`FUN_03dba2bc(param_1, param_2)` — **called from 8,613 sites** — is the engine's
-general resolver, and it does guard:
+The clone is a **byte copy of the real ball** (`sample_traj.py`, the clone block is built by
+patching position, velocity and state into a copy of the real ball's 0x180 bytes). Offset
+`+0x18` is part of that copy. **So the clone's inner object IS the real ball's inner
+object** — the same engine object, reached through two pointers.
 
-```c
-if (param_1 != NULL) {
-    plVar3 = *param_1;
-    if (plVar3 != NULL && !(plVar3[4] >> 2 & 1)) { ...register... }
-    return FUN_03dba338(plVar3, param_2);
-}
-return FUN_03dba30c;              // NULL handle -> a stub that returns 0
+The tombstone proves it was reached through the clone:
+
+| register | value | what it is |
+|---|---|---|
+| `x26` | `0x758512a000` | the clone block — a `malloc`'d region, and the first clone (the cue) |
+| `x20` | `0x754a588308` | the inner object at `clone0 + 0x18` |
+| the word at `0x754a588308` | `0x0000000000000000` | **the vtable — NULL** |
+
+`0x754a588308` is also the value at `+0x18` of **the real cue** in the rack snapshot taken
+1.5 s earlier (`/tmp/aim_wpchbgwj/tm_2306_1/0.bin`, the `procread` of the pristine rack).
+The clone carried it over verbatim, and the engine had zeroed the vtable of that shared
+object in the meantime.
+
+The cue clone was at position **(50.37, 23.83)** at the fault, having started at (-63.5, 0):
+it was in flight, and the physics step called its method, and the method hit the null vtable.
+
+**So: the engine mutated the shared inner object (zeroing its vtable) while it was
+integrating the CLONE, and the clone's next call through that object faulted. The same
+object belongs to the real cue, so the real cue was corrupted too.**
+
+## What is not yet established
+
+* **Which engine action zeroes the vtable.** A ball being potted, a ball being removed from
+  play, a table reset — the run had four balls already potted (`state 4`) and the cue was
+  mid-flight, but the exact call that zeroes it was not isolated. `FUN_03dba338`'s sibling
+  `FUN_03dba494` and the 666 callers of it are the obvious place to look.
+* **Whether the real cue survived.** The process died at the fault, so the question is moot
+  for this run, but a table where the real cue's inner object was zeroed and the clone was
+  not used would show it.
+* **Whether a clone can be made safe** by giving each clone its own inner object rather than
+  the real ball's. That is the obvious fix and it is not free: the inner object is an engine
+  object with its own identity, and cloning one correctly is a different problem from
+  cloning a 0x180-byte struct.
+
+## What this changes about the harness
+
+The clone oracle's premise — "copy the ball struct, point the array at the copy, the real
+table is never written" — is **false at the level of the engine object**. The real ball's
+struct is never written; the real ball's *engine object* is shared with the clone and is
+mutated through it. Every result this harness has produced is therefore a result about a
+shot in which the real table's balls were, at the engine level, the same objects as the
+clones.
+
+That is consistent with what was actually observed: the clone and the real shot agreed to
+0.014 units on the path and potted the same ball three times out of three. The agreement was
+real. It was also, in the end, obtained by handing the engine a table whose balls were
+aliases of the real ones — and that is what finally killed the process.
+
+## Reproducing the evidence offline
+
+The tombstone and the rack snapshot are both on disk; the claim can be re-derived with no
+device:
+
+```
+tombstone:  /tmp/t24.txt                       (lines 11-13, 306-320, 396-412)
+rack snap:  /tmp/aim_wpchbgwj/tm_2306_1/0.bin  (the real cue, +0x18)
+run times:  /tmp/clear_8_TM.json               (pid 2306, 12:01:04)
 ```
 
-This is the path the **physics** uses. The ball fetch is:
-
-```
-0x3b94f50  ldr  x26,[x8,x27,LSL #3]   ; the ball pointer
-0x3b94f5c  bl   0x3dba2bc             ; resolve its vtable/handle
-0x3b94f6c  blr  x8                    ; CALL THE RESULT, unconditionally
-0x3b94f70  tst  w0,#0xff              ; then test the returned byte
-```
-
-The second caller is where the guard is missing:
-
-```c
-void FUN_03dba494(long param_1)
-{
-  FUN_03dba338(*(undefined8 *)(param_1 + 8));   // no NULL check on the loaded field
-}
-```
-
-## Why this is the likely cause of the intermittent deaths
-
-The engine treats a failed resolve as "returns 0" rather than "does not happen":
-`FUN_03dba30c` is a 20-byte stub that returns 0, and the physics immediately
-executes `blr x8` on it. A null object entering through `FUN_03dba494` — which
-passes `*(param_1+8)` unchecked — hits the cache with `param_1 == NULL` and faults
-on the very first load, exactly at `+0x40`.
-
-This fits the observed shape: it is **not** tied to a particular shot, it lands in
-`MCRenderer`, and it is rare. An object-graph lookup that walks parent chains will
-race with anything that tears down or re-creates a node while the physics thread is
-resolving through it — which is precisely what writing the ball array is.
-
-## What this does not yet prove
-
-The static argument says **how** the crash can happen, not that a given run caused
-it. Closing that needs the faulting value of `x0` — from a tombstone unwind or a
-watchpoint on the array during a fire — and that has not been captured. Until it
-is, "the array write tears down a node the resolver is walking" is a hypothesis
-with a mechanism behind it, not a measured fact.
+`tombstone_24` came from `/data/tombstones/` on the device.
