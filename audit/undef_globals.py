@@ -139,6 +139,11 @@ def loads_outside_nested(fn):
     shows up as 'run reads addr'.  The nested function is checked separately,
     with its own scope.
     """
+    return loads_in_statements(fn.body)
+
+
+def loads_in_statements(stmts):
+    """Names LOADED in these statements, not descending into nested defs/lambdas."""
     out = []
 
     def visit(node):
@@ -150,7 +155,7 @@ def loads_outside_nested(fn):
                 out.append(child)
             visit(child)
 
-    for stmt in fn.body:
+    for stmt in stmts:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef,
                              ast.ClassDef, ast.Lambda)):
             continue                          # checked separately
@@ -222,6 +227,14 @@ def walk_file(path, out):
     mod = Scope(None, "module")
     collect_bindings(tree.body, mod)
     module_names = set(mod.names)
+    # ---- module scope: the statements that run at import time
+    for n in loads_in_statements(tree.body):
+        if n.id in BUILTINS or n.id in MODULE_DUNDERS or n.id in module_names:
+            continue
+        if any(n.id in comprehension_targets(c) for c in ast.walk(tree)
+               if isinstance(c, COMPREHENSIONS)):
+            continue
+        out.append((path, n.lineno, "<module>", n.id))
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             check(node, mod, module_names, path, out)
