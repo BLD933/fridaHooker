@@ -188,6 +188,18 @@ BALL = Struct(
     "ball", 0x180,
     [
         Field(0x10, "f64", "halfwidth"),     # 136.0 -- the validator
+        Field(0x18, "u64", "instance"),      # the ball's engine instance -- SEE BELOW
+        # `instance` is the ball's per-ball ENGINE OBJECT, and it is the field
+        # that decides whether a clone is safe.  Its first word is a CLASS
+        # pointer shared by all sixteen balls; the instance itself is per-ball.
+        #
+        # The engine free()s that instance when it takes the ball out of play.
+        # A freed instance is a recycled glibc chunk whose first word is the
+        # free-chunk poison, so the class pointer reads as NULL -- and the
+        # physics step then calls through it and faults.  That is the
+        # MCRenderer SIGSEGV of 2026-10-20, and it is why the clone (which
+        # copies the instance POINTER) must never be built from a rack whose
+        # instances have been released.  See CRASH-LOCATED.md.
         Field(0x20, "f64", "pos_x"),
         Field(0x28, "f64", "pos_y"),
         Field(0x30, "f64", "vel_x"),
