@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/system/bin/sh
 # Probe a list of addresses on one thread in a single device-side pass.
 #
 # Built because each P.sh call costs a root prompt plus adb (~10 s of wall clock), so N

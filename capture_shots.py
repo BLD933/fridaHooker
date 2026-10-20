@@ -27,7 +27,6 @@ import sys
 import time
 
 sys.path.insert(0, "/home/bld/fridaHooker")
-sys.path.insert(0, "/home/bld/fridaHooker/.claude/worktrees/engine-hunt")
 
 import predict_shot as P
 
