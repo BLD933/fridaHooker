@@ -58,8 +58,14 @@ in memory the game owned. Two placements were tried and both failed:
 
 The game's own allocator is reachable in principle — the decompilation shows
 `func_0x043f6480` is `malloc` and `FUN_03a95f10` allocates fixed structures at startup — but
-calling it requires executing code in the process, which requires writing `.text`, which
-AppDome kills ("security threat detected").
+> **Retracted (2026-10-18).** This paragraph used to read: *"calling it requires executing
+> code in the process, which requires writing `.text`, which AppDome kills"*. Neither half
+> holds. `PtraceLeave` already writes registers without touching code, and a ptrace attach
+> to the physics thread (`MCRenderer`) has since been **measured to survive** — attach, run,
+> hold stopped, detach, game alive afterwards. No `.text` write is involved. See
+> `SURVIVES-TRACING.md`. What the Appdome analysis actually shows is a maps-plus-byte-compare
+> integrity check over executable mappings **that have a pathname**, which a data write to
+> anonymous memory does not violate.
 
 There is no Lua or JavaScript VM in the image to script through: the verified live dump
 contains no `luaL_newstate`, no `lua_pcall`, no `ScriptingCore`.

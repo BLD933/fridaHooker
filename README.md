@@ -7,16 +7,30 @@ up, with no gesture required.
 
 ```sh
 python3 predict_open.py 250 0      # vx vy: inject an impulse and report the outcome
-python3 aim2d.py                   # sweep velocity -> distance, 2D map
+python3 capture_shots.py            # sweep velocity, record the 16-ball outcome
 ```
 
 `ADB_DEV` pins the device serial if more than one is attached.
 
+`aim2d.py`, the velocity → distance map, is in [`archive/`](archive/) — the reach curve it
+plotted is recorded in `docs/CONSOLIDATED.md` §5.
+
 ## Read this first
 
-**[`docs/CONSOLIDATED.md`](docs/CONSOLIDATED.md)** — everything measured and confirmed,
-plus the four claims that were retracted and why. Start here; it supersedes the other
-docs.
+Start with **[`ASKING-WORKS.md`](ASKING-WORKS.md)** — a chosen ball, at a chosen position,
+was pocketed on demand by writing velocity and state through the gate. That is where the
+project currently stands.
+
+**`WHY-RESTORE-CRASHES.md`** explains why restoring the real balls is not a safe operation,
+and why cloning is mandatory rather than optional.
+
+**`CONTROL-STATE.md`** has the pinned chain — the gate, the ball array, the per-ball
+integrator — with the trap route's closure by AppDome recorded honestly.
+
+`docs/CONSOLIDATED.md` is the 2026-10-13 baseline: still accurate on the mechanism, the
+struct and the chain, but **wrong on two points the newer docs correct** — it predates the
+restore crash, and `AIM-RESEARCH.md` §3 refutes its §9 conclusion that the aim is
+necessarily out-of-process.
 
 `docs/CALLING-GAME-PHYSICS.md` — full disassembly and the long measurement history.
 `docs/GHIDRA-SETUP.md` — why Ghidra's analysis wedged, and the fix.
@@ -32,14 +46,23 @@ high makes the game simulate an idle table. `holdbyte` rewrites it at ~460k writ
 the device, which outruns the engine's ~700 Hz.
 
 With the gate open, the ball array is read out of `/proc/<pid>/mem`, an impulse is written,
-and the engine integrates it. Every ball byte is restored afterwards.
+and the engine integrates it.
+
+**Restoring over a real ball is not safe, and this is measured, not feared.** Pocketing a
+ball changes the engine's container: the struct at that address is no longer the ball it
+was, the freed block is reused, and writing the previous occupant's 384 bytes over it
+corrupts whatever now lives there. The engine then dereferences a heap string as a pointer
+and the process dies on the physics thread. `predict_open.py` still restores and still works
+on an intact rack — but any route that pockets a ball and then restores is unsound. See
+[`WHY-RESTORE-CRASHES.md`](WHY-RESTORE-CRASHES.md). The safe form is to run the shot on
+copies, which is why cloning is mandatory rather than optional.
 
 ## Tooling
 
 | tool | what it is |
 |---|---|
 | `predict_open.py` | the main event: hold gate, capture, inject, report, restore |
-| `aim2d.py` | velocity → distance map |
+| `capture_shots.py` | capture real shot outcomes into `captures/`, as a fitted dataset |
 | `predict_shot.py` | library + the `Gate` context manager |
 | `holdbyte.c` | device-side byte writer, SIGALRM-bounded |
 | `shotwatch.c` | device-side watcher — catches a shot in ~2 s |
@@ -81,7 +104,31 @@ control that never executed, and the document asserting it has been replaced by
 
 ## Not working
 
-We cannot aim a shot. The angle and power are computed in code that is not part of this
-engine image — the only in-engine writer of the physics gate byte is provably dead code,
-and neither `physics_step` nor `IntegrateBall` contains any trig. Details and the remaining
-lead are in `docs/CONSOLIDATED.md` §9.
+**We can ask the engine a question, but we cannot search.** A chosen ball, at a chosen
+position, pockets on demand — write velocity at `+0x30` plus `state=2` at `+0xA4`, hold the
+gate, read `state=4`. See [`ASKING-WORKS.md`](ASKING-WORKS.md).
+
+What is closed is *repeating* it cheaply. Every route that writes the real ball structs and
+restores them is unsound (above), so a search has to run on **copies** — and the two
+placements tried both died, because the copies sat in memory the game's allocator
+reclaimed. The safe placement is memory the game itself allocates, and reaching it needs
+code execution in the process.
+
+**That is no longer believed to be blocked.** `SURVIVES-TRACING.md` measures a ptrace
+attach to the physics thread (`MCRenderer`) surviving — attach, run, hold stopped, detach,
+game alive afterwards — with no `.text` write anywhere in it. The earlier claim that this
+"requires writing `.text`" was wrong and is retracted there and in
+[`WHY-RESTORE-CRASHES.md`](WHY-RESTORE-CRASHES.md). What the next step needs is a
+`NativeFunction`-shaped register call, not a VM.
+
+Two things to know before trying it. The **main thread is watched**: freezing it alone for
+~3.5s kills the game, no ptrace involved — so instrument the physics thread, never the UI
+thread. And the attach is still visible as `TracerPid`, which this build did not act on but
+which AWAKE records as one of Appdome's anti-debug signals.
+
+One lead is still open. [`AIM-RESEARCH.md`](AIM-RESEARCH.md) finds the existing cheats nudge
+a plain float32 (`2.475`, the aim line length) via `pwrite` — the same `/proc/pid/mem` route
+the gate uses, which survives. That suggests the aim is reachable without any trap, and
+refutes `docs/CONSOLIDATED.md` §9's conclusion that the computation must be out-of-process.
+The proposed first step is a read-only scan for that float, which either lands or refutes
+the approach.

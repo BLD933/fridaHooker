@@ -1,10 +1,10 @@
 # hooker
 
-Hardware-breakpoint hooking for Android arm64 processes, plus the profiling stack needed
-to find code worth hooking in a packed binary.
+Hardware-breakpoint hooking, profiling and function-calling for Android arm64
+processes.
 
-35 exports. General — nothing here knows what any particular game is; target specifics
-live in `hooker/targets/` and are imported explicitly.
+**40 exports.** General — nothing here knows what any particular game is; target
+specifics live in `hooker/targets/` and are imported explicitly.
 
 ```python
 from hooker import Hook
@@ -23,19 +23,24 @@ with hook.gate(byte_addr, 1) as g:            # hold a byte; verified before ent
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
 - [The five rules](#the-five-rules)
+- [Examples](#examples) — one runnable file per feature
 - [API by layer](#api-by-layer)
-  - [Device](#device--adb-and-su)
-  - [Hook](#hook--the-target)
-  - [Watch](#watch--breakpoints)
-  - [Method](#method--observation-with-a-control)
-  - [Memory](#memory--typed-reads-and-writes)
-  - [Gate](#gate--hold-a-byte)
-  - [profile](#profile--simpleperf)
-  - [HotRegionHunter](#hotregionhunter--find-hot-code)
-  - [SymbolResolver](#symbolresolver--read-a-packed-image)
-  - [Interceptor](#interceptor--frida-shaped-hooks)
-  - [PtraceLeave](#ptraceleave--text-free-writes)
-  - [Kpm](#kpm--kernel-patch-bridge)
+  - [`Device`](#device--adb-and-su)
+  - [`Hook`](#hook--the-target)
+  - [`Watch`](#watch--breakpoints)
+  - [`Method`](#method--observation-with-a-control)
+  - [`Memory`](#memory--typed-reads-and-writes)
+  - [`Gate`](#gate--hold-a-byte)
+  - [`Call`](#call--invoke-a-function-in-the-target)
+  - [`SoFile`](#sofile--the-so-loader)
+  - [`profile`](#profile--simpleperf)
+  - [`HotRegionHunter`](#hotregionhunter--find-hot-code)
+  - [`SymbolResolver`](#symbolresolver--read-a-packed-image)
+  - [`Resolver`](#resolver--names-for-addresses)
+  - [`Interceptor`](#interceptor--frida-shaped-hooks)
+  - [`PtraceLeave`](#ptraceleave--text-free-writes)
+  - [`Kpm`](#kpm--kernel-patch-bridge)
+  - [Capture and replay](#capture-and-replay)
 - [Device binaries](#device-binaries)
 - [Errors](#errors)
 - [Verification tiers](#verification-tiers)
@@ -54,7 +59,7 @@ each one can be used for.
 |---|---|---|---|---|
 | **perf** (`Watch`) | no | ~0.12 µs/trap, invisible to the target | every hit from arming on | reading |
 | **KPM** (`Kpm`, `Interceptor`) | **yes** — plants a 4-byte `BRK` | ~µs, in-kernel | standing: every call | the only write that keeps up with a 700 Hz thread |
-| **ptrace** (`PtraceLeave`) | no | ~50 µs per stop, thread frozen | **one call** | a `.text`-free write, on a target you can slow down |
+| **ptrace** (`PtraceLeave`, `Call`) | no | ~50 µs per stop, thread frozen | **one call** | a `.text`-free write, on a target you can slow down |
 
 `perf_event_open` with `PERF_TYPE_BREAKPOINT` programs the arm64 debug registers. Nothing
 is written to code and no signal reaches the target's userspace, which is why every *read*
@@ -63,10 +68,12 @@ here goes through it.
 A hardware breakpoint **does not stop the thread** — the kernel consumes the exception and
 execution continues. That single fact drives three things in this package: a write
 through perf cannot be applied per-call, the KPM's write is standing rather than
-per-call, and `PtraceLeave` is the only route to a per-call write without touching code.
+per-call, and `PtraceLeave` and `Call` are the only routes to a per-call write without
+touching code.
 
 `perf_reg_value()` caps at `PERF_REG_ARM64_MAX` (33 = x0..x30, sp, pc). Float and SIMD
-registers are not readable or writable through it.
+registers are not readable or writable through it — but they are through ptrace, which
+serves `NT_PRFPREG` as a separate regset (528 bytes, measured).
 
 ---
 
@@ -76,6 +83,7 @@ registers are not readable or writable through it.
   kernel 4.19.191 (arm64).
 - **Host**: Python 3.10+, `adb` on PATH, the Android NDK for the device binaries.
   `capstone` for disassembly, `aarch64-linux-gnu-{objdump,nm}` for packed images.
+  `pyelftools` and `unicorn` for the `.so` loader's host-side tests.
 - **Set the serial** if more than one device is attached — `Device` refuses to guess:
 
   ```sh
@@ -172,6 +180,26 @@ Every export carries a [verification tier](#verification-tiers), and a test fail
 
 ---
 
+## Examples
+
+Every feature has a runnable file in [`examples/`](examples/). They are numbered in the
+order the layers stack, and each one is a complete program rather than a fragment.
+
+| file | covers |
+|---|---|
+| [`01_device_basics.py`](examples/01_device_basics.py) | `Device`: shell, pid/tid, threads, reads, mapping questions, the three refusals |
+| [`02_memory_and_gate.py`](examples/02_memory_and_gate.py) | `Memory`: typed reads, `bind()`, `save`/`restore`/`verify`; `Gate`: holding a byte |
+| [`03_watch_and_method.py`](examples/03_watch_and_method.py) | `Watch`: traps, registers, `valid()`; `Method`: observation with a control |
+| [`04_call_a_function.py`](examples/04_call_a_function.py) | `Call`: a park gadget, calling with int and float args, `load_so()`, `free()` |
+| [`05_profile_and_hunt.py`](examples/05_profile_and_hunt.py) | `profile`, `HotRegionHunter`, `SymbolResolver` |
+| [`06_recording_and_symbols.py`](examples/06_recording_and_symbols.py) | capture/replay, `SymbolTable`, `ModuleMap`, `RegionMap`, `Resolver` |
+| [`physics_gate.py`](examples/physics_gate.py) | the whole shot-predicting flow, end to end |
+| [`probe_sites.py`](examples/probe_sites.py) | batch-probing several addresses in one device pass |
+| [`find_and_watch.py`](examples/find_and_watch.py) | finding a function by byte pattern, then watching it |
+| [`methodology.py`](examples/methodology.py) | the measurement discipline, as assertions |
+
+---
+
 ## API by layer
 
 ### `Device` — adb and su
@@ -212,8 +240,11 @@ hook.thread_reaching(addr)                       # the tid running this, by CPU 
 hook.capture_at(addr, ["x0", "x1"])              # register dict at one hit
 hook.exit_at(addr, depth=8)                      # entry + return value + frame chain
 hook.capture_multi([a, b])                       # several sites, one arming
+hook.capture_backtrace_multi([a, b], depth=16)    # callers, same trap window
 
-hook.gate(byte_addr, 1)                          # context manager, see Gate
+hook.gate(addr, 1)                               # context manager, see Gate
+hook.kpm()                                       # the kernel-patch bridge
+hook.interceptor()                               # Frida-shaped hooks
 ```
 
 ### `Watch` — breakpoints
@@ -228,6 +259,8 @@ w.watch_data(tid, addr, length=8, mode="w")         # data watchpoint
 w.bt_trap(tid, addr, depth=16, chase=...)          # frame walk + struct decode
 w.sample(tid, addr, secs=12)                       # distribution, not just a count
 w.liveness(tid, [a, b], control=ctl)                # counts, control enforced
+w.count(tid, addr, control=ctl)                    # a count you can trust
+w.count_unchecked(tid, addr)                       # the bare number
 ```
 
 `WatchResult` carries `traps`, `regs`, `slot_order`, `frames`, `lost`, `lapped`,
@@ -236,7 +269,9 @@ w.liveness(tid, [a, b], control=ctl)                # counts, control enforced
 - `.fired` — `traps > 0`
 - `.complete` — the sample set is known to be whole (`lost`/`lapped` reported and zero)
 - `.valid()` — *why not to believe it*, as a list of strings
+- `.first()` — the first hit's registers, or `None` (never a fabricated zero)
 - `.writer()` — for a data watchpoint, the instruction that faulted
+- `.chain(base)` / `.named_frames(base)` — the backtrace, symbolized
 
 `POOL_SIZE` is 6, read from `ID_AA64DFR0_EL1.BRPs` on the device rather than assumed.
 It is a ceiling, not a target: every armed site traps the thread.
@@ -255,6 +290,13 @@ with hooker.Method(hook) as m:
     m.validate_filter(hits, control_result=ctl_hits)   # rule 5
 ```
 
+`Observation` carries `fired`, `traps`, `control_traps`, `first()`, `values(reg)` and
+`writer()`.
+
+The `control` is an **address** known to fire. `HotRegionHunter.hunt()` takes a
+`(tid, addr)` **tuple** instead, because it has to find the thread first; `Method` accepts
+either spelling, so passing the wrong one is not a `TypeError` in the middle of a run.
+
 ### `Memory` — typed reads and writes
 
 ```python
@@ -270,6 +312,10 @@ mem.restore(gold)                        # returns how many were restored
 mem.verify(gold)                          # addresses that still differ
 ```
 
+`bind()` takes the pointer range from `/proc/<pid>/maps`. Without it the range is a
+hardcoded default, and a pointer walk can return **zero elements with no error** — the
+first pointer read as a null slot and the walk stopped.
+
 `save()` exists so you can put things back. It therefore **refuses** to return a snapshot
 missing an address: a partial snapshot would restore silently and report success.
 `save_partial()` is there when a partial snapshot is what you actually want.
@@ -284,7 +330,68 @@ with hook.gate(addr, 1) as g:
 
 Holding one byte can make a target simulate on demand. The gate **verifies its own hold on
 entry** — a holder that silently failed produces measurements of a closed gate, which is
-exactly what this prevents. `__exit__` cannot raise, so the mutation is always undone.
+exactly the confusion this package exists to prevent. `__exit__` cannot raise, so the
+mutation is always undone.
+
+### `Call` — invoke a function in the target
+
+```python
+with hooker.Call(dev, pid=pid, tid=mcrenderer) as c:
+    c.gadget_in(region=(engine_base, engine_hi))   # a park gadget inside the target
+    c.call(engine_base + 0x2C3D9C0)                # -> 26
+    c.call(engine_base + 0x2BFF190, [8])           # -> 448, from `add x0,x0,#0x1b8`
+    c.call(fmul, [2.5, 4.0], fp=True)              # -> 10.0, args in d0/d1
+```
+
+Frida's `NativeFunction`, and the only way to run a function in the target without writing
+code. The function runs **for real** — real heap, TLS and globals; its side effects are
+real. Only where it returns to is redirected: `x0..x7` = args, `x30` = a branch-to-self
+gadget, `PC` = the function.
+
+**The gadget has no default.** `x30` must point into the *target's* address space, so
+`gadget_in()` scans for an aligned `b .` and **refuses** rather than guessing. Bound the
+scan with `process_name=` or `region=` — for an unpacked image, which shows in maps as
+`(deleted)`, `region=` is the only option that works. Alignment is not cosmetic: an
+unaligned scan of one engine dump found 6982 hits for the `b .` word of which 4 were
+instructions.
+
+**Give it the working thread, not the UI thread.** This stops whatever thread it is handed.
+A target with a main-thread liveness watchdog dies when its UI thread is frozen — measured
+at ~3.5s on `com.miniclip.eightballpool`, with no ptrace involved.
+
+`NT_PRFPREG` is saved and restored alongside `NT_PRSTATUS`. A float-heavy callee destroys
+d0-d31 while returning the correct answer, so a tracer that restores only the GPRs corrupts
+the target's arithmetic invisibly.
+
+Costs thread-stop latency per call, bounded by the poll interval (2ms). Cheap for reading a
+value; ruinous in a hot loop.
+
+### `SoFile` — the `.so` loader
+
+```python
+so = hooker.SoFile("/tmp/payload.so")
+so.symbols["add3"]        # the symbol's vaddr
+so.span                   # how many bytes the loaded image needs
+so.needs()                # the symbols it imports -- what a resolver must supply
+so.relocate(base, resolve) # the 8-byte writes that fix it up
+so.layout(base)           # {address: bytes} to write
+```
+
+A `.so` is not a flat blob. Its segments have distinct virtual addresses, its image must
+be sized by `memsz` (the `.bss` tail is in the last segment), and its imports need their
+addresses written into the GOT before they can be called.
+
+**The load base is the mapping start MINUS the mapping's file offset** — not the mapping
+start. On this device's libc the gap is `0x48000`, and using the mapping start put a live
+call into the middle of unrelated code.
+
+An unresolved import is **refused**, not skipped: a GOT slot left pointing at the dynamic
+resolver jumps into a function that is not there. An unsupported relocation type is
+**named**, not ignored.
+
+`Call.load_so()` does the device half; `SoFile` is the arithmetic, and is proven on the
+host by executing a relocated library in Unicorn (`tests/test_so.py`, including a mutation
+test that shows the relocations are load-bearing).
 
 ### `profile` — simpleperf
 
@@ -340,6 +447,9 @@ hot in a way that matters.
 A region the profiler saw and the probe does not is returned with `verified=False` rather
 than dropped — *"the profiler and the breakpoint disagree"* is a finding.
 
+`HotRegion` carries `center`, `addresses`, `total_samples`, `per_event`, `traps`,
+`verified`, `dso` and `mapping`.
+
 ### `SymbolResolver` — read a packed image
 
 ```python
@@ -364,6 +474,27 @@ Disassembly still works, via `-b binary -m aarch64` — the executable segment h
 **confidence**, because a prologue is a resemblance and a branch target is a construction;
 neither is a measurement until a breakpoint at the candidate agrees.
 
+### `Resolver` — names for addresses
+
+```python
+res = hooker.resolver(device=dev)
+res.set_device(dev)
+r = res.resolve(addr, engine_base=base)
+r.resolved()      # bool
+r.label()         # a human name, or a stated reason there is none
+res.notes()       # what the resolver knows and does not
+
+res.pull_library(path)   # cache a .so for symbol lookups
+res.load_ghidra(path)    # load a Ghidra export
+res.chain(frames)       # symbolize a backtrace
+res.format_chain(frames)
+```
+
+`LibSymbols` is one library's symbol table: `len()`, `lookup(offset, max_delta)`. It is
+built from a file by pyelftools with an `nm` fallback, and an **empty table with a stated
+reason** rather than an exception — "this library is stripped" and "my tool crashed" are
+different and only one of them is useful.
+
 ### `Interceptor` — Frida-shaped hooks
 
 ```python
@@ -374,6 +505,8 @@ ic.attach(func, on_enter=my_hook, on_leave=None)
 `on_enter(args)` and `on_leave(retval)` — the shape a Frida script expects. Requires the
 KPM module resident, and **writes `.text`**: the BRK+XOL engine plants a 4-byte `BRK` via
 `access_remote_vm(FOLL_WRITE|FOLL_FORCE)`. Standing, not per-call.
+
+`Invocation` carries `set_arg(index, value)` and `set_retval(value)`.
 
 ### `PtraceLeave` — `.text`-free writes
 
@@ -392,8 +525,9 @@ hardware breakpoint would have applied it to every subsequent call.
 Costs one ptrace stop per instruction. That is for *control*, not observation.
 
 **It is exposed.** An attach shows as `State: t (tracing stop)` and `TracerPid: <pid>` in
-`/proc/<pid>/status`, as root and as an ordinary shell. Against an integrity checker that
-reads `TracerPid`, the module must mask `proc_pid_status` first.
+`/proc/<pid>/status`, as root and as an ordinary shell. On this build the game did not
+act on it — but AWAKE records `TracerPid` as one of Appdome's anti-debug signals, so
+treat that as unproven rather than as safe.
 
 ### `Kpm` — kernel-patch bridge
 
@@ -406,6 +540,28 @@ kpm.detach()          # RELEASE YOUR RULES
 
 **Writes `.text`.** Two rules per exit-capture, and the pool is small — a leaked rule
 makes every later probe read `NOT ARMED`. `detach()` before re-attaching.
+
+### Capture and replay
+
+```python
+rec = capture_live(dev, tool="rdwatch", raw=raw, addrs=[addr], tid=tid)
+path = save_recording(rec, "/tmp/cap.json")   # a RECORDING (raw text)
+
+result = replay(path)          # one site -- takes a path or a dict
+results = replay_multi(path)   # several
+```
+
+`capture_live` returns a **recording** — a dict of raw text — and `save_recording` writes
+one. `save_capture`/`load_capture` are the other pair: they write and read a **parsed**
+`WatchResult`. Mixing the two is a `TypeError`.
+
+A replay is **not a measurement** and must never be reported as one. It says only that
+these bytes came out of a tool once; it cannot say the gate was held or the tid was right.
+A replayed `WatchResult` carries `replay=True`, and there is deliberately no "replay this
+and give me the answer" entry point.
+
+The raw text is stored, not the parsed fields — so the thing under test is the *parse*,
+and a fixture cannot drift from what the tool actually prints.
 
 ---
 
@@ -427,6 +583,9 @@ in the build is running code that may no longer match its source.
 | `onleave2` | the `.text`-free hook itself (ptrace, single-steps `NT_PRSTATUS`) |
 | `ptrace_onleave` | the older tracer behind `PtraceLeave`, kept as its reference |
 | `pt_spin`, `pt_text` | its target, and the `.text` hasher that must be able to fail |
+| `pt_call` | the `NativeFunction` primitive behind `Call` |
+| `pt_target_call` | its control: four functions whose answers are known in advance |
+| `pt_tolerate` | measures whether a target survives being traced |
 
 `hooker/devexec.py` guarantees no probe outlives the script that started it. `timeout`'s
 direct child is the shell `su` runs, so a probe is a **grandchild** it never signals — not
@@ -443,6 +602,8 @@ even with `-s KILL`. A leaked probe holds a thread's six execute-breakpoint slot
 | `ResolveError` | a dump or offset that cannot be resolved |
 | `KpmError` | the module refused the command, or never answered |
 | `PtraceLeaveError` | the ptrace hook could not arm or land |
+| `CallError` | the call could not be made, or no gadget was found; never a default result |
+| `SoError` | a `.so` could not be parsed or fixed up; carries its own reason |
 | `StaleAddressError` | an address from a previous launch |
 | `Violation` | a control was silent, so a measurement is void |
 | `ValueError` / `RuntimeError` | argument validation, before any round trip |
@@ -461,9 +622,15 @@ export no tier covers.
   `HotRegionHunter`, `HotRegion`, `SymbolResolver`
 - **Device-verified, single-threaded loop** — `Interceptor`, `Invocation`, `PtraceLeave`,
   `PtraceLeaveError`
+- **Device-verified, live game** — `Call`, `CallError` (arbitrary functions called on
+  `com.miniclip.eightballpool`'s physics thread, arguments and return values exact, game
+  alive and uncrashed afterwards)
+- **Device-verified, and also host-verified by execution** — `SoFile`, `SoError` (the `.so`
+  loader: parsed, relocated and *executed* in Unicorn on the host; loaded and called on
+  the device)
 - **Host-unit-tested only** — `SymbolTable`, `ModuleMap`, `RegionMap`, `mask_for`,
   `Violation`, `KpmError`, `capture_live`, `replay`, `replay_multi`, `save_capture`,
-  `load_capture`, `Resolver`, `LibSymbols`, `resolver`, `ParseError`,
+  `load_capture`, `save_recording`, `Resolver`, `LibSymbols`, `resolver`, `ParseError`,
   `MemoryReadError`, `ResolveError`
 
 A green unit suite proves the logic is self-consistent. It does not prove the logic is
@@ -478,11 +645,12 @@ Measured on this device, not inferred:
 | | |
 |---|---|
 | `NT_ARM_HW_BREAK` | **ENOSPC** — a valid address gives ENOSPC, address 1 gives EINVAL, so the kernel validates before consulting slots. The execute pool for ptrace is empty. |
-| Float/SIMD through perf or the KPM | `perf_reg_value()` caps at x30; `struct pt_regs` has no `d0`. **ptrace's `NT_PRFPREG` can** (528 bytes) — this package does not yet expose that read. |
+| Float/SIMD through perf or the KPM | `perf_reg_value()` caps at x30; `struct pt_regs` has no `d0`. **ptrace's `NT_PRFPREG` can** (528 bytes) — and this package does expose that read. |
 | Per-call KPM writes | impossible: a hardware breakpoint does not stop the thread, so a write through it is standing. |
 | Undetectable ptrace | not possible. `TracerPid` is visible to root and to an ordinary shell. |
 | Symbols in a packed image | unreachable on this build — section headers past EOF, dynamic table past EOF. Use disassembly. |
 | More than 8 KPM rules | the pool is small and leaks are silent. `detach()`. |
+| Freezing a main thread | kills this game in ~3.5s, with no message. Use the physics thread. |
 
 ---
 
@@ -496,6 +664,8 @@ python3 tool_check.py                 # Device, Hook
 python3 tool_check2.py                # Watch, KPM writes, Memory
 python3 tool_check3.py                # PtraceLeave
 python3 tool_check4.py                # the remaining exports
+sh call_check.sh                      # the .so loader, against a known-answer target
+sh tolerance_check.sh                 # whether a target survives being traced
 ```
 
 Every driver **proves its probe before believing a result**: it reads a known-hot address
