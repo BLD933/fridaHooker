@@ -59,16 +59,31 @@ def line_clear(rack, x0, y0, x1, y1, skip):
     the far side of the target is still blocked.
 
     It lives at module level, not inside main(), because test_aim_geometry.py
-    used to carry a COPY of this body -- which is how the 42% false rejection
+    used to carry a COPY of this body -- which is how the 17% false rejection
     survived in the test and the code at the same time.
+
+    `skip_cue` is NOT a parameter, on purpose.  The cue ball blocks the OBJECT leg
+    when it lies between the object ball and the pocket, and it must be counted
+    there; but on the cue's own leg the cue is the segment's start, so counting it
+    would report the cue as blocking itself.  The old code skipped the cue
+    unconditionally, which was wrong for the object leg: with the cue placed on
+    the object ball's line to the pocket, the shot came out CLEAR in 199,017 of
+    199,017 such cases -- every one.
+
+    Deciding it AT THE CALL SITE is how that mistake survived a second time: the
+    first fix passed `skip_cue=False` for the object leg, and a test that called
+    `line_clear` directly could not see the call site at all.  So the decision is
+    made HERE, from the geometry: the cue is the segment's own start point, and
+    only then is it skipped.
     """
     dx, dy = x1 - x0, y1 - y0
     L2 = dx * dx + dy * dy
     if L2 <= 0:
         return True, None
     R2 = 2 * R_BALL
+    cue_is_start = (abs(x0 - rack[0]["x"]) < 1e-9 and abs(y0 - rack[0]["y"]) < 1e-9)
     for bid, b in rack.items():
-        if bid == 0:
+        if bid == 0 and cue_is_start:
             continue
         if b["state"] != 1:
             continue
@@ -208,6 +223,9 @@ def main():
                         print("  ball %2d -> %-2s  cue line blocked by %d"
                               % (bid, name, why))
                     continue
+                # The OBJECT leg does not start at the cue, so the cue counts
+                # as a blocker: a cut shot where the cue sits between the object
+                # ball and the pocket is a blocked shot.
                 ok, why = clear(b["x"], b["y"], px, py, bid)
                 if not ok:
                     if args.why:

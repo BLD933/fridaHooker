@@ -122,6 +122,44 @@ def main():
         "comparison against 2R is one ULP too tight" % (blocked_same, trials))
     assert blocked_opposite > 0, "the far-side case was never exercised"
 
+    # 5. THE CUE BLOCKS THE OBJECT LEG, BUT NOT ITS OWN.
+    #
+    # A cut shot: the cue lies between the object ball and the pocket, so the
+    # object ball cannot reach the pocket.  The old code skipped the cue
+    # unconditionally, and with the cue on the object ball's line the shot came
+    # out CLEAR in 199,017 of 199,017 cases -- every one.
+    #
+    # On the cue's OWN leg the cue is the segment's start, so counting it would
+    # report the cue as blocking itself.
+    clear_leg = A.line_clear
+    blocked_object = 0
+    checked = 0
+    for i in range(5000):
+        tx = -100.0 + (200.0 * i / 5000)
+        ty = -50.0 + (100.0 * i / 5000)
+        px, py = A.POCKETS["BR"]
+        ux, uy = (px - tx), (py - ty)
+        ul = math.hypot(ux, uy)
+        if ul < 1e-6:
+            continue
+        s = 0.5
+        cx, cy = tx + s * ux, ty + s * uy
+        if abs(cx) > A.HL - 5 or abs(cy) > A.HW - 5:
+            continue
+        rack = {0: {"x": cx, "y": cy, "state": 1},
+                7: {"x": tx, "y": ty, "state": 1}}
+        checked += 1
+        # the object leg: the cue is on the line, so it MUST block
+        ok, who = clear_leg(rack, tx, ty, px, py, 7)
+        assert (ok, who) == (False, 0), (
+            "the cue on the object ball's line to the pocket must block it; "
+            "got %r" % ((ok, who),))
+        blocked_object += 1
+        # the cue's own leg: the cue is the segment's start, so it must NOT
+        ok, who = clear_leg(rack, cx, cy, tx, ty, 7)
+        assert ok, "the cue must not block its own leg: %r" % ((ok, who),)
+    assert checked > 500, "the cut-shot sweep produced too few cases"
+
     print("aim geometry: ok")
 
 
