@@ -880,6 +880,7 @@ velocity.  Nothing was restored afterwards.
 |---|---|---|---|---|
 | 2 | BL | `(-449.94, 7.13)` | potted | **state 4** |
 | 8 | TL | `(-446.07, -59.38)` | potted | **state 4** |
+| 9 | BR | `(449.84, 11.89)` | potted | **state 4** |
 
 The process survived both.  The cue's readback after the real shot reads `(-63.50, 0.00)` —
 that is **not** a failed write: the game resets the cue to the baulk spot as its own shot
@@ -894,5 +895,9 @@ been potted and was parked **off the table**, and which had drifted 4.8 units.  
 same `154.95` x-coordinate that an off-table ball showed in the shot-2 run.
 
 An off-table ball carrying a residual position is a candidate source of a non-deterministic
-ask: it is outside the cloth, and whatever the engine does with it is not the shot.  Worth
-excluding from a clone rack rather than chasing as a physics effect.
+ask: it is outside the cloth, and whatever the engine does with it is not the shot.
+
+Fixed in `sample_traj.py`: a ball in state 4 is parked on the cushion and pinned there
+before the clones are built, so the ask depends on the rack and nothing else.  That is also
+what makes the third shot reproducible -- ball 9 into BR, `(449.84, 11.89)`, potted by the
+clone and then potted on the real table.
