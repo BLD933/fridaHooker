@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+"""Aim at a pocket with the ghost-ball construction, simulate it, draw it.
+
+    python3 aim_predict.py --target 7 --pocket TR --power 600
+
+The direction is `ghost = 2*target - pocket`, the point the cue's centre must reach
+for the target to leave along the pocket line.  That is the whole geometry; the
+engine does the rest, and the trajectory is the engine's own answer, not a model.
+"""
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+HL, HW = 127.0, 63.5
+R_BALL = 3.80048
+
+# AIM POINT, not pocket vertex.  The vertex of a corner pocket is below the line
+# the ball's CENTRE can reach: a centre whose y is under -(HW - R) has already
+# struck the cushion.  A ball aimed at (-127, -63.5) therefore bounces off the
+# bottom rail a few units short of the corner -- measured, not assumed: ball 2 at
+# (-90.67,-50.92) aimed at the TL vertex crossed the touch line y=-59.7 at
+# x=-117.4 and bounced, and the jaw starts at about x=-117.
+#
+# The reachable aim point is the vertex pulled in by one radius on each rail.
+POCKETS = {"TL": (-HL + R_BALL, -HW + R_BALL), "TR": (HL - R_BALL, -HW + R_BALL),
+           "BL": (-HL + R_BALL, HW - R_BALL), "BR": (HL - R_BALL, HW - R_BALL),
+           "TM": (0.0, -HW + R_BALL), "BM": (0.0, HW - R_BALL)}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", type=int, required=True, help="ball id to pot")
+    ap.add_argument("--pocket", default="TR", choices=sorted(POCKETS))
+    ap.add_argument("--power", type=float, default=600.0)
+    ap.add_argument("--out", default="/tmp/aim.json")
+    ap.add_argument("--dry", action="store_true", help="print the aim, do not fire")
+    ap.add_argument("--scan", action="store_true",
+                    help="list every pocket/ball pair with a clear line and exit")
+    ap.add_argument("--why", action="store_true",
+                    help="with --scan, print the reason each pair was rejected")
+    args = ap.parse_args()
+
+    # a dry rack read needs no gate: sample_traj's own snapshot is the expensive
+    # part, so read the array directly instead
+    sys.path.insert(0, HERE)
+    import predict_shot as P
+    import sample_traj as ST
+    import hooker
+    import tempfile
+    ST._scratch = tempfile.mkdtemp(prefix="aim_")
+
+    hook = hooker.Hook(P.PKG)
+    dev = hook.device
+    pid = int(hook.pid)
+    base = P.engine_base(pid)
+    step, fetch = P.find_step_and_fetch(pid, base)
+    tid, _ = P.pick_physics_tid(pid, base, step)
+    if not tid:
+        raise SystemExit("no physics thread -- not at a table")
+
+    o = P.sh("timeout 20 /data/local/tmp/rdwatch %d %x %x 8 1 2>&1"
+             % (tid, step + 0x40, 1 << 22))
+    x22 = next((int(l.split("x22=")[1].split()[0], 16)
+                for l in o.splitlines() if "x22=" in l), None)
+    P.root("nohup /data/local/tmp/holdbyte %s %X 01 900 >/dev/null 2>&1 &" % (pid, x22))
+    import time
+    time.sleep(1.2)
+    array = None
+    for _ in range(12):
+        o = P.sh("timeout 25 /data/local/tmp/rdwatch %d %x %x 12 1 2>&1"
+                 % (tid, fetch, 1 << 8))
+        a, _, _ = P.parse_probe(o)
+        if a:
+            array = a
+            break
+        time.sleep(0.8)
+    P.sh("pkill -9 -f holdbyte")
+    if not array:
+        raise SystemExit("no ball array")
+
+    rack = {}
+    for i in range(16):
+        import struct
+        ptr = struct.unpack("<Q", P.read_mem(pid, array + i * 8, 8))[0]
+        blob, _ = ST.fresh_read(pid, dev, ptr, ST.BALL)
+        b = ST.parse_ball(blob)
+        rack[b["id"]] = b
+    cue = rack[0]
+    tgt = rack[args.target]
+
+    def clear(x0, y0, x1, y1, skip):
+        """(ok, blocker id) -- is the straight line free of other balls?
+
+        A ghost-ball aim says where to hit; it says nothing about whether the cue
+        can REACH that point or whether the object ball can reach the pocket.
+        Returning the blocker rather than a bare False keeps a "no clear shot"
+        answer distinguishable from a broken geometry -- both print as zero rows.
+
+        The TARGET is not skipped for the cue's leg.  The ghost point sits exactly
+        2R from the target by construction, so a cue travelling to a ghost on the
+        far side of the target strikes the target on the way and arrives with the
+        wrong line of centres.  Skipping the target there is what let a shot at a
+        pocket behind the ball pass as "clear" and then be fired.
+        """
+        dx, dy = x1 - x0, y1 - y0
+        L2 = dx * dx + dy * dy
+        if L2 <= 0:
+            return True, None
+        R2 = 2 * 3.80048
+        for bid, b in rack.items():
+            if bid == 0:
+                continue
+            if b["state"] != 1:
+                continue
+            if bid == skip:
+                continue
+            f = ((b["x"] - x0) * dx + (b["y"] - y0) * dy) / L2
+            if f <= 0.0 or f >= 1.0:
+                continue
+            px, py = x0 + dx * f, y0 + dy * f
+            if math.hypot(b["x"] - px, b["y"] - py) < R2:
+                return False, bid
+        return True, None
+
+    if args.scan:
+        print("cue (%.2f, %.2f)" % (cue["x"], cue["y"]))
+        if args.why:
+            for bid, b in sorted(rack.items()):
+                print("  ball %2d  (%7.2f,%7.2f)  state %d"
+                      % (bid, b["x"], b["y"], b["state"]))
+        rows = []
+        for bid, b in sorted(rack.items()):
+            if bid == 0 or b["state"] != 1:
+                continue
+            for name, (px, py) in POCKETS.items():
+                ux, uy = px - b["x"], py - b["y"]
+                ul = math.hypot(ux, uy)
+                R = 3.80048
+                gx, gy = b["x"] - 2 * R * ux / ul, b["y"] - 2 * R * uy / ul
+                if abs(gx) > HL or abs(gy) > HW:
+                    if args.why:
+                        print("  ball %2d -> %-2s  ghost off table (%7.2f,%7.2f)"
+                              % (bid, name, gx, gy))
+                    continue
+                ok, why = clear(cue["x"], cue["y"], gx, gy, -1)
+                if not ok:
+                    if args.why:
+                        print("  ball %2d -> %-2s  cue line blocked by %d"
+                              % (bid, name, why))
+                    continue
+                ok, why = clear(b["x"], b["y"], px, py, bid)
+                if not ok:
+                    if args.why:
+                        print("  ball %2d -> %-2s  object line blocked by %d"
+                              % (bid, name, why))
+                    continue
+                rows.append((bid, name, gx, gy, b))
+        print("clear ghost-ball shots: %d" % len(rows))
+        for bid, name, gx, gy, b in rows:
+            print("  ball %2d -> %s  ghost (%7.2f,%7.2f)  from (%7.2f,%7.2f)"
+                  % (bid, name, gx, gy, b["x"], b["y"]))
+        return
+    px, py = POCKETS[args.pocket]
+    # GHOST BALL: the cue's CENTRE must arrive one ball-diameter short of the
+    # target, directly behind it on the pocket line.  `2*target - pocket` is the
+    # reflection of the pocket about the target -- a point on the same line but
+    # |pocket - target| away, which is only right when the pocket happens to be
+    # two radiuses off.  This carried a wrong shot for a whole round.
+    ux, uy = px - tgt["x"], py - tgt["y"]
+    ul = math.hypot(ux, uy)
+    if ul < 1e-9:
+        raise SystemExit("target sits in the pocket")
+    gx = tgt["x"] - 2 * R_BALL * ux / ul
+    gy = tgt["y"] - 2 * R_BALL * uy / ul
+    dx, dy = gx - cue["x"], gy - cue["y"]
+    L = math.hypot(dx, dy)
+    print("cue  (%.2f, %.2f)" % (cue["x"], cue["y"]))
+    print("ball %d (%.2f, %.2f)   pocket %s (%.1f, %.1f)"
+          % (args.target, tgt["x"], tgt["y"], args.pocket, px, py))
+    print("ghost (%.2f, %.2f)   direction (%.4f, %.4f)  dist %.2f"
+          % (gx, gy, dx / L, dy / L, L))
+    vx, vy = args.power * dx / L, args.power * dy / L
+    print("velocity (%.2f, %.2f)" % (vx, vy))
+    if args.dry:
+        return
+
+    # The cue's REAL position has to travel with the velocity: sample_traj moves
+    # the shooter to its --shooter default (-63.5, 0.0), so a direction computed
+    # from the cue's actual spot arrives at the clone displaced by the whole gap.
+    subprocess.run([sys.executable, os.path.join(HERE, "sample_traj.py"),
+                    "--shooter", "%.4f,%.4f" % (cue["x"], cue["y"]),
+                    "--target", str(args.target),
+                    "--vx", "%.4f" % vx, "--vy", "%.4f" % vy,
+                    "--timeout", "14", "--out", args.out])
+    subprocess.run([sys.executable, os.path.join(HERE, "draw_paths.py"),
+                    args.out, "-o", args.out.replace(".json", ".png")])
+
+
+if __name__ == "__main__":
+    main()

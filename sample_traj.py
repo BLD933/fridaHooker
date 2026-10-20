@@ -634,7 +634,14 @@ def run(args):
         balls_out.append({"id": head["id"], "type": head["type"],
                           "start": [round(start[i][0], 4), round(start[i][1], 4)],
                           "samples": rows[i]})
-    target_id = parse_ball(pristine[obj_i])["id"]
+    # The pot is reported for the ball that was AIMED at.  Without --target this
+    # falls back to the first non-cue in array order, which is the slot the shot
+    # primitive happens to use and has nothing to do with the aim -- a ball that
+    # fell in the same shot then reads "not potted".
+    if args.target is not None:
+        target_id = args.target
+    else:
+        target_id = parse_ball(pristine[obj_i])["id"]
     target_potted = any(b["id"] == target_id and b["samples"]
                          and b["samples"][-1][5] == 4 for b in balls_out)
 
@@ -688,6 +695,9 @@ def main():
                     help="shot velocity x (overrides --power)")
     ap.add_argument("--vy", type=float, default=None,
                     help="shot velocity y (overrides --power)")
+    ap.add_argument("--target", type=int, default=None,
+                    help="ball id to report a pot for; default is the first non-cue "
+                         "in array order, which is almost never the ball aimed at")
     ap.add_argument("--timeout", type=float, default=15.0, help="seconds to sample for")
     ap.add_argument("--sleep", type=float, default=0.4,
                     help="slow cross-check sampler interval, seconds")
