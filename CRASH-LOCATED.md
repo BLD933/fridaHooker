@@ -67,16 +67,16 @@ and the cache dereferences its first argument immediately:
 0x3dba348  ldr  x20,[x0,#0x40]    ; <- FAULT, x0 == 0, fault addr 0x40
 ```
 
-**The crash condition is `*(param_1) == 0`** — the *vtable* of the object `param_1` points
-at — not "param_1 is NULL" and not "param_1 + 0x40 is bad". The `cbz` branch is the faulting
-path: it is the code that says "there is no vtable", and it then calls a function that
-requires one.
+**The crash condition is `*(param_1) == 0`** — the *class pointer* of the object `param_1`
+points at — not "param_1 is NULL" and not "param_1 + 0x40 is bad". The `cbz` branch is the
+faulting path: it is the code that says "there is no class", and it then calls a function
+that requires one.
 
 Because the resolver restores `x20` from the stack before the tail call, the `x20` in the
-tombstone is **the caller's `x20`, not the vtable**. In frame #01 that is the inner object
-itself, and it is passed on as `x0` to the method that was resolved. So the fault address
-`0x40` is `inner_object + 0x40`, and the tombstone's own memory dump at `x20` shows the
-vtable word — the first word of the inner object — is zero:
+tombstone is **the caller's `x20`, not the class pointer**. In frame #01 that is the ball's
+engine object itself, and it is passed on as `x0` to the method that was resolved. So the
+fault address `0x40` is `class + 0x40`, and the tombstone's own memory dump at `x20` shows
+the class word — the first word of the engine object — is zero:
 
 ```
 memory near x20 ([anon:libc_malloc]):
@@ -84,7 +84,7 @@ memory near x20 ([anon:libc_malloc]):
     000000754a588310 c4ceb9fe1a85ec53 0000007546593200
 ```
 
-`0x00000000ffffffff` immediately before the vtable slot is the shape of a chunk that has been
+`0x00000000ffffffff` immediately before the class slot is the shape of a chunk that has been
 freed and recycled.
 
 ## What `param_1` is
@@ -93,18 +93,21 @@ Frame #01 sits inside `FUN_02d48214(ball, ...)` — the method the physics step 
 ball:
 
 ```c
-uVar5 = *(undefined8 *)(param_1 + 0x18);       // the ball's inner object
+uVar5 = *(undefined8 *)(param_1 + 0x18);       // the ball's engine object
 ...
 pcVar4 = (code *)FUN_03dba2bc(uVar5, 0x44e1f68);
 (*pcVar4)(...);
 ```
 
 So the chain is: **the physics step calls a method on a ball → the method resolves the ball's
-inner object → the inner object's vtable is NULL → the resolver dereferences NULL.**
+engine object → that object's class pointer is NULL → the resolver dereferences NULL.**
 
 `ball + 0x18` is the field the project has always called "load-bearing, never write". It is
-the ball's engine object: on a live rack all sixteen point at distinct objects whose first
-word is the same vtable (`0x77cdbc02f0` on pid 26879).
+a **per-ball engine instance**, and its first word is a **class pointer shared by all
+sixteen**: on a live rack the sixteen `+0x18` values are all distinct (one instance each)
+but their first words are all the same (`0x77cdbc02f0` on pid 26879). The instance is the
+per-ball state; the class is the shared type descriptor the resolver walks — its `+0x40` is
+the lookup cache, its `+0x38` the child table, its `+8` the parent link.
 
 ## Why the inner object's vtable was NULL: the clone shares it
 
@@ -118,21 +121,22 @@ The tombstone proves it was reached through the clone:
 | register | value | what it is |
 |---|---|---|
 | `x26` | `0x758512a000` | the clone block — a `malloc`'d region, and the first clone (the cue) |
-| `x20` | `0x754a588308` | the inner object at `clone0 + 0x18` |
-| the word at `0x754a588308` | `0x0000000000000000` | **the vtable — NULL** |
+| `x20` | `0x754a588308` | the engine instance at `clone0 + 0x18` |
+| the word at `0x754a588308` | `0x0000000000000000` | **the class pointer — NULL** |
 
 `0x754a588308` is also the value at `+0x18` of **the real cue** in the rack snapshot taken
 before the shot (`/tmp/aim_wpchbgwj/tm_2306_1/0.bin`, the `procread` of the pristine rack,
 whose slot 0 is at (-63.5, 0) with velocity 0 and state 1 — the cue, at rest, before the
-fire). The clone carried it over verbatim, and the engine had zeroed the vtable of that
-shared object in the meantime.
+fire). The clone carried it over verbatim, and the engine had freed and recycled that shared
+instance in the meantime.
 
 The cue clone was at position **(50.37, 23.83)** at the fault, having started at (-63.5, 0):
-it was in flight, and the physics step called its method, and the method hit the null vtable.
+it was in flight, and the physics step called its method, and the method hit the null class
+pointer.
 
-**So: the engine freed and recycled the shared inner object while it was integrating the
-CLONE, and the clone's next call through that object faulted. The same object belongs to the
-real cue, so the real cue was corrupted too.**
+**So: the engine freed the shared engine instance while it was integrating the CLONE, and
+the clone's next call through that instance faulted. The same instance belongs to the real
+cue, so the real cue was corrupted too.**
 
 ## What is not yet established
 
