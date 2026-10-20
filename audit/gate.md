@@ -213,6 +213,93 @@ is only in an unexpected place.
 
 ---
 
+## 12. A failed whole-rack restore is invisible
+
+**Files:** `hooker/memory.py` (`restore`, line 401), `hooker/targets/eightballpool.py`
+(`__exit__`, line 147). **Severity: high.**
+
+`Memory.restore()` is documented as "Never raises -- cleanup that can fail is cleanup that
+will", and it swallows every write exception:
+
+```python
+def restore(self, gold: dict, pid=None) -> int:
+    n = 0
+    for a, blob in gold.items():
+        try:
+            self.device.write_mem(self._pid(pid), a, blob)
+            n += 1
+        except Exception:
+            pass
+    return n
+```
+
+It returns **how many** were restored. The caller in `eightballpool.__exit__` throws that
+number away, and wraps the whole thing in another `except Exception: pass`:
+
+```python
+try:
+    if self._gold:
+        self.hook.memory.restore(self._gold)
+    ...
+except Exception:
+    pass
+```
+
+So if the write of one ball's 0x180 bytes fails — the transport drops, the device is busy,
+the address has been reused — **nothing is reported**. The gate is released, the game
+resumes, and one ball is left holding the values the experiment gave it.
+
+**And this is the exact failure that killed the game before.** `WHY-RESTORE-CRASHES.md`
+documents a crash where the restore wrote over memory the engine had already reused. The
+mechanism is now understood better — a *failed* restore leaves a stale ball struct, and
+the engine's next read of it is the crash — but the observability is unchanged: the
+restore cannot report its own failure.
+
+**`verify_restored()` already exists** on the same class:
+
+```python
+def verify_restored(self) -> tuple:
+    """(ok, addresses still differing). Cheap enough to call after the block."""
+    bad = self.hook.memory.verify(self._gold)
+    return not bad, bad
+```
+
+and `predict_shot.py` calls it, and three example scripts call it — but **`__exit__` does
+not**, and nothing in the `hooker` package calls it automatically.
+
+**The fix:** `__exit__` should call `verify_restored()` and raise (or at least print) when
+it reports differences. A restore that cannot report its own failure is a restore that
+will eventually fail silently.
+
+---
+
+## 13. `Memory.bind()` swallows a failure to read the process's memory range
+
+**File:** `hooker/memory.py`, line 89. **Severity: medium.**
+
+```python
+try:
+    for line in self.device.sh(f"cat /proc/{self.pid}/maps 2>/dev/null").splitlines():
+        ...
+except Exception:
+    lo = hi = None
+```
+
+If the maps read fails, `self.min_pos` / `self.max_pos` keep whatever they had — or
+stay at the hardcoded default. The point of `bind()` is to set the pointer range from
+`/proc/<pid>/maps` because the game's heap does not always sit inside the default range
+(that is stated in `predict_shot.snapshot()`'s docstring, and the default range is why
+`read_pointer_array` once returned **zero** elements from a sixteen-ball rack).
+
+So a failed maps read leaves the module in the state that produced that bug, and the
+caller cannot tell: `bind()` returns normally, and the range is wrong.
+
+**The fix:** raise, or record that the range is the default rather than the measured one —
+the distinction is exactly what `WatchResult.mapped` exists to make elsewhere in this
+package.
+
+---
+
 ## What was NOT found
 
 * `hooker/parse.py`, `hooker/watch.py`'s result model, `hooker/gate.py`'s `is_held()` and
