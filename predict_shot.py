@@ -59,47 +59,131 @@ SUKEY = "bouloud2006"   # KernelPatch/APatch superkey; adb has no cached su cred
 # surfaces as an empty pid and looks like the game not running. Override with ADB_DEV.
 ADB_DEV = os.environ.get("ADB_DEV", "R9YRB07CKZH")
 
+_ADB = None          # the resolved adb argv, cached after the first call
+
 
 def _adb():
-    return ["adb", "-s", ADB_DEV] if ADB_DEV else ["adb"]
+    """The adb command for THIS module.
 
+    hooker.Device falls back to whichever device is actually attached when the
+    configured serial is not reachable, and prints a notice when it does. This
+    module kept the configured serial, so the two disagreed: Device talked to
+    the phone, predict_shot talked to a serial adb no longer knows, and every
+    root() call came back empty with "device not found" on stderr. The empty
+    return was the visible symptom -- an empty read of a file that has content,
+    an empty pid, and a probe that "found nothing".
 
-def root(cmd, timeout=60):
-    """Run a shell command as root, feeding su its password.
-
-    `su -c CMD` with no stdin cannot authenticate over adb: su prompts, gets EOF,
-    and every call fails with "Authentication failure". Passing the key on stdin
-    is what makes it work. Kept separate from sh() so non-root calls do not pay
-    for a password write.
+    So the two now agree: if the configured serial is not attached and exactly
+    one device is, use that one.  The answer is cached -- this is on the path of
+    every single memory read.
     """
-    return subprocess.run(_adb() + ["shell", "su -c 'sh -s'"],
-                          input=f"{SUKEY}\n{cmd}\n", capture_output=True,
-                          text=True, timeout=timeout).stdout.strip()
+    global _ADB
+    if _ADB is not None:
+        return _ADB
+    if ADB_DEV and _reachable(ADB_DEV):
+        _ADB = ["adb", "-s", ADB_DEV]
+    elif ADB_DEV:
+        attached = _attached()
+        if len(attached) == 1:
+            _ADB = ["adb", "-s", attached[0]]
+        elif len(attached) > 1:
+            raise RuntimeError(
+                f"ADB_DEV={ADB_DEV} is not attached and {len(attached)} devices are: "
+                f"{', '.join(attached)}. Set ADB_DEV -- picking one would be a guess.")
+        else:
+            _ADB = ["adb"]
+    else:
+        _ADB = ["adb"]
+    return _ADB
 
 
-def sh(cmd, timeout=60):
+def _attached():
+    r = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=30)
+    return [ln.split()[0] for ln in r.stdout.splitlines()[1:]
+            if len(ln.split()) >= 2 and ln.split()[1] == "device"]
+
+
+def _reachable(serial):
+    try:
+        r = subprocess.run(["adb", "-s", serial, "get-state"],
+                           capture_output=True, text=True, timeout=20)
+        return r.stdout.strip() == "device"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def root(cmd, timeout=60, tries=3):
+    """Run a shell command as root on the device.
+
+    The password goes on stdin, ahead of the command: `su -c 'sh -s'` runs
+    whatever arrives on stdin as shell input, and this device's su does NOT
+    consume the key. So the first stdin line is executed as a command and fails
+    with "sh: <stdin>[1]: <key>: inaccessible or not found" on stderr -- every
+    single time, and harmlessly, because the command is on the NEXT line and
+    still runs. That noise is expected and is why stderr is not inspected.
+
+    The retry is the valuable part: this device intermittently drops the su
+    shell and returns EMPTY stdout, which is indistinguishable from a command
+    that legitimately printed nothing. An empty read of a file that has content
+    then looks like "the probe found nothing", and the caller goes looking for a
+    bug in the probe instead of in the transport. So an empty result is retried.
+    """
+    out = ""
+    for attempt in range(tries):
+        r = subprocess.run(_adb() + ["shell", "su -c 'sh -s'"],
+                           input=f"{SUKEY}\n{cmd}\n", capture_output=True,
+                           text=True, timeout=timeout)
+        out = (r.stdout or "").strip()
+        if out:
+            return out
+        time.sleep(0.4)
+    return out
+
+
+def sh(cmd, timeout=60, must=False):
     """Run a shell command as root. Alias of root(), kept because every call site
-    already says sh() and the distinction is rarely what you care about."""
-    return root(cmd, timeout)
+    already says sh() and the distinction is rarely what you care about.
+
+    `must=True` turns an empty result into an error. It is for reading a file
+    whose content is known to be there: an empty read of a non-empty file means
+    the transport dropped the su shell, and treating that as "the file is empty"
+    sends the caller looking for a bug in the wrong place. Commands whose output
+    is legitimately empty -- `pidof` on a dead process -- must not use it.
+    """
+    out = root(cmd, timeout)
+    if must and not out:
+        raise RuntimeError(f"root({cmd!r}) returned no output")
+    return out
 
 
-def read_mem(pid, addr, n):
+def read_mem(pid, addr, n, tries=3):
     """Read n bytes from the game.
 
     The size must keep its 0x prefix: procread parses it with strtoul(.., 0), so
     a bare "b0" reads as invalid decimal, becomes 0, and yields an empty read that
     looks exactly like a block of zeros. That masquerade cost real time here.
+
+    The adb pull is retried because it fails silently and intermittently on this
+    device -- under load the pull returns nothing, the previous /tmp/ps.bin (or
+    nothing) is left behind, and the caller sees a short read. A short read of
+    .text is reported as "cannot read .text", which sent the shot pipeline
+    looking for a mapping that was there all along.
     """
     tmp = "/data/local/tmp/ps.bin"
-    root(f"/data/local/tmp/procread {pid} {addr:x} 0x{n:x} {tmp}")
-    subprocess.run(_adb() + ["pull", tmp, "/tmp/ps.bin"], capture_output=True)
-    data = open("/tmp/ps.bin", "rb").read()
-    if len(data) != n:
-        # A short read means the address is not mapped, not that the read failed.
-        # Callers walking a pointer array need to see that as "no ball here" and
-        # stop; raising turned one dead slot into a lost prediction.
-        return None
-    return data
+    for attempt in range(tries):
+        root(f"/data/local/tmp/procread {pid} {addr:x} 0x{n:x} {tmp}")
+        subprocess.run(_adb() + ["pull", tmp, "/tmp/ps.bin"], capture_output=True)
+        try:
+            data = open("/tmp/ps.bin", "rb").read()
+        except OSError:
+            data = b""
+        if len(data) == n:
+            return data
+        time.sleep(0.3)
+    # A short read means the address is not mapped, not that the read failed.
+    # Callers walking a pointer array need to see that as "no ball here" and
+    # stop; raising turned one dead slot into a lost prediction.
+    return None
 
 
 def write_mem(pid, addr, data):
@@ -334,9 +418,13 @@ def capture_array(pid, fetch_addr, secs, gesture):
     kill the game in a vendor GL teardown race.
     """
     mask = (1 << R_X8) | (1 << R_X22) | (1 << R_X26)
-    cmd = (f"timeout {secs + 10} /data/local/tmp/rdwatch {PHYS_TID} "
-           f"{fetch_addr:x} {mask:#x} {secs} {N_SAMPLES} 2>&1")
-    return sh(cmd, timeout=secs + 30)
+    # The probe writes to a FILE: rdwatch's stdout is block-buffered when it is not
+    # a tty, so `timeout` killing it discards the buffer and the caller reads an
+    # EMPTY result -- indistinguishable from "the loop never ran".
+    sh(f"timeout {secs + 10} /data/local/tmp/rdwatch {PHYS_TID} "
+       f"{fetch_addr:x} {mask:#x} {secs} {N_SAMPLES} "
+       f">/data/local/tmp/rdwatch_out.txt 2>&1", timeout=secs + 30)
+    return sh("cat /data/local/tmp/rdwatch_out.txt", timeout=60)
 
 
 def parse_probe(out):

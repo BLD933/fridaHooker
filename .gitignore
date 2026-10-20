@@ -38,3 +38,5 @@ pt_reach
 pt_resume
 onleave2
 pt_fpsimd
+kh.egg-info/
+uv.lock

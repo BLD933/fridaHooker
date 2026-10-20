@@ -480,14 +480,29 @@ def run(args):
 
     # The gate byte is x22 at step+0x40, BEFORE the accumulator test at step+0x7c,
     # so it traps even on a table at rest.
+    #
+    # The probe is retried with the raw output logged: rdwatch occasionally comes
+    # back with no trap at all (the physics thread was mid-shot), and the run then
+    # died at "no x22" without saying what the probe actually printed.  A silent
+    # probe failure is indistinguishable from a wrong address, and only one of
+    # those is real.
     x22 = None
-    for _ in range(3):
-        o = P.sh("timeout 20 /data/local/tmp/rdwatch %d %x %x 8 1 2>&1"
-                 % (tid, step + 0x40, 1 << 22))
+    for attempt in range(5):
+        # The probe writes to a FILE, not to the pipe: rdwatch's stdout is
+        # block-buffered when it is not a tty, so a probe killed by `timeout`
+        # loses its whole buffer and the caller sees an EMPTY result.  That empty
+        # result reads exactly like "the probe found no x22", which is how this
+        # failed five times in a row on a probe that works when run by hand.
+        P.sh("timeout 20 /data/local/tmp/rdwatch %d %x %x 8 1"
+             " >/data/local/tmp/x22.txt 2>&1" % (tid, step + 0x40, 1 << 22))
+        o = P.sh("cat /data/local/tmp/x22.txt 2>&1", must=True)
         x22 = next((int(l.split("x22=")[1].split()[0], 16)
                     for l in o.splitlines() if "x22=" in l), None)
         if x22:
             break
+        log("  x22 probe attempt %d found nothing: %r  (file: %r)"
+            % (attempt + 1, o[:300],
+               P.sh("wc -c /data/local/tmp/x22.txt 2>&1")))
         time.sleep(1.0)
     if not x22:
         raise SystemExit("no x22 (the gate byte) at step+0x40")
