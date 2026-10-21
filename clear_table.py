@@ -42,6 +42,42 @@ def log(m):
     print(m, flush=True)
 
 
+# THE GROUPS.  Eight-ball is not "pot anything": a legal shot hits one's own
+# group first, and the 8 goes last.  `clear_table.py` used to fire whichever
+# ball had the clearest line, which can hand the opponent a shot or lose on
+# the 8, so the group is resolved from what is still on the table.
+SOLIDS = set(range(1, 8))
+STRIPES = set(range(9, 16))
+EIGHT = 8
+
+
+def group_of(bid):
+    if bid in SOLIDS:
+        return "solids"
+    if bid in STRIPES:
+        return "stripes"
+    return "eight"
+
+
+def our_balls(rack, group):
+    """The ids in `group` still on the table."""
+    want = SOLIDS if group == "solids" else STRIPES
+    return sorted(i for i, b in rack.items()
+                  if i in want and b["state"] == 1)
+
+
+def choose_group(rack):
+    """Which group a run should shoot, by what the table already shows.
+
+    The caller passes --group when it knows; otherwise the group with FEWER
+    balls left is taken, which is the side closer to the 8.  That is a guess
+    and the script says so -- the alternative is firing at the opponent's
+    balls, which is worse than a wrong guess.
+    """
+    s, t = len(our_balls(rack, "solids")), len(our_balls(rack, "stripes"))
+    return "solids" if s < t else "stripes"
+
+
 def scan(pid):
     """aim_predict --scan -> ([(ball id, pocket name)], rack).
 
@@ -105,29 +141,50 @@ def main():
     ap.add_argument("--rounds", type=int, default=12)
     ap.add_argument("--power", type=float, default=450.0)
     ap.add_argument("--stalemate", type=int, default=3)
+    ap.add_argument("--group", choices=("solids", "stripes", "auto"), default="auto",
+                    help="which group to shoot. auto takes the one with fewer "
+                         "balls left; pass it explicitly when the table says "
+                         "otherwise")
     args = ap.parse_args()
 
     stale = 0
     potted_total = 0
+    group = None
     for rnd in range(1, args.rounds + 1):
         cands, rack = scan(None)
         if not rack:
             log("round %d: cannot read the rack -- stopping" % rnd)
             return
+        # The group is decided ONCE, from the first rack that can be read, and
+        # kept: re-deciding every round flips it as balls leave, which is how a
+        # run ends up shooting the opponent's group halfway through.
+        if group is None:
+            group = (choose_group(rack) if args.group == "auto" else args.group)
+            log("group: %s (solids %s, stripes %s on the table)"
+                % (group, our_balls(rack, "solids"), our_balls(rack, "stripes")))
+        mine = set(our_balls(rack, group))
         left = on_table(rack)
         log("\n=== round %d ===  %d ball(s) on the table: %s"
             % (rnd, len(left), left))
+        log("  ours (%s) still on the table: %s" % (group, sorted(mine)))
         if not left:
             log("table is clear")
             return
+        if not mine:
+            log("our group is clear -- only the %d is left.  The script does "
+                "not call a pocket on the 8; shoot it by hand." % EIGHT)
+            return
 
+        legal = [(b, p) for b, p in cands if b in mine]
         log("  clear shots: %s" % (cands,))
-        if not cands:
-            log("  no clear shot -- the table needs a positional shot, stopping")
+        log("  legal for %s: %s" % (group, legal))
+        if not legal:
+            log("  no clear shot in our group -- the table needs a positional "
+                "shot, stopping")
             return
 
         shot = None
-        for ball, pocket in cands:
+        for ball, pocket in legal:
             ok, vel = predict(ball, pocket, args.power)
             log("  ball %d -> %s : clone potted=%s  vel=%s"
                 % (ball, pocket, ok, vel))
@@ -136,7 +193,7 @@ def main():
                 break
         if not shot:
             stale += 1
-            log("  no clear shot survived the clone -- stalemate %d/%d"
+            log("  no legal shot survived the clone -- stalemate %d/%d"
                 % (stale, args.stalemate))
             if stale >= args.stalemate:
                 log("  stopping: three rounds with nothing potted")
