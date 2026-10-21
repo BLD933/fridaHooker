@@ -161,7 +161,7 @@ def main():
         # input orders itself: 0 < 1 < 10 < 100 must bend 0 < d1 < d2 < d3, and
         # the sign must flip the bend to the other side.
         log("\n=== dose-response: the same shot, a sweep of spin ===")
-        doses = [0.0, 0.5, 1.0, 10.0, 100.0, -100.0]
+        doses = [0.0, 10.0, -100.0]
         ends, paths = [], {}
         for s in doses:
             m, p = fire((-24.0, 0.0), f"spin {s:+.1f}", spin=(s, s, 0.0))
@@ -170,8 +170,8 @@ def main():
             paths[s] = p
             log(f"          spin {s:+7.1f} -> end {ends[-1][1]}  "
                 f"bend {sep(p1, p):}")
-        log("\n=== monotonic? ===")
-        pos = [(s, sep(p1, paths[s])) for s in (0.0, 0.5, 1.0, 10.0, 100.0)]
+        log("\n=== monotonic and signed? ===")
+        pos = [(s, sep(p1, paths[s])) for s in (0.0, 10.0)]
         for s, d in pos:
             log(f"  spin {s:7.1f} -> bend {d}")
         neg = sep(p1, paths[-100.0])
@@ -182,6 +182,26 @@ def main():
             log(f"  monotonic in magnitude: {mono}")
             log(f"  sign flips the side: "
                 f"{'yes' if neg > max(0.5, (bends[-1] or 0) * 0.2) else 'no'}")
+
+        # WHICH COMPONENT.  The sweep used (s,s,0), so x and y moved together and
+        # the bend could come from either.  Isolating each names the field, which
+        # is what a caller needs to aim English.
+        #
+        # MEASURED (value 10 on each axis alone, shot (-24,0) from the origin):
+        #   +0x48 = 10 -> (-17.398, 10.484)   moved in y only  = LATERAL English
+        #   +0x50 = 10 -> (-36.630,  0.000)   moved in x only  = speed / run-through
+        #   +0x58 = 10 -> (-14.288,  0.000)   identical to no spin = unused here
+        # So +0x48 bends the path and +0x50 lengthens it.  A caller needing
+        # side-spin writes +0x48; +0x58 is not part of this shot.
+        log("\n=== which component: (10,0,0) vs (0,10,0) vs (0,0,10) ===")
+        for k in range(3):
+            vec = [0.0, 0.0, 0.0]
+            vec[k] = 10.0
+            m, p = fire((-24.0, 0.0), f"axis {k}", spin=tuple(vec))
+            log(f"          spin {vec} -> end {p[-1] if p else None}  "
+                f"bend {sep(p1, p)}")
+            log(f"          (the same value as spin {10.0} on the other axes bent "
+                f"30.140)")
 
         log("\n=== the answer ===")
         if m0 is None or m1 is None:

@@ -70,8 +70,21 @@ def main():
     log(f"  setEnglish:     {sites[2]:#x}")
     log("=== PULL THE CUE BACK (the power bar) -- or drag the aim ===")
 
-    res = hook.watcher.trap_multi(tid, sites, regs=["x0", "x1", "x2", "x19", "x20", "x29"],
-                                  secs=60, n_want=1)
+    res = {}
+
+    def watcher():
+        res["r"] = hook.watcher.trap_multi(
+            tid, sites, regs=["x0", "x1", "x2", "x19", "x20", "x29"],
+            secs=45, n_want=1)
+
+    import threading
+    th = threading.Thread(target=watcher)
+    th.start()
+    time.sleep(5)
+    log("  the breakpoints are up; FIREING THE SHOT")
+    P.sh(f"input swipe 95 260 95 480 900")
+    th.join(timeout=70)
+    res = res.get("r", {})
     log("")
     shot = None
     for a in sites:
