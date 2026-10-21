@@ -22,6 +22,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hooker import Hook
 from hooker.types import BALL, ArgSpec
+import predict_shot as P                       # noqa: E402
 
 PKG = "com.miniclip.eightballpool"
 # x1 is the ball: IntegrateBall takes the ball struct in x1, which is what the
@@ -42,7 +43,7 @@ step = base + 0x3A94DD4
 print(f"pid={pid}  base={base:#x}  physics_step={step:#x}")
 print(f"decoding {BALL.name} (0x{BALL.size:x} bytes) from {BALL_X1.arg_reg}\n")
 
-tids = sh(f"ls /proc/{pid}/task | head -400 | tr '\\n' ' '").split()
+tids = P.renderer_tids(pid)
 hit = sh(f"/data/local/tmp/tidscan {step:x} 3 {' '.join(tids)} 2>&1")
 rows = [(int(t), int(h)) for t, h in re.findall(r"^TID (\d+) HITS (\d+)$", hit, re.M)]
 fired = sorted((r for r in rows if r[1] > 0), key=lambda x: -x[1])

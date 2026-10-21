@@ -54,7 +54,7 @@ print(f"pid={pid}  base={base:#x}  physics_step={step:#x}")
 
 # Find the thread with the device-side scanner. Probing ~280 threads one at a time takes
 # two minutes, and the gate is not held here: this runs on the live game.
-tids = sh(f"ls /proc/{pid}/task | head -400 | tr '\\n' ' '").split()
+tids = P.renderer_tids(pid)
 hit = sh(f"/data/local/tmp/tidscan {step:x} 3 {' '.join(tids)} 2>&1")
 rows = [(int(t), int(h)) for t, h in re.findall(r"^TID (\d+) HITS (\d+)$", hit, re.M)]
 fired = sorted((r for r in rows if r[1] > 0), key=lambda x: -x[1])

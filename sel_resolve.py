@@ -111,7 +111,10 @@ def fresh_ball(pid, base):
     resolving within the same session -- so every run re-derives it.
     """
     step, fetch = P.find_step_and_fetch(pid, base)
-    tids = P.sh(f"ls /proc/{pid}/task | head -400 | tr '\\n' ' '").split()
+    # ONLY the MCRenderer threads.  Scanning ALL of them arms a breakpoint on
+    # the UI thread too, and that freezes the game until its watchdog kills it
+    # (measured: am_proc_died, no tombstone -- 2026-10-21).
+    tids = P.renderer_tids(pid)
     hit = P.sh(f"/data/local/tmp/tidscan {step:x} 3 {' '.join(tids)} 2>&1")
     rows = [(int(t), int(h)) for t, h in
             re.findall(r"^TID (\d+) HITS (\d+)$", hit, re.M)]

@@ -318,6 +318,30 @@ def physics_tid(pid):
     return cands
 
 
+def renderer_tids(pid):
+    """The MCRenderer tids, by NAME, in one root call.
+
+    WHY THIS EXISTS, and it cost a game.  Scanning ALL of a process's threads with
+    `tidscan` armed a hardware breakpoint on every one of them -- 322 of them --
+    and the game froze and then died with `am_proc_died`, no tombstone.  The freeze
+    is the point: arming a breakpoint on the UI thread's context stops it, and the
+    game's main-thread watchdog kills the process after ~3.5 s.  That is the
+    documented failure of freezing the main thread, reached by a different route.
+
+    The physics runs on a thread named MCRenderer, and there are only two or three
+    of those, so the scan is over those and nothing else.  Measured on the live
+    game: 235 hits on one MCRenderer thread and 0 on the other, with the game still
+    running afterwards.
+
+    ONE root call, not one `cat` per thread: the per-thread version costs an adb
+    round trip each, and there are 322 threads.
+    """
+    out = root(f"for t in /proc/{pid}/task/*; do "
+               f"  if [ \"$(cat $t/comm 2>/dev/null)\" = MCRenderer ]; then "
+               f"    basename $t; fi; done; echo DONE")
+    return [t for t in out.split() if t.isdigit()]
+
+
 _TID_CACHE = {}
 _TID_CACHE_FILE = "/tmp/physics_tid_cache.json"
 _ARRAY_CACHE_FILE = "/tmp/ball_array_cache.json"

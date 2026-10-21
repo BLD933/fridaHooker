@@ -92,7 +92,7 @@ print(f"pid={pid}  base={base:#x}  IntegrateBall entry={entry:#x}")
 step_off, _fetch = P.find_step_and_fetch(pid, base)
 print(f"  step={step_off:#x}  (runtime offset {step_off - base:#x})")
 
-tids = sh(f"ls /proc/{pid}/task | head -400 | tr '\\n' ' '").split()
+tids = P.renderer_tids(pid)
 hit = sh(f"/data/local/tmp/tidscan {step_off:x} 3 {' '.join(tids)} 2>&1")
 rows = [(int(t), int(h)) for t, h in re.findall(r"^TID (\d+) HITS (\d+)$", hit, re.M)]
 stepped = sorted((r for r in rows if r[1] > 0), key=lambda x: -x[1])

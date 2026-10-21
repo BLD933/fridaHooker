@@ -25,6 +25,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hooker import Hook
 from hooker.symbols import table
+import predict_shot as P                       # noqa: E402
 
 PKG = "com.miniclip.eightballpool"
 DEPTH = 24
@@ -85,7 +86,7 @@ print(f"  {'ok  ' if not out_of_range else 'FAIL'} "
 print("\n  this does NOT check the names -- see symbols_check.py against btgated")
 
 print("\n=== 3. walk the frames at physics_step ===")
-tids = sh(f"ls /proc/{pid}/task | head -400 | tr '\\n' ' '").split()
+tids = P.renderer_tids(pid)
 print(f"  {len(tids)} threads in the process")
 hit = sh(f"/data/local/tmp/tidscan {base + 0x3A94DD4:x} 3 {' '.join(tids)} 2>&1")
 rows = re.findall(r"^TID (\d+) HITS (\d+)$", hit, re.M)

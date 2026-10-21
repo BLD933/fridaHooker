@@ -7,7 +7,7 @@ PKG="com.miniclip.eightballpool"
 hook=Hook(PKG, serial="R9YRB07CKZH"); sh=hook.device.sh
 pid=int(sh(f"pidof {PKG}").split()[0]); base=hook.device.engine_base(pid)
 step,fetch=P.find_step_and_fetch(pid,base)
-tids=sh(f"ls /proc/{pid}/task | head -400 | tr '\\n' ' '").split()
+tids = P.renderer_tids(pid)
 hit=sh(f"/data/local/tmp/tidscan {step:x} 3 {' '.join(tids)} 2>&1")
 rows=[(int(t),int(h)) for t,h in re.findall(r"^TID (\d+) HITS (\d+)$",hit,re.M)]
 tid=sorted((r for r in rows if r[1]>0),key=lambda x:-x[1])[0][0]
