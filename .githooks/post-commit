@@ -10,8 +10,8 @@
 # WHAT IT DOES.  After any commit, copy the committed hooker/ into every other
 # worktree, and commit it there.
 #
-# THE FIRST VERSION OF THIS HOOK WAS WRONG IN TWO WAYS, and both were found by
-# testing it rather than by reading it:
+# THE FIRST VERSION OF THIS HOOK WAS WRONG IN THREE WAYS, and every one was found
+# by TESTING it rather than by reading it:
 #
 #   1. It copied the WHOLE package, so it ADDED files to branches that track an
 #      older, smaller hooker/ -- 23 untracked files appeared in a worktree whose
@@ -20,8 +20,12 @@
 #      tracks are updated (rsync --existing).  A branch keeps its own file set.
 #
 #   2. It left every worktree permanently dirty, so "synced" was never true in
-#      git's terms.  So the sync is committed on the target branch, with a message
-#      that names where it came from.
+#      git's terms.  So the sync is committed on the target branch.
+#
+#   3. IT RECURSED.  The commit it makes in a worktree fires the hook again, in
+#      that worktree -- which syncs back to the main checkout, whose commit fires
+#      the hook again, for ever.  The guard is the environment variable below: a
+#      hook that is already running does not start another one.
 #
 # THE SAFETY GUARD, which is the one way this could lose data: a worktree with
 # uncommitted changes under hooker/ is SKIPPED and named, never clobbered.
@@ -31,6 +35,15 @@
 
 set -u
 
+# THE RECURSION GUARD.  Set by the copy of this script that is about to commit, so
+# that the commit's own hook invocation does nothing.  Without this the hook
+# ping-pongs between the worktrees for ever.
+if [ -n "${HOOKER_SYNC_ACTIVE:-}" ]; then
+    exit 0
+fi
+HOOKER_SYNC_ACTIVE=1
+export HOOKER_SYNC_ACTIVE
+
 SELF=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 [ -d "$SELF/hooker" ] || exit 0
 
@@ -39,16 +52,14 @@ SELF=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 SRC=$(git -C "$SELF" rev-parse HEAD) || exit 0
 [ -n "$SRC" ] || exit 0
 
+# The files this branch tracks, so the sync updates exactly those and no others.
+TRACKED=$(git -C "$SELF" ls-files -- hooker/ 2>/dev/null)
+[ -n "$TRACKED" ] || exit 0
+
 git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | while read -r wt; do
     [ -n "$wt" ] || continue
     [ -d "$wt/hooker" ] || continue
     [ "$wt" = "$SELF" ] && continue
-
-    # A branch that does not track hooker/ at all is not a package branch.  Leave
-    # it alone and say so, rather than creating a hooker/ it never had.
-    if ! git -C "$wt" ls-files --error-unmatch hooker/types.py >/dev/null 2>&1; then
-        continue
-    fi
 
     # REFUSE TO CLOBBER.  Uncommitted work under hooker/ in the target means there
     # is something there that is not in the committing tree.
@@ -57,16 +68,19 @@ git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | while rea
         continue
     fi
 
-    # ONLY THE FILES THIS BRANCH ALREADY TRACKS.  --existing updates them and does
-    # not add new ones, and there is no --delete, so a branch never loses a file.
-    if command -v rsync >/dev/null 2>&1; then
-        rsync -a --existing "$SELF/hooker/" "$wt/hooker/" 2>/dev/null || {
-            echo "[hooker-sync] rsync failed for $wt" >&2; continue; }
-    else
-        for f in $(git -C "$wt" ls-files -- hooker/ 2>/dev/null); do
-            [ -f "$SELF/$f" ] && cp -a "$SELF/$f" "$wt/$f" 2>/dev/null
-        done
-    fi
+    # ONLY THE FILES BOTH BRANCHES TRACK.  --existing updates them and does not add
+    # new ones, and there is no --delete, so a branch neither gains nor loses a file.
+    for f in $TRACKED; do
+        git -C "$wt" ls-files --error-unmatch "$f" >/dev/null 2>&1 || continue
+        [ -f "$SELF/$f" ] || continue
+        if command -v rsync >/dev/null 2>&1; then
+            rsync -a --existing "$SELF/$f" "$wt/$f" 2>/dev/null ||
+                echo "[hooker-sync] rsync failed for $wt/$f" >&2
+        else
+            cp -a "$SELF/$f" "$wt/$f" 2>/dev/null ||
+                echo "[hooker-sync] copy failed for $wt/$f" >&2
+        fi
+    done
 
     # COMMIT IT, so "synced" is true in git's terms and the worktree is not left
     # permanently dirty.
