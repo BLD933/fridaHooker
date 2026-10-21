@@ -98,7 +98,13 @@ def main():
         ptrs.append(struct.unpack("<Q", P.read_mem(pid, array + i * 8, 8))[0])
     cue_addr = None
     for p in ptrs:
-        b = ST.parse_ball(P.read_mem(pid, p, ST.BALL))
+        blob = P.read_mem(pid, p, ST.BALL)
+        if not blob:
+            # A single failed read under load is not "there is no ball there".
+            # Letting None through raised TypeError inside parse_ball, which is
+            # a probe bug being reported as a bad table.
+            continue
+        b = ST.parse_ball(blob)
         if b["id"] == 0:
             cue_addr = p
             print("cue at (%.2f, %.2f) state %d" % (b["x"], b["y"], b["state"]))
