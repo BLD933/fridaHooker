@@ -24,8 +24,10 @@
 #
 #   3. IT RECURSED.  The commit it makes in a worktree fires the hook again, in
 #      that worktree -- which syncs back to the main checkout, whose commit fires
-#      the hook again, for ever.  The guard is the environment variable below: a
-#      hook that is already running does not start another one.
+#      the hook again, for ever.  The fix is core.hooksPath=/dev/null on the
+#      NESTED commit: the nested commit IS the sync, so it must not start another.
+#      An exported environment variable does NOT work, because git runs the hook
+#      in the COMMIT's environment, not the hook's.
 #
 # THE SAFETY GUARD, which is the one way this could lose data: a worktree with
 # uncommitted changes under hooker/ is SKIPPED and named, never clobbered.
@@ -35,14 +37,6 @@
 
 set -u
 
-# THE RECURSION GUARD.  Set by the copy of this script that is about to commit, so
-# that the commit's own hook invocation does nothing.  Without this the hook
-# ping-pongs between the worktrees for ever.
-if [ -n "${HOOKER_SYNC_ACTIVE:-}" ]; then
-    exit 0
-fi
-HOOKER_SYNC_ACTIVE=1
-export HOOKER_SYNC_ACTIVE
 
 SELF=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
 [ -d "$SELF/hooker" ] || exit 0
@@ -84,9 +78,20 @@ git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | while rea
 
     # COMMIT IT, so "synced" is true in git's terms and the worktree is not left
     # permanently dirty.
+    #
+    # core.hooksPath=/dev/null IS THE RECURSION FIX, and it is the only thing that
+    # works.  The exported HOOKER_SYNC_ACTIVE does NOT reach the nested commit:
+    # git runs the hook in the COMMIT's own environment, not the hook's, so the
+    # nested commit fired the hook again, which synced BACK to the main checkout
+    # and left every worktree dirty.  That is what the test showed -- the guard
+    # reported every worktree as dirty the moment the hook touched one.
+    #
+    # Disabling the hook for the nested commit is the correct thing anyway: the
+    # nested commit IS the sync, so it must not start another sync.
     if [ -n "$(git -C "$wt" status --porcelain -- hooker/ 2>/dev/null)" ]; then
         git -C "$wt" add -A -- hooker/ 2>/dev/null
-        git -C "$wt" -c user.name="hooker-sync" \
+        git -C "$wt" -c core.hooksPath=/dev/null \
+                  -c user.name="hooker-sync" \
                   -c user.email="hooker-sync@localhost" \
                   commit -q -m "hooker: sync from $(basename "$SELF") at ${SRC:0:8}
 
