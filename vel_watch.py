@@ -43,7 +43,7 @@ from hooker import Hook                        # noqa: E402
 
 PKG = "com.miniclip.eightballpool"
 F_VEL = 0x30
-WATCH_SECS = 60
+WATCH_SECS = 150
 
 
 def log(m):
@@ -94,39 +94,62 @@ def main():
         on = [(p, b) for p, _, b in balls if b["state"] == 1]
         if not on:
             raise SystemExit("no ball on the table")
-        # The cue: the ball at the baulk spot (-63.5, 0).  "Leftmost on the table"
-        # picks a ball parked at a POCKET position, which is what broke an earlier
-        # run.
-        cue_addr, cue = min(on, key=lambda t: abs(t[1]["x"] + 63.5) + abs(t[1]["y"]))
+        # THE CUE IS THE BALL WITH NUMBER 0, wherever it is.  Selecting it by POSITION
+        # -- "the ball nearest the baulk spot" -- breaks the moment a break scatters
+        # the table, which is exactly when a shot is worth watching.  The number lives
+        # at +0xA8 (and +0xAC) in the ball struct; `parse_ball` reads it as `id`.
+        cues = [(p, b) for p, b in on if b["id"] == 0]
+        if not cues:
+            raise SystemExit(f"no ball with number 0 among {[b['id'] for _, b in on]}")
+        cue_addr, cue = cues[0]
         log(f"the cue is {cue_addr:#x}  id={cue['id']}  ({cue['x']:.3f},{cue['y']:.3f})")
-        assert abs(cue["x"] + 63.5) < 6 and abs(cue["y"]) < 6, \
-            f"that is not the cue ball: {cue}"
         P.sh("pkill -9 -f holdbyte")
         time.sleep(0.4)
 
         log(f"\n=== ARMED on the cue's velocity {cue_addr + F_VEL:#x} ===")
         log(f"=== {WATCH_SECS}s -- AIM, SET THE POWER, AND FIRE ===")
 
+        # MANY SAMPLES, NOT ONE.  The first run caught the engine's `stop` -- which
+        # ZEROES the velocity and the spin -- because the shot resets the ball before
+        # it launches it.  The write that actually gives the ball its velocity comes
+        # AFTER, so n_want=1 reads the reset and nothing else.
+        #
+        # The samples are separated by the parser's own `ip=` lines, and every
+        # DISTINCT writer is what matters: the reset and the launch are different
+        # instructions, and only the second one answers the question.
+        #
+        # THE REGISTER MASK STAYS AT THE DEFAULT FOUR.  The ring carries one 8-byte
+        # slot per set bit, and the first run -- the one that caught a writer -- used
+        # four.  The mask does not matter here: `ip` is captured in every sample
+        # whatever the mask is, and `ip` is the answer.
         res = hook.watcher.watch_data(tid, cue_addr + F_VEL, length=8, mode="w",
-                                      secs=WATCH_SECS, n_want=1)
+                                      secs=WATCH_SECS, n_want=64)
         log(f"\ntraps={res.traps}")
         if not res.traps:
             log("  NOTHING wrote the cue's velocity in the window.")
             log("  That is a real answer: the shot did not happen, or the velocity is "
                 "not written to the ball.")
             return
+
+        writers = []
+        for line in res.raw.splitlines():
+            if "ip=" in line and "tid=" not in line:
+                parts = dict(p.split("=", 1) for p in line.split() if "=" in p)
+                ip = int(parts.get("ip", "0"), 16)
+                if ip and ip not in writers:
+                    writers.append(ip)
+        log(f"  {len(writers)} distinct writer(s):")
+        for ip in writers:
+            log(f"    {ip:#x}   (engine offset {ip - base:#x}, "
+                f"Ghidra {ip - base + 0x100000:#x})")
         for reg in ("x0", "x1", "x2", "x3", "x8", "x19", "x20", "x29", "x30", "sp"):
             v = (res.regs[0] or {}).get(reg)
             if v:
                 log(f"  {reg} = {v:#x}")
-        w = res.writer()
-        if w:
-            log(f"\n  WRITER ip = {w:#x}   (engine offset {w - base:#x}, "
-                f"Ghidra {w - base + 0x100000:#x})")
-            log(f"  the velocity after the write: "
-                f"{struct.unpack('<2d', P.read_mem(pid, cue_addr + F_VEL, 16))}")
+        log(f"  the velocity now: "
+            f"{struct.unpack('<2d', P.read_mem(pid, cue_addr + F_VEL, 16))}")
         log("\n  raw:")
-        for line in res.raw.splitlines()[:20]:
+        for line in res.raw.splitlines()[:40]:
             log("    " + line)
     finally:
         P.sh("pkill -9 -f holdbyte")
