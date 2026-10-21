@@ -1511,6 +1511,4 @@ class Watch:
                     "measure nothing. Check the gate is held and the tid is the one "
                     "that runs the code.")
         return counts
-# hooker-sync verification marker
 
-# hooker-sync verification marker 2
