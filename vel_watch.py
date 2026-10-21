@@ -107,7 +107,7 @@ def main():
         time.sleep(0.4)
 
         log(f"\n=== ARMED on the cue's velocity {cue_addr + F_VEL:#x} ===")
-        log(f"=== {WATCH_SECS}s -- AIM, SET THE POWER, AND FIRE ===")
+        log("=== FIRE A SHOT -- ANY TIME.  The watchpoint re-arms itself. ===")
 
         # MANY SAMPLES, NOT ONE.  The first run caught the engine's `stop` -- which
         # ZEROES the velocity and the spin -- because the shot resets the ball before
@@ -122,35 +122,38 @@ def main():
         # slot per set bit, and the first run -- the one that caught a writer -- used
         # four.  The mask does not matter here: `ip` is captured in every sample
         # whatever the mask is, and `ip` is the answer.
-        res = hook.watcher.watch_data(tid, cue_addr + F_VEL, length=8, mode="w",
-                                      secs=WATCH_SECS, n_want=64)
-        log(f"\ntraps={res.traps}")
-        if not res.traps:
-            log("  NOTHING wrote the cue's velocity in the window.")
-            log("  That is a real answer: the shot did not happen, or the velocity is "
-                "not written to the ball.")
-            return
-
+        #
+        # RE-ARMING IN A LOOP.  A single 150 s window needs the shot to land inside
+        # it, and two windows in a row elapsed with no shot fired.  A loop of short
+        # windows removes the timing entirely: arm, wait, report, arm again.
+        deadline = time.time() + WATCH_SECS
         writers = []
-        for line in res.raw.splitlines():
-            if "ip=" in line and "tid=" not in line:
-                parts = dict(p.split("=", 1) for p in line.split() if "=" in p)
-                ip = int(parts.get("ip", "0"), 16)
-                if ip and ip not in writers:
-                    writers.append(ip)
-        log(f"  {len(writers)} distinct writer(s):")
+        while time.time() < deadline:
+            res = hook.watcher.watch_data(tid, cue_addr + F_VEL, length=8, mode="w",
+                                          secs=20, n_want=64)
+            if res.traps:
+                for line in res.raw.splitlines():
+                    if "ip=" in line and "tid=" not in line:
+                        parts = dict(p.split("=", 1) for p in line.split() if "=" in p)
+                        ip = int(parts.get("ip", "0"), 16)
+                        if ip and ip not in writers:
+                            writers.append(ip)
+                log(f"  [traps={res.traps}]  writers so far: "
+                    + ", ".join(f"{w:#x}" for w in writers))
+                # Keep going: the launch write comes after the reset, and the run that
+                # matters is the one with BOTH.
+                if len(writers) > 1:
+                    break
+            else:
+                log(f"  [no write in 20s]  still armed; "
+                    f"{int(deadline - time.time())}s left")
+
+        log(f"\n=== {len(writers)} distinct writer(s) ===")
         for ip in writers:
             log(f"    {ip:#x}   (engine offset {ip - base:#x}, "
                 f"Ghidra {ip - base + 0x100000:#x})")
-        for reg in ("x0", "x1", "x2", "x3", "x8", "x19", "x20", "x29", "x30", "sp"):
-            v = (res.regs[0] or {}).get(reg)
-            if v:
-                log(f"  {reg} = {v:#x}")
         log(f"  the velocity now: "
             f"{struct.unpack('<2d', P.read_mem(pid, cue_addr + F_VEL, 16))}")
-        log("\n  raw:")
-        for line in res.raw.splitlines()[:40]:
-            log("    " + line)
     finally:
         P.sh("pkill -9 -f holdbyte")
         time.sleep(0.4)
