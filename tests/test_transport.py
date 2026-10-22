@@ -1,14 +1,19 @@
 """Unit tests for SocketTransport, AdbTransport, and protocol framing."""
+import os
 import socket
 import struct
+import sys
 import threading
 import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from hooker.transport import (
     BaseTransport, SocketTransport, AdbTransport,
     HK_MAGIC, CMD_PING, CMD_READ_MEM, CMD_WRITE_MEM,
-    CMD_SCAN_GADGET, CMD_CALL, CMD_SH,
-    STATUS_OK, STATUS_ERR, STATUS_NOTFOUND
+    CMD_SCAN_GADGET, CMD_CALL, CMD_SH, CMD_READ_FPSIMD,
+    STATUS_OK, STATUS_ERR, STATUS_NOTFOUND,
+    FpsimdResult, parse_fpsimd
 )
 from hooker.device import Device
 
@@ -76,6 +81,13 @@ class MockHookerdServer:
                         cmd_str = payload.decode()
                         out = f"output_of:{cmd_str}".encode()
                         self._send_resp(client, cmd, STATUS_OK, seq, out)
+                    elif cmd == CMD_READ_FPSIMD:
+                        pid, tid = struct.unpack("<II", payload[:8])
+                        fpsimd_buf = bytearray(528)
+                        for reg_idx in range(32):
+                            struct.pack_into("<d", fpsimd_buf, reg_idx * 16, float(100.0 + reg_idx))
+                        struct.pack_into("<II", fpsimd_buf, 512, 0x12345678, 0x9abcdef0)
+                        self._send_resp(client, cmd, STATUS_OK, seq, bytes(fpsimd_buf))
                     else:
                         self._send_resp(client, cmd, STATUS_ERR, seq, b"")
                 except Exception:
@@ -223,6 +235,7 @@ class _RawSocket:
         self._replies = list(replies)
         self.sent = []
         self.timeout = 15.0
+        self.timeout_seen = []      # every settimeout, so a test can check the VALUE USED
 
     def sendall(self, data):
         self.sent.append(data)
@@ -238,6 +251,7 @@ class _RawSocket:
 
     def settimeout(self, t):
         self.timeout = t
+        self.timeout_seen.append(t)
 
     def gettimeout(self):
         return self.timeout
@@ -340,3 +354,71 @@ def test_sh_honours_the_callers_timeout():
     assert t.sh("sleep 20", timeout=60) == "ok"
     assert sock.timeout == 15.0, "the caller's timeout must not leak into later calls"
 
+
+def test_socket_transport_read_fpsimd(mock_server):
+    """CMD_READ_FPSIMD unpacks 528 bytes into FpsimdResult with d0..d31, s0..s31, fpsr, fpcr."""
+    t = SocketTransport(["adb"], port=mock_server.port, auto_start=False)
+    t._forwarded = True
+    assert t.connect() is True
+    res = t.read_fpsimd(1234, 5678)
+    assert res is not None
+    assert len(res.d) == 32
+    assert len(res.s) == 32
+    assert len(res.q) == 32
+    assert res.d[0] == 100.0
+    assert res.d[1] == 101.0
+    assert res["d0"] == 100.0
+    assert res["d31"] == 131.0
+    assert res.fpsr == 0x12345678
+    assert res["fpsr"] == 0x12345678
+    assert res.fpcr == 0x9abcdef0
+    assert res["fpcr"] == 0x9abcdef0
+    assert CMD_READ_FPSIMD in mock_server.received_cmds
+    t.close()
+
+
+def test_fpsimd_result_indexing_and_get():
+    """FpsimdResult supports both dict-style indexing and .get() fallback."""
+    d = [float(i) for i in range(32)]
+    s = [float(i * 10) for i in range(32)]
+    q = [b"\xaa" * 16] * 32
+    res = FpsimdResult(d=d, s=s, q=q, fpsr=0x1111, fpcr=0x2222)
+
+    assert res["d0"] == 0.0
+    assert res["d31"] == 31.0
+    assert res["s5"] == 50.0
+    assert res["q0"] == b"\xaa" * 16
+    assert res["fpsr"] == 0x1111
+    assert res["fpcr"] == 0x2222
+    assert res.get("d0") == 0.0
+    assert res.get("nonexistent", 999) == 999
+
+    with pytest.raises(KeyError):
+        _ = res["d32"]
+
+    with pytest.raises(KeyError):
+        _ = res["invalid"]
+
+
+def test_read_fpsimd_error_handling():
+    """STATUS_ERR returns None; malformed short payload raises ValueError."""
+    # STATUS_ERR returns None
+    t = _transport_with(_RawSocket([_reply(CMD_READ_FPSIMD, STATUS_ERR, 1, b"")]))
+    assert t.read_fpsimd(1234, 5678) is None
+
+    # short payload
+    with pytest.raises(ValueError, match="too short"):
+        parse_fpsimd(b"\x00" * 100)
+
+
+
+
+def test_call_func_honours_the_callers_timeout():
+    """Call.call() clamps a main-thread call to 3.0 s to stay under the 3.5 s ANR
+    watchdog. call_func accepted the argument and never applied it, so the socket
+    stayed on its 15 s default -- the clamp existed and did nothing."""
+    sock = _RawSocket([_reply(CMD_CALL, STATUS_OK, 1, struct.pack("<Qd", 7, 1.5))])
+    t = _transport_with(sock)
+    assert t.call_func(1234, 1234, 0x1000, 0x2000, timeout=3.0)[0] == 7
+    assert 3.0 in sock.timeout_seen, "the requested timeout never reached the socket"
+    assert sock.timeout == 15.0, "the clamp is not a persistent socket setting"

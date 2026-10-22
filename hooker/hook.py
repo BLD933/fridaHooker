@@ -12,6 +12,7 @@ from capstone import CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN, Cs
 from .device import Device
 from .gate import Gate
 from .memory import Memory
+from .transport import FpsimdResult
 from .watch import Watch
 
 _DECODER = None
@@ -443,6 +444,16 @@ class Hook:
                 f"argument or return, use hooker.PtraceLeave.) For a position or "
                 f"velocity, write memory.")
         return self.kpm().write(addr, reg, value)
+
+    def read_float_regs(self, tid: int | None = None) -> FpsimdResult | None:
+        """Read floating-point and vector registers (d0..d31, s0..s31, fpsr, fpcr).
+
+        Uses ptrace NT_PRFPREG (528-byte struct user_fpsimd_state). Unlike the KPM
+        kernel exception frame which only contains GPRs (struct pt_regs), this reads
+        the hardware SIMD/FP register file directly from the thread.
+        """
+        target_tid = tid if tid is not None else (self.tid or self.pid)
+        return self.device.transport.read_fpsimd(int(self.pid), int(target_tid))
 
     def interceptor(self):
         """The Frida-shaped attach/detach facade. Built once and kept.

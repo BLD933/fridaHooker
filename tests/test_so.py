@@ -20,7 +20,8 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from hooker.so import (SoFile, SoError, load_base_of, R_AARCH64_RELATIVE,
-                       R_AARCH64_JUMP_SLOT, R_AARCH64_GLOB_DAT, R_AARCH64_ABS64)
+                       R_AARCH64_JUMP_SLOT, R_AARCH64_GLOB_DAT, R_AARCH64_ABS64,
+                       R_AARCH64_TLS_TPREL64)
 
 NDK_CLANG = ("/home/bld/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/"
              "aarch64-linux-android33-clang")
@@ -385,3 +386,84 @@ def _compile_fixture():
     return _compile(__import__("pathlib").Path(tmp), """
         int add3(int a, int b, int c) { return a + b + c; }
     """, "fixture")
+
+
+def test_init_array_extraction(tmp_path):
+    """A .so with a constructor has its .init_array extracted and resolved."""
+    so_path = _compile(tmp_path, """
+        volatile int val = 0;
+        __attribute__((constructor)) void my_init(void) {
+            val = 42;
+        }
+        int get_val(void) { return val; }
+    """, "ctor_test")
+    s = SoFile(so_path)
+    assert len(s.init_arrays) >= 1
+    base = 0x7000000000
+    patches = s.relocate(base, lambda name: 0)
+    init_funcs = s.init_array(base, patches)
+    assert len(init_funcs) >= 1
+    for fn in init_funcs:
+        assert base <= fn < base + s.span
+
+
+def test_init_array_unicorn_execution(tmp_path):
+    """Executing .init_array constructor sets the global variable in Unicorn."""
+    from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
+    from unicorn.arm64_const import UC_ARM64_REG_X0, UC_ARM64_REG_SP, UC_ARM64_REG_LR
+
+    so_path = _compile(tmp_path, """
+        volatile int initialized_val = 0;
+        __attribute__((constructor)) void do_init(void) {
+            initialized_val = 0xBEEF;
+        }
+        int get_val(void) {
+            return initialized_val;
+        }
+    """, "ctor_exec")
+
+    s = SoFile(so_path)
+    BASE, STUBS = 0x7000000000, 0x7100000000
+    patches = s.relocate(BASE, lambda n: 0)
+
+    uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+    uc.mem_map(BASE, s.span)
+    for a, d in s.layout(BASE).items():
+        uc.mem_write(a, d)
+    for a, d in patches.items():
+        uc.mem_write(a, d)
+
+    uc.mem_map(STUBS, 0x10000)
+    RET = STUBS + 0x800
+    uc.mem_write(RET, struct.pack("<I", 0xD65F03C0))  # ret
+
+    # 1. Execute constructors from init_array
+    init_funcs = s.init_array(BASE, patches)
+    assert len(init_funcs) >= 1
+    for fn in init_funcs:
+        uc.reg_write(UC_ARM64_REG_SP, STUBS + 0x1000)
+        uc.reg_write(UC_ARM64_REG_LR, RET)
+        uc.emu_start(fn, RET, timeout=2000000)
+
+    # 2. Call get_val() and assert initialized_val was set to 0xBEEF
+    get_val_addr = BASE + s.symbols["get_val"]
+    uc.reg_write(UC_ARM64_REG_SP, STUBS + 0x1000)
+    uc.reg_write(UC_ARM64_REG_LR, RET)
+    uc.emu_start(get_val_addr, RET, timeout=2000000)
+    assert uc.reg_read(UC_ARM64_REG_X0) == 0xBEEF
+
+
+def test_tls_relocation_resolution(tmp_path):
+    """R_AARCH64_TLS_TPREL64 and R_AARCH64_TLSDESC relocations resolve without raising SoError."""
+    so_path = _compile(tmp_path, """
+        __thread int my_tls_var = 123;
+        int read_tls(void) {
+            return my_tls_var;
+        }
+    """, "tls_test")
+    s = SoFile(so_path)
+    BASE = 0x7000000000
+    patches = s.relocate(BASE, lambda n: 0)
+    assert isinstance(patches, dict)
+    assert len(patches) >= 1
+

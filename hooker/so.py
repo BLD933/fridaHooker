@@ -52,6 +52,8 @@ R_AARCH64_COPY = 1024
 R_AARCH64_GLOB_DAT = 1025
 R_AARCH64_JUMP_SLOT = 1026
 R_AARCH64_RELATIVE = 1027
+R_AARCH64_TLS_TPREL64 = 1030
+R_AARCH64_TLSDESC = 1031
 
 _REL_NAMES = {
     R_AARCH64_ABS64: "R_AARCH64_ABS64",
@@ -59,6 +61,8 @@ _REL_NAMES = {
     R_AARCH64_GLOB_DAT: "R_AARCH64_GLOB_DAT",
     R_AARCH64_JUMP_SLOT: "R_AARCH64_JUMP_SLOT",
     R_AARCH64_RELATIVE: "R_AARCH64_RELATIVE",
+    R_AARCH64_TLS_TPREL64: "R_AARCH64_TLS_TPREL64",
+    R_AARCH64_TLSDESC: "R_AARCH64_TLSDESC",
 }
 
 PAGE_SIZE = 0x1000
@@ -104,6 +108,8 @@ class SoFile:
         self.relocs = []        # [(r_offset, r_type, r_addend, sym_name)]
         self.symbols = {}       # {name: vaddr}
         self.got = []           # [(vaddr, size)] -- the GOT's own address ranges
+        self.init_arrays = []   # [(vaddr, size, raw_bytes)]
+        self.dt_init = None     # int vaddr of legacy _init() if present
         self._parse()
 
     # ---------------------------------------------------------------- parsing
@@ -130,16 +136,18 @@ class SoFile:
         e_shnum = struct.unpack_from("<H", data, 0x3C)[0]
         e_shstrndx = struct.unpack_from("<H", data, 0x3E)[0]
 
-        # --- PT_LOAD segments
+        # --- PT_LOAD and PT_DYNAMIC segments
+        ph_dynamic = None
         for i in range(e_phnum):
             off = e_phoff + i * e_phentsize
             p_type, _flags = struct.unpack_from("<II", data, off)
             p_offset, p_vaddr = struct.unpack_from("<QQ", data, off + 8)
             p_filesz, p_memsz = struct.unpack_from("<QQ", data, off + 32)
-            if p_type != 1:            # PT_LOAD
-                continue
-            self.segments.append((p_vaddr, p_filesz, p_memsz,
-                                  data[p_offset:p_offset + p_filesz]))
+            if p_type == 1:            # PT_LOAD
+                self.segments.append((p_vaddr, p_filesz, p_memsz,
+                                      data[p_offset:p_offset + p_filesz]))
+            elif p_type == 2:          # PT_DYNAMIC
+                ph_dynamic = (p_offset, p_filesz, p_vaddr)
 
         if not self.segments:
             raise SoError(f"{self.path} has no PT_LOAD segment")
@@ -217,6 +225,38 @@ class SoFile:
             if s["name"] in (".got", ".got.plt"):
                 self.got.append((s["addr"], s["size"]))
 
+        # --- dynamic tags (DT_INIT, DT_INIT_ARRAY, DT_INIT_ARRAYSZ)
+        dt_init_arr_vaddr = None
+        dt_init_arr_size = 0
+        if ph_dynamic:
+            dyn_offset, dyn_filesz, _ = ph_dynamic
+            num_dyn = dyn_filesz // 16
+            for k in range(num_dyn):
+                tag, val = struct.unpack_from("<Qq", data, dyn_offset + k * 16)
+                if tag == 0:  # DT_NULL
+                    break
+                elif tag == 12:  # DT_INIT
+                    self.dt_init = val
+                elif tag == 25:  # DT_INIT_ARRAY
+                    dt_init_arr_vaddr = val
+                elif tag == 27:  # DT_INIT_ARRAYSZ
+                    dt_init_arr_size = val
+
+        # --- init_array sections (SHT_INIT_ARRAY = 14)
+        for s in secs:
+            if s["type"] == 14 or s["name"] == ".init_array":
+                sec_bytes = data[s["offset"]:s["offset"] + s["size"]]
+                self.init_arrays.append((s["addr"], s["size"], sec_bytes))
+
+        # Fall back to PT_DYNAMIC if section headers were absent or stripped
+        if not self.init_arrays and dt_init_arr_vaddr and dt_init_arr_size:
+            for p_vaddr, p_filesz, p_memsz, p_data in self.segments:
+                if p_vaddr <= dt_init_arr_vaddr < p_vaddr + p_filesz:
+                    seg_off = dt_init_arr_vaddr - p_vaddr
+                    sec_bytes = p_data[seg_off:seg_off + dt_init_arr_size]
+                    self.init_arrays.append((dt_init_arr_vaddr, dt_init_arr_size, sec_bytes))
+                    break
+
     # ---------------------------------------------------------------- layout
 
     @property
@@ -270,18 +310,44 @@ class SoFile:
             if r_type == R_AARCH64_RELATIVE:
                 patches[where] = struct.pack("<Q", (base + r_addend) & 0xFFFFFFFFFFFFFFFF)
             elif r_type in (R_AARCH64_JUMP_SLOT, R_AARCH64_GLOB_DAT, R_AARCH64_ABS64):
-                if r_type == R_AARCH64_ABS64 and not name:
-                    patches[where] = struct.pack("<Q", (base + r_addend) & 0xFFFFFFFFFFFFFFFF)
+                if not name:
+                    if r_type == R_AARCH64_ABS64:
+                        patches[where] = struct.pack("<Q", (base + r_addend) & 0xFFFFFFFFFFFFFFFF)
+                        continue
+                    unresolved.append(f"unnamed { _REL_NAMES.get(r_type, r_type) }")
                     continue
-                addr = resolve(name) if name else None
-                if addr is None:
-                    unresolved.append(name)
-                    continue
+                if name in self.symbols and self.symbols[name] != 0:
+                    addr = base + self.symbols[name] + r_addend
+                else:
+                    resolved_addr = resolve(name) if resolve else None
+                    if resolved_addr is None:
+                        unresolved.append(name)
+                        continue
+                    addr = resolved_addr + r_addend
                 patches[where] = struct.pack("<Q", addr & 0xFFFFFFFFFFFFFFFF)
             elif r_type == R_AARCH64_COPY:
                 # A copy relocation wants the symbol's BYTES copied in. We do not have the
                 # source library's memory here, so it is reported rather than faked.
                 unresolved.append(f"{name} (COPY)")
+            elif r_type in (R_AARCH64_TLS_TPREL64, R_AARCH64_TLSDESC):
+                # Thread-local storage offset (TPREL/TLSDESC). Resolves to offset from thread pointer (TP).
+                val = r_addend
+                if name:
+                    if name in self.symbols:
+                        val += self.symbols[name]
+                    else:
+                        addr = resolve(name) if resolve else None
+                        if addr is not None:
+                            val += addr
+                patches[where] = struct.pack("<Q", val & 0xFFFFFFFFFFFFFFFF)
+                if r_type == R_AARCH64_TLSDESC:
+                    # TLSDESC takes a pair (16 bytes): resolver function pointer + argument/offset.
+                    static_resolver = resolve("__tlsdesc_static") if resolve else None
+                    if static_resolver:
+                        patches[where] = struct.pack("<Q", static_resolver & 0xFFFFFFFFFFFFFFFF)
+                        patches[where + 8] = struct.pack("<Q", val & 0xFFFFFFFFFFFFFFFF)
+                    else:
+                        patches[where + 8] = struct.pack("<Q", val & 0xFFFFFFFFFFFFFFFF)
             else:
                 raise SoError(
                     f"{self.path}: unsupported relocation type {r_type} "
@@ -299,7 +365,40 @@ class SoFile:
         """The symbol names this image imports, i.e. what a resolver must supply."""
         return sorted({n for _o, t, _a, n in self.relocs
                        if t in (R_AARCH64_JUMP_SLOT, R_AARCH64_GLOB_DAT, R_AARCH64_ABS64)
-                       and n})
+                       and n and (n not in self.symbols or self.symbols[n] == 0)})
+
+    def init_array(self, base: int, patches: dict = None) -> list[int]:
+        """Return runtime addresses of constructor functions at `base`.
+
+        Skips 0 and 0xFFFFFFFFFFFFFFFF sentinels.
+        Resolves relocated function pointers using `patches` if provided.
+        Includes DT_INIT function pointer if present.
+        """
+        funcs = []
+        if self.dt_init:
+            dt_init_addr = base + self.dt_init
+            if dt_init_addr not in (base, base + 0xFFFFFFFFFFFFFFFF):
+                funcs.append(dt_init_addr)
+
+        patches = patches or {}
+        for arr_vaddr, arr_size, raw_bytes in self.init_arrays:
+            n_entries = arr_size // 8
+            for i in range(n_entries):
+                slot_addr = base + arr_vaddr + i * 8
+                if slot_addr in patches:
+                    fn_addr = struct.unpack("<Q", patches[slot_addr])[0]
+                elif i * 8 + 8 <= len(raw_bytes):
+                    val = struct.unpack_from("<Q", raw_bytes, i * 8)[0]
+                    if val != 0 and val != 0xFFFFFFFFFFFFFFFF:
+                        fn_addr = base + val
+                    else:
+                        fn_addr = val
+                else:
+                    fn_addr = 0
+
+                if fn_addr != 0 and fn_addr != 0xFFFFFFFFFFFFFFFF:
+                    funcs.append(fn_addr)
+        return funcs
 
     def __repr__(self):
         return (f"<SoFile {os.path.basename(self.path)} segments={len(self.segments)} "

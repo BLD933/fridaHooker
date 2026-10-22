@@ -135,7 +135,8 @@ class Call:
     """
 
     def __init__(self, device: Device = None, pid: int = None, tid: int = None,
-                 remote: str = REMOTE_CALL, serial: str = None):
+                 remote: str = REMOTE_CALL, serial: str = None,
+                 allow_main: bool = False):
         self.device = device or Device(serial=serial)
         self.pid = pid
         self.tid = tid
@@ -143,6 +144,7 @@ class Call:
         self.gadget = None
         self._pushed = False
         self._loaded = []      # [(page, size)] -- every page this Call put in the target
+        self.allow_main = allow_main
 
     # ---------------------------------------------------------------- transport
 
@@ -152,12 +154,14 @@ class Call:
     def _push(self):
         if self._pushed:
             return
-        local = os.path.join(os.path.dirname(os.path.dirname(
-            os.path.abspath(__file__))), os.path.basename(self.remote))
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        bin_local = os.path.join(root, "bin", os.path.basename(self.remote))
+        root_local = os.path.join(root, os.path.basename(self.remote))
+        local = bin_local if os.path.exists(bin_local) else root_local
         if not os.path.exists(local):
             raise CallError(
                 f"{os.path.basename(self.remote)} not built. Run `make pt_call` in "
-                f"{os.path.dirname(local)} -- a probe that is not rebuilt runs the OLD "
+                f"{root} -- a probe that is not rebuilt runs the OLD "
                 "binary, and here the answer is a single number that a stale build would "
                 "keep returning.")
         subprocess.run(self.device._adb + ["push", local, self.remote],
@@ -288,7 +292,8 @@ class Call:
 
     # ---------------------------------------------------------------- the call
 
-    def load_so(self, local_path: str, symbols=("libc.so",), base_hint: int = None):
+    def load_so(self, local_path: str, symbols=("libc.so",), base_hint: int = None,
+                run_init: bool = True, allow_main: bool = None):
         """Load a compiled aarch64 shared object into the target and return its symbols.
 
         `local_path` is a .so on the HOST. It is pushed, parsed, relocated, and written
@@ -351,10 +356,19 @@ class Call:
         for addr, data in patches.items():
             self.device.write_mem(self.pid, addr, data)
 
-        # 3. the symbols, at page + their vaddr.
-        out = {name: page + vaddr for name, vaddr in so.symbols.items() if vaddr}
+        # 3. execute constructors (.init_array and DT_INIT)
+        #
+        # The page is registered with _loaded BEFORE the constructors run. Ordering is
+        # load-bearing: a constructor that raises would otherwise leave an RWX page in
+        # the target that free() cannot see, because _loaded is what free() walks.
+        # Registering early means a failed load is still reclaimable by the caller.
         self._loaded.append((page, so.span))
-        return out
+        if run_init:
+            for fn in so.init_array(page, patches):
+                self.call(fn, allow_main=allow_main)
+
+        # 4. the symbols, at page + their vaddr.
+        return {name: page + vaddr for name, vaddr in so.symbols.items() if vaddr}
 
     def _unmap(self, page: int, size: int) -> bool:
         """munmap one range in the target. True if it was released.
@@ -521,7 +535,7 @@ class Call:
         return None
 
     def call(self, func: int, args=(), fp: bool = False, timeout: float = CALL_TIMEOUT,
-             return_float: bool = False) -> int | float:
+             return_float: bool = False, allow_main: bool = None) -> int | float:
         """Call `func` with `args` and return what it puts in x0 (or d0).
 
         `args` is at most 8 values. With `fp=True` the first two are passed as doubles in
@@ -539,6 +553,21 @@ class Call:
         if len(args) > 8:
             raise CallError(f"{len(args)} arguments: only x0..x7 can carry a value, so at "
                             "most 8 are supported")
+
+        target_tid = self.tid or self.pid
+        is_main = (int(target_tid) == int(self.pid))
+        permit_main = self.allow_main if allow_main is None else allow_main
+
+        if is_main and not permit_main:
+            raise CallError(
+                f"Refusing to execute on main thread (tid={target_tid} == pid={self.pid}). "
+                "Freezing the Android main/UI thread for >3.5s triggers an unrecoverable ANR watchdog crash. "
+                "Specify a worker thread (e.g. c.tid = worker_tid), or pass allow_main=True to override."
+            )
+
+        if is_main and permit_main and timeout == CALL_TIMEOUT:
+            # Clamp default 15s timeout to 3.0s to remain strictly under the 3.5s watchdog ceiling
+            timeout = 3.0
 
         # Fast-path: direct in-process/daemon call via transport
         if hasattr(self.device, "transport") and hasattr(self.device.transport, "call_func"):

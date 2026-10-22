@@ -115,7 +115,7 @@ kfrida_cli: kfrida_cli.c
 	${HOST_CC} -O2 -Wall -o $(BIN)/$@ $<
 
 ifeq ($(HAVE_ANDROID_CC),1)
-arm64_bins: src/test_target.c src/kfrida_cli.c hookerd_arm64
+arm64_bins: src/test_target.c src/kfrida_cli.c hookerd_arm64 pt_fpsimd_arm64
 	${ANDROID_CC} -O2 -Wall -o $(BIN)/test_target_arm64 src/test_target.c
 	${ANDROID_CC} -O2 -Wall -o $(BIN)/kfrida_cli_arm64 src/kfrida_cli.c
 	@echo "[+] arm64 userspace binaries built (NDK present)"
@@ -124,6 +124,11 @@ hookerd_arm64: hookerd.c
 	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 hookerd: hookerd_arm64
 	cp $(BIN)/$< /data/local/tmp/hookerd 2>/dev/null || echo "[!] $@ not pushed: this host has no /data/local/tmp (fine unless you build on the device)" >&2
+
+pt_fpsimd_arm64: pt_fpsimd.c
+	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
+pt_fpsimd: pt_fpsimd_arm64
+	cp $(BIN)/$< /data/local/tmp/pt_fpsimd 2>/dev/null || echo "[!] $@ not pushed: this host has no /data/local/tmp (fine unless you build on the device)" >&2
 
 # The /proc/<pid>/mem pair. These are separate targets because the shot predictor
 # drives them as a pair: read the rack, write an impulse, read it back, restore.

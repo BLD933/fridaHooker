@@ -19,6 +19,8 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/ptrace.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #define SOCKET_NAME "hooker_sock"
@@ -30,10 +32,16 @@
 #define CMD_SCAN_GADGET 0x0004
 #define CMD_CALL        0x0005
 #define CMD_SH          0x0006
+#define CMD_READ_FPSIMD 0x0007
 
 #define STATUS_OK       0x0000
 #define STATUS_ERR      0x0001
 #define STATUS_NOTFOUND 0x0002
+
+#define FPSIMD_BYTES    (32 * 16 + 8) /* 528 bytes */
+#ifndef NT_PRFPREG
+#define NT_PRFPREG 2
+#endif
 
 struct __attribute__((packed)) hk_hdr {
     uint32_t magic;   /* HK_MAGIC */
@@ -41,6 +49,11 @@ struct __attribute__((packed)) hk_hdr {
     uint16_t status;  /* STATUS_* */
     uint32_t seq;     /* Sequence id */
     uint32_t len;     /* Payload length in bytes */
+};
+
+struct __attribute__((packed)) req_read_fpsimd {
+    uint32_t pid;
+    uint32_t tid;
 };
 
 struct __attribute__((packed)) req_read_mem {
@@ -412,6 +425,43 @@ static void handle_call(int client_fd, const struct hk_hdr *hdr, const uint8_t *
     }
 }
 
+static void handle_read_fpsimd(int client_fd, const struct hk_hdr *hdr, const uint8_t *payload)
+{
+    if (hdr->len < sizeof(struct req_read_fpsimd)) {
+        send_resp(client_fd, hdr->cmd, STATUS_ERR, hdr->seq, NULL, 0);
+        return;
+    }
+    const struct req_read_fpsimd *req = (const struct req_read_fpsimd *)payload;
+    pid_t tid = req->tid ? (pid_t)req->tid : (pid_t)req->pid;
+    if (tid <= 0) {
+        send_resp(client_fd, hdr->cmd, STATUS_ERR, hdr->seq, NULL, 0);
+        return;
+    }
+
+    if (ptrace(PTRACE_SEIZE, tid, NULL, (void *)(long)0) == -1) {
+        send_resp(client_fd, hdr->cmd, STATUS_ERR, hdr->seq, NULL, 0);
+        return;
+    }
+    ptrace(PTRACE_INTERRUPT, tid, NULL, NULL);
+    int status = 0;
+    waitpid(tid, &status, 0);
+
+    uint8_t buf[FPSIMD_BYTES + 64];
+    memset(buf, 0, sizeof(buf));
+    struct iovec iov;
+    iov.iov_base = buf;
+    iov.iov_len = sizeof(buf);
+
+    int rc = ptrace(PTRACE_GETREGSET, tid, (void *)(long)NT_PRFPREG, &iov);
+    ptrace(PTRACE_DETACH, tid, NULL, NULL);
+
+    if (rc == -1 || iov.iov_len < (size_t)FPSIMD_BYTES) {
+        send_resp(client_fd, hdr->cmd, STATUS_ERR, hdr->seq, NULL, 0);
+        return;
+    }
+    send_resp(client_fd, hdr->cmd, STATUS_OK, hdr->seq, buf, FPSIMD_BYTES);
+}
+
 static void serve_client(int client_fd)
 {
     while (1) {
@@ -449,6 +499,9 @@ static void serve_client(int client_fd)
             break;
         case CMD_SH:
             handle_sh(client_fd, &hdr, payload);
+            break;
+        case CMD_READ_FPSIMD:
+            handle_read_fpsimd(client_fd, &hdr, payload);
             break;
         default:
             send_resp(client_fd, hdr.cmd, STATUS_ERR, hdr.seq, NULL, 0);

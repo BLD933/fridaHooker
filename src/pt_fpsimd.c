@@ -83,6 +83,7 @@ int main(int argc, char **argv) {
      * retracted four claims for failing to tell those apart. */
     int hold = 0;
     int do_write = 1;
+    const char *dump_path = NULL;
     /* A distinctive d0 to write: 0x4000_0000_0000_0000 is 2.0 as a double and 0x40000000
      * as a float, so a caller that prints either one shows the change. */
     unsigned __int128 want = ((unsigned __int128)0x40000000ULL << 64) | 0x40000000ULL;
@@ -103,8 +104,11 @@ int main(int argc, char **argv) {
             hold = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--read-only") == 0) {
             do_write = 0;
+        } else if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
+            dump_path = argv[++i];
+            do_write = 0;
         } else {
-            fprintf(stderr, "usage: %s <pid> [--hold <seconds>] [--read-only]\n", argv[0]);
+            fprintf(stderr, "usage: %s <pid> [--hold <seconds>] [--read-only] [--dump <path>]\n", argv[0]);
             return 2;
         }
     }
@@ -162,6 +166,19 @@ int main(int argc, char **argv) {
                iov.iov_len, FPSIMD_BYTES);
         ptrace(PTRACE_DETACH, pid, NULL, NULL);
         return 1;
+    }
+
+    if (dump_path) {
+        FILE *fp = fopen(dump_path, "wb");
+        if (fp) {
+            fwrite(buf, 1, FPSIMD_BYTES, fp);
+            fclose(fp);
+            printf("dumped %d bytes to %s\n", FPSIMD_BYTES, dump_path);
+        } else {
+            fprintf(stderr, "failed to open %s for dump: %s\n", dump_path, strerror(errno));
+        }
+        ptrace(PTRACE_DETACH, pid, NULL, NULL);
+        return fp ? 0 : 1;
     }
 
     /* WRITE d0, then read it back through a second GET. Reading back matters: a SET that

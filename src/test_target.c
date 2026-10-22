@@ -21,6 +21,11 @@ __attribute__((noinline)) const char *target_greet(const char *name)
     return buf;
 }
 
+__attribute__((aligned(8), noinline)) void gadget_spin(void)
+{
+    __asm__ volatile("b .");
+}
+
 int main(void)
 {
     int pid = getpid();

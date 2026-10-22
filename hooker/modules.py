@@ -204,6 +204,37 @@ class ModuleMap:
                 return m
         return None
 
+    def __getitem__(self, name: str):
+        m = self.by_name(name)
+        if m is not None:
+            return m
+        raise KeyError(name)
+
+    def __getattr__(self, name: str):
+        # Dunders are never module names, and forwarding them recurses forever: copy
+        # and pickle ask for __deepcopy__ / __getstate__ on a half-built clone whose
+        # _mods is not set yet, __getattr__ asks by_name(), by_name reads self._mods,
+        # which is missing, which calls __getattr__ again. copy.deepcopy(ModuleMap)
+        # was a RecursionError on any real map.
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        if "_mods" not in self.__dict__:
+            raise AttributeError(name)
+        clean = name.replace("_", ".")
+        m = self.by_name(clean)
+        if m is not None:
+            return m
+        raise AttributeError(f"ModuleMap has no module {name!r}")
+
+    def __dir__(self):
+        # Allow tab-completion on module names in IPython / Ptpython / REPL
+        attrs = list(super().__dir__())
+        for m in self.__dict__.get("_mods", ()):
+            sanitized = m.name.replace(".", "_").replace("-", "_")
+            if sanitized.isidentifier():
+                attrs.append(sanitized)
+        return sorted(set(attrs))
+
     def module(self, addr: int):
         """The module containing `addr`, or None.
 

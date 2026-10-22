@@ -8,11 +8,13 @@ AdbTransport wraps the legacy behavior (adb shell su -c 'sh -s', procread, procw
 for systems where hookerd is not deployed or during transition.
 """
 import os
+import re
 import socket
 import struct
 import subprocess
 import time
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 
 HK_MAGIC = 0x484B5244  # "HKRD"
 
@@ -22,6 +24,7 @@ CMD_WRITE_MEM = 0x0003
 CMD_SCAN_GADGET = 0x0004
 CMD_CALL = 0x0005
 CMD_SH = 0x0006
+CMD_READ_FPSIMD = 0x0007
 
 STATUS_OK = 0x0000
 STATUS_ERR = 0x0001
@@ -31,6 +34,72 @@ DEFAULT_PORT = 19842
 ABSTRACT_SOCKET = "hooker_sock"
 REMOTE_HOOKERD = "/data/local/tmp/hookerd"
 LOCAL_READ = "/tmp/hooker_read.bin"
+
+
+@dataclass
+class FpsimdResult:
+    """Floating-point and SIMD registers from ARM64 ptrace NT_PRFPREG (528 bytes).
+
+    Provides structured access to:
+      - d[0..31]: 64-bit double precision floats
+      - s[0..31]: 32-bit single precision floats
+      - q[0..31]: 128-bit raw vector bytes (16 bytes each)
+      - fpsr: Floating-point Status Register (uint32)
+      - fpcr: Floating-point Control Register (uint32)
+      - Dict-like indexing: res["d0"], res["s0"], res["fpsr"], etc.
+    """
+    d: list[float]
+    s: list[float]
+    q: list[bytes]
+    fpsr: int
+    fpcr: int
+
+    def __getitem__(self, item: str):
+        if not isinstance(item, str):
+            raise KeyError(item)
+        k = item.lower()
+        if k == "fpsr":
+            return self.fpsr
+        if k == "fpcr":
+            return self.fpcr
+        if k.startswith("d") and k[1:].isdigit():
+            idx = int(k[1:])
+            if 0 <= idx < 32:
+                return self.d[idx]
+        elif k.startswith("s") and k[1:].isdigit():
+            idx = int(k[1:])
+            if 0 <= idx < 32:
+                return self.s[idx]
+        elif k.startswith("q") and k[1:].isdigit():
+            idx = int(k[1:])
+            if 0 <= idx < 32:
+                return self.q[idx]
+        raise KeyError(item)
+
+    def get(self, item: str, default=None):
+        try:
+            return self[item]
+        except KeyError:
+            return default
+
+
+def parse_fpsimd(payload: bytes) -> FpsimdResult:
+    """Parse 528-byte struct user_fpsimd_state into FpsimdResult."""
+    if len(payload) < 520:
+        raise ValueError(f"payload too short for user_fpsimd_state: {len(payload)} bytes (need 520+)")
+    d_regs = []
+    s_regs = []
+    q_regs = []
+    for i in range(32):
+        chunk = payload[i * 16:(i + 1) * 16]
+        q_regs.append(chunk)
+        d_val = struct.unpack_from("<d", chunk, 0)[0]
+        s_val = struct.unpack_from("<f", chunk, 0)[0]
+        d_regs.append(d_val)
+        s_regs.append(s_val)
+    fpsr, fpcr = struct.unpack_from("<II", payload, 512)
+    return FpsimdResult(d=d_regs, s=s_regs, q=q_regs, fpsr=fpsr, fpcr=fpcr)
+
 
 
 class BaseTransport(ABC):
@@ -63,6 +132,10 @@ class BaseTransport(ABC):
                   fp: bool = False, timeout: float = 15.0) -> tuple[int, float]:
         """Execute a function inside the target. Returns (x0, d0)."""
         raise NotImplementedError("native function call not implemented on this transport")
+
+    def read_fpsimd(self, pid: int, tid: int = 0) -> FpsimdResult | None:
+        """Read 528-byte ARM64 NT_PRFPREG state (d0..d31, s0..s31, fpsr, fpcr)."""
+        raise NotImplementedError("read_fpsimd is not implemented on this transport")
 
 
 class SocketTransport(BaseTransport):
@@ -229,11 +302,31 @@ class SocketTransport(BaseTransport):
         req = struct.pack("<IIQQI8QI",
                           int(pid), int(tid or 0), func, gadget,
                           num_args, *padded_args, 1 if fp else 0)
-        status, payload = self._send_recv(CMD_CALL, req)
+        # The caller's timeout must reach the SOCKET. Call.call() clamps a main-thread
+        # call to 3.0 s to stay under the 3.5 s ANR watchdog; accepting the argument and
+        # ignoring it left the socket on its 15 s default, so the one case the clamp
+        # exists for was the one case it did not apply to. Same shape as sh() above.
+        old = self._sock.gettimeout() if self._sock is not None else None
+        try:
+            if self._sock is not None:
+                self._sock.settimeout(timeout)
+            status, payload = self._send_recv(CMD_CALL, req)
+        finally:
+            if old is not None and self._sock is not None:
+                self._sock.settimeout(old)
         if status != STATUS_OK or len(payload) < 16:
             raise RuntimeError("hookerd CMD_CALL failed")
         x0, d0 = struct.unpack("<Qd", payload[:16])
         return x0, d0
+
+    def read_fpsimd(self, pid: int, tid: int = 0) -> FpsimdResult | None:
+        req = struct.pack("<II", int(pid), int(tid or 0))
+        status, payload = self._send_recv(CMD_READ_FPSIMD, req)
+        if status == STATUS_ERR:
+            return None
+        if status != STATUS_OK:
+            raise RuntimeError(f"hookerd read_fpsimd: status {status:#x}")
+        return parse_fpsimd(payload)
 
     def sh(self, cmd: str, timeout: int = 60, tries: int = 3) -> str:
         req = cmd.encode()
@@ -309,3 +402,21 @@ class AdbTransport(BaseTransport):
                 raise RuntimeError(
                     f"procwrite did not confirm the write at {addr + off:#x}: "
                     f"{out!r}. The bytes are NOT in the target.")
+
+    def read_fpsimd(self, pid: int, tid: int = 0) -> FpsimdResult | None:
+        target_tid = int(tid or pid)
+        tmp = "/data/local/tmp/hooker_fpsimd.bin"
+        self.sh(f"rm -f {tmp}")
+        self.sh(f"/data/local/tmp/pt_fpsimd {target_tid} --dump {tmp}")
+        try:
+            os.remove(LOCAL_READ)
+        except OSError:
+            pass
+        subprocess.run(self._adb + ["pull", tmp, LOCAL_READ], capture_output=True)
+        try:
+            data = open(LOCAL_READ, "rb").read()
+        except OSError:
+            return None
+        if len(data) < 520:
+            return None
+        return parse_fpsimd(data)

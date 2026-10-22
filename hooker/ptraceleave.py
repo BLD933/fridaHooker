@@ -90,12 +90,15 @@ class PtraceLeave:
     """
 
     def __init__(self, device: Device = None, target: str = None, entry: int = None,
-                 remote: str = REMOTE_HOOK, serial: str = None):
+                 remote: str = REMOTE_HOOK, serial: str = None, tid: int = None,
+                 allow_main: bool = False):
         self.device = device or Device(serial=serial)
         self.target = target            # process name, for pidof
         self.entry = entry
         self.remote = remote
         self.pid = None
+        self.tid = tid
+        self.allow_main = allow_main
         self.base = None
         self.hi = None
         self._proc = None
@@ -200,7 +203,8 @@ class PtraceLeave:
     # ---------------------------------------------------------------- the hook
 
     def arm(self, return_value: int = DEFAULT_RETURN, on_enter: int = None,
-            wait_for_loop: bool = True, settle: float = 35.0) -> str:
+            wait_for_loop: bool = True, settle: float = 35.0,
+            allow_main: bool = None) -> str:
         """Attach the tracer and wait for it to report.
 
         `wait_for_loop` is the parameter that decides whether this works at all, and it is
@@ -218,10 +222,20 @@ class PtraceLeave:
             raise PtraceLeaveError("no target: call start_target() first")
         if self.entry is None:
             raise PtraceLeaveError("no entry address")
+
+        target_tid = self.tid or self.pid
+        permit_main = self.allow_main if allow_main is None else allow_main
+        if int(target_tid) == int(self.pid) and not permit_main:
+            raise PtraceLeaveError(
+                f"Refusing to single-step on main thread (tid={target_tid} == pid={self.pid}). "
+                "Single-stepping the Android UI thread freezes rendering and triggers the 3.5s ANR watchdog. "
+                "Specify a worker/render thread (tid=...), or pass allow_main=True to override."
+            )
+
         if wait_for_loop:
             self._wait_for("CALLING", LOOP_WAIT)
 
-        argv = [f"{self.remote}", str(self.pid), hex(self.entry), hex(return_value),
+        argv = [f"{self.remote}", str(target_tid), hex(self.entry), hex(return_value),
                 hex(self.base), hex(self.hi)]
         if on_enter is not None:
             argv += ["--enter"]

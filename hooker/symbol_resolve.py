@@ -30,6 +30,8 @@ import re
 import struct
 import subprocess
 
+from .demangle import demangle
+
 OBJDUMP = "aarch64-linux-gnu-objdump"
 NM = "aarch64-linux-gnu-nm"
 
@@ -75,6 +77,11 @@ class SymbolResolver:
         self.local = local
         self.mapping = None       # (lo, hi, perms, name)
         self.elf = None           # parsed header facts
+
+    @staticmethod
+    def demangle(name: str) -> str:
+        """Demangle a C++ symbol name into human-readable form."""
+        return demangle(name)
 
     # ---------------------------------------------------------------- dump
 

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from .device import Device
 from .parse import ParseError, require
 from .regions import looks_like_text
+from .transport import FpsimdResult
 from .types import ArgSpec
 
 RDWATCH = "/data/local/tmp/rdwatch"
@@ -498,6 +499,11 @@ def _field_name(struct, off, typ):
 class Watch:
     def __init__(self, device: Device):
         self.device = device
+
+    def read_fpsimd(self, tid: int, pid: int | None = None) -> FpsimdResult | None:
+        """Read floating-point and vector registers for a thread via ptrace NT_PRFPREG."""
+        target_pid = pid if pid is not None else tid
+        return self.device.transport.read_fpsimd(int(target_pid), int(tid))
 
     def sample(self, tid, addr: int, regs=None, secs: int = 12,
                n: int = 200, every: int = 1) -> Sample:

@@ -38,6 +38,8 @@ import shutil
 import subprocess
 from bisect import bisect_right
 
+from .demangle import demangle
+
 # Precedence, highest first. A name from an earlier source is never overridden by a
 # later one, even when the later one is "more precise" -- a generated FUN_ name is less
 # informative, not more.
@@ -69,10 +71,16 @@ class Resolved:
     def resolved(self) -> bool:
         return bool(self.name)
 
-    def label(self) -> str:
+    @property
+    def demangled(self) -> str | None:
+        """Demangled name if available, otherwise raw name."""
+        return demangle(self.name) if self.name else None
+
+    def label(self, demangle_names: bool = True) -> str:
         """A display string that always says where it came from."""
         if self.name:
-            n = self.name if not self.delta else f"{self.name}+{self.delta:#x}"
+            display_name = demangle(self.name) if demangle_names else self.name
+            n = display_name if not self.delta else f"{display_name}+{self.delta:#x}"
             return f"{n} [{self.source}]" if self.source else n
         if self.module:
             m = f"{self.module}+{self.offset:#x}" if self.offset is not None \

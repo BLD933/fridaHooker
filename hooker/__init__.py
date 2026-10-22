@@ -72,8 +72,8 @@ finding and a non-finding four times in this project.
   HOST-UNIT-TESTED ONLY -- never run against a phone
     SymbolTable, ModuleMap, RegionMap, mask_for, Violation, KpmError, capture_live,
     replay, replay_multi, save_capture, load_capture, save_recording, Resolver,
-    LibSymbols, resolver, BaseTransport, SocketTransport, AdbTransport,
-    ParseError, MemoryReadError, ResolveError.
+    LibSymbols, resolver, BaseTransport, SocketTransport, AdbTransport, FpsimdResult,
+    demangle, ParseError, MemoryReadError, ResolveError.
     The last four DID read a real mapped libc off the device (4168 symbols from the
     game's own symtab), but only the lookup path -- no hook was ever built from a symbol
     they resolved. RegionMap and ModuleMap classification edges are fixtures.
@@ -93,8 +93,8 @@ finding and a non-finding four times in this project.
   NOT VERIFIED AT ANY TIER
     Reading FP/SIMD registers through the KPM. `struct pt_regs` has no d0/s0, so the
     kernel-exception route cannot carry one -- but ptrace's NT_PRFPREG can (528 bytes,
-    measured). The hooker package does not yet expose the ptrace float read, so this is
-    a gap, not a claim.
+    measured). SocketTransport / Hook.read_float_regs / Watch.read_fpsimd now expose
+    the ptrace float read directly.
 
 TWO THINGS THAT ARE MEASURED, NOT ASSUMED, and are load-bearing elsewhere in this repo:
 
@@ -125,7 +125,8 @@ from .intercept import Interceptor, Invocation
 from .ptraceleave import PtraceLeave, PtraceLeaveError
 from .call import Call, CallError
 from .so import SoFile, SoError
-from .transport import BaseTransport, SocketTransport, AdbTransport
+from .transport import BaseTransport, SocketTransport, AdbTransport, FpsimdResult
+from .demangle import demangle
 
 __all__ = [
     "Hook", "Device", "Memory", "Watch", "WatchResult", "Gate", "mask_for",
@@ -137,5 +138,6 @@ __all__ = [
     "PtraceLeave", "PtraceLeaveError", "Call", "CallError", "SoFile", "SoError",
     "HotRegion", "HotRegionHunter", "SymbolResolver", "ResolveError",
     "ParseError", "MemoryReadError",
-    "BaseTransport", "SocketTransport", "AdbTransport",
+    "BaseTransport", "SocketTransport", "AdbTransport", "FpsimdResult",
+    "demangle",
 ]
