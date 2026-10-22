@@ -91,11 +91,19 @@ def potted_at(samples):
 
 def report(traj):
     """The trajectory JSON -> a list of per-ball answers."""
+    # A ball that was already in a pocket when the shot was asked is PARKED outside
+    # the rail by sample_traj. The engine still nudges it a few units, which without
+    # this reads as "on table, moved 4.9 units" -- physics that is not part of the shot.
+    parked = set(traj.get("parked") or [])
     rows = []
     for b in traj["balls"]:
         samples = b.get("samples") or []
         if not samples:
             rows.append({"id": b.get("id"), "status": "no samples"})
+            continue
+        if b.get("id") in parked:
+            rows.append({"id": b.get("id"), "status": "parked (was in a pocket)",
+                         "start": None, "end": None, "travelled": 0.0})
             continue
         start = b.get("start") or [samples[0][1], samples[0][2]]
         pot = potted_at(samples)
@@ -242,9 +250,10 @@ def main():
     for r in rows:
         d = ("%8.1f" % r["direction_deg"]) if r.get("direction_deg") is not None else "   still"
         sp = ("%8.1f" % r["launch_speed"]) if r.get("launch_speed") is not None else "        "
+        end = r.get("end")
         log("  %-4s %-12s %-8s %-10s %-22s %s"
             % (r["id"], d, sp, r.get("travelled", "?"),
-               "(%.1f, %.1f)" % tuple(r.get("end", (0, 0))), r.get("status")))
+               "(%.1f, %.1f)" % tuple(end) if end else "-", r.get("status")))
 
     shot = {"vx": vx, "vy": vy, "shooter": args.shooter,
             "aim_deg": args.aim, "power": args.power, "spin": [sx, sy]}

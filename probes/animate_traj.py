@@ -155,7 +155,13 @@ def render_frame(traj, proj, cush_px, W, H, t, tracks, max_gap_ms, title):
         c = pt(proj, pk[0], pk[1])
         d.ellipse([c[0] - pr, c[1] - pr, c[0] + pr, c[1] + pr], fill=POCKET + (255,))
 
+    # A parked ball was already in a pocket: it is off the table by definition, and the
+    # engine still nudges it a few units outside the rail.  Drawing it puts a phantom
+    # ball beside the table for the whole shot.
+    parked = set(traj.get("parked") or [])
     for b in traj["balls"]:
+        if b.get("id") in parked:
+            continue
         trk = tracks.get(b["id"])
         pos = at_time(trk, t, max_gap_ms) if trk else None
         if pos is None:

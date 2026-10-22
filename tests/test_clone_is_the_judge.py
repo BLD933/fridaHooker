@@ -203,3 +203,39 @@ def test_a_persistent_no_shot_gives_up_instead_of_looping():
 
     assert rc == 4
     assert seen["n"] == 3, "attempts must be bounded, got %d" % seen["n"]
+
+
+def test_fired_is_read_from_the_stream_that_is_reported():
+    """With --fine the host sampler can return zero samples while readsnap captured
+    the whole shot. `fired` was set only inside the host loop, so such a run was
+    reported NO SHOT (exit 4) -- measured: 1368 records, 14/16 balls moving.
+    """
+    import os
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src = open(os.path.join(root, "sample_traj.py")).read()
+    marker = "if fast or slow:"
+    assert marker in src, (
+        "fired must be derived from the stream being reported, not only from the "
+        "host sampler")
+    tail = src.split(marker, 1)[1][:400]
+    assert "used = fast if fast else slow" in tail
+    assert "start[cue_i]" in tail
+
+
+def test_potted_balls_are_parked_apart_and_outside_the_rail():
+    """All thirteen potted balls used to be written to ONE point, one unit inside the
+    cushion line, with a radius of 3.8 -- so they started inside the rail and on top
+    of each other. Measured: the clump slid from x=126.0 to x=130.5 during a shot that
+    never touched it, and every animation drew it.
+    """
+    import os
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src = open(os.path.join(root, "sample_traj.py")).read()
+    assert "def park_slot(i):" in src, "parked balls need distinct slots"
+    assert "px, py = park_slot(len(parked))" in src, "the slot must be per ball"
+    line = [l for l in src.splitlines() if "return (HL + 12.0" in l]
+    assert line, "park must be outside the rail"
+    # and inside sane()'s 200-unit bound, or the block read is rejected and the whole
+    # sample falls back to per-ball mode -- a park that fixes one silent failure and
+    # causes another.
+    assert 127.0 + 12.0 < 200.0

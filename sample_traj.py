@@ -675,7 +675,20 @@ def run(args):
     #      moved such a ball 4.8 units while the cue never moved at all.  An
     #      already-potted ball is parked on the cushion and pinned there, so it
     #      cannot influence the shot and the ask is a function of the rack.
-    PARK = (HL - 1.0, 0.0)
+    # PARK used to be the SINGLE point (HL - 1.0, 0.0) for every potted ball.  Two
+    # things were wrong with it, both measured: it sits one unit inside the cushion
+    # line while a ball's radius is 3.8, so the engine starts each parked ball 2.8
+    # units INSIDE the rail and pushes it out; and thirteen balls were placed on the
+    # same point, so they overlapped each other thirteen times.  The result was a
+    # clump that slid from x=126.0 to x=130.5 -- off the cloth -- during a shot in
+    # which nothing had touched it.  Every trajectory carried thirteen phantom balls
+    # drifting off the table, and every animation drew them.
+    #
+    # Outside the rail on the right, one per ball, spaced wider than a diameter so
+    # they cannot touch each other.  x stays under sane()'s 200 bound, or the block
+    # read is rejected and the whole sample silently falls back to per-ball mode.
+    def park_slot(i):
+        return (HL + 12.0, -60.0 + 10.0 * i)
     start = []
     # ONE procwrite for all sixteen clones.  Sixteen separate write_mem calls are
     # sixteen process launches plus sixteen adb round trips -- measured at 3.9 s
@@ -688,7 +701,7 @@ def run(args):
         if b["state"] == 1:
             px, py = b["x"], b["y"]
         else:
-            px, py = PARK
+            px, py = park_slot(len(parked))
             parked.append(b["id"])
         struct.pack_into("<dd", blob, P.BALL_POS, px, py)
         struct.pack_into("<dd", blob, P.BALL_VEL, 0.0, 0.0)
@@ -698,8 +711,8 @@ def run(args):
     P.root("/data/local/tmp/procwrite %d %s"
            % (pid, " ".join("%x %s" % w for w in writes)))
     if parked:
-        log("  %d already-potted ball(s) parked at (%g, %g): %s"
-            % (len(parked), PARK[0], PARK[1], parked))
+        log("  %d already-potted ball(s) parked outside the right rail: %s"
+            % (len(parked), parked))
     put(copies[cue_i] + P.BALL_POS, "<dd", args.shooter[0], args.shooter[1])
     start[cue_i] = [args.shooter[0], args.shooter[1]]
 
@@ -905,6 +918,17 @@ def run(args):
         # and clock as the readsnap records, so this is us -> ms.
         samples = [((t - t0) / 1000.0, balls) for t, balls in slow]
         source = "adb-poll"
+    # DID THE CUE MOVE? Ask the stream that is actually being reported, not the host
+    # sampler. `fired` was set only inside the host loop, so when that loop came back
+    # empty -- which it does under load at a 1 ms device interval, where readsnap is
+    # writing 40 MB and the adb reads lose every round -- a run that captured 1368
+    # records with 14/16 balls moving was reported as NO SHOT and exit 4. A caller that
+    # trusts the exit code then retried a shot that had already been simulated.
+    if fast or slow:
+        used = fast if fast else slow
+        fired = any(math.hypot(b[cue_i]["x"] - start[cue_i][0],
+                               b[cue_i]["y"] - start[cue_i][1]) > 0.5
+                    for _, b in used)
     rows = build_rows(samples)
 
     moved, first_move, last_move = [], None, None
@@ -950,6 +974,11 @@ def run(args):
            "shot": {"vx": vel[0], "vy": vel[1],
                     "spin": [args.spin[0], args.spin[1]],
                     "shooter": [args.shooter[0], args.shooter[1]]},
+           # Balls that were already potted and are parked outside the rail: they are
+           # not part of this shot.  Without this the report lists thirteen balls
+           # "on table" at x~144 drifting a few units, which reads as physics and is
+           # really the engine pushing back a ball that is not in the game.
+           "parked": sorted(parked),
            "duration_ms": round(duration_ms, 1), "balls": balls_out}
     if not fast:
         out["warning"] = (
