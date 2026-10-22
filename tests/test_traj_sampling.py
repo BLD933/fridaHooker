@@ -225,3 +225,35 @@ def test_a_real_recording_animates_through_the_same_loader(tmp_path):
     assert traj["balls"][0]["samples"][0][0] == 0.0, "first sample is t=0, not raw us"
     trk = AT.track(traj["balls"][0])
     assert [r[0] for r in trk] == [0.0, 1.0, 2.0], "ms of the recording clock"
+
+
+def test_parked_balls_are_not_drawn_and_not_reported_as_moving(tmp_path):
+    """A ball already in a pocket is parked outside the rail; the engine still nudges
+    it. Drawing it, or calling that motion "on table", invents physics."""
+    sys.path.insert(0, os.path.join(ROOT, "probes"))
+    import animate_traj as AT
+
+    def snap16(t_us):
+        payload = b"".join(struct.pack("<ddddd", 144.0, -10.0 * i, 6.9, 0.0, 0.0)
+                           + struct.pack("<ii", 1, i) for i in range(16))
+        return struct.pack("<QI", t_us, len(payload)) + payload
+
+    path = tmp_path / "parked.bin"
+    path.write_bytes(b"".join(snap16(1000 * k) for k in range(3)))
+    traj = AT.load(str(path))
+    traj["parked"] = [3, 4]
+
+    # render one frame: the parked ids must not be drawn
+    drawn = []
+    orig = AT.draw_ball
+    AT.draw_ball = lambda d, cx, cy, r, bid, btype: drawn.append(bid)
+    try:
+        W, H = 400, 260
+        area = (20, 40, W - 20, H - 40)
+        proj, cush = AT.make_proj(traj["table"], area)
+        tracks = {b["id"]: AT.track(b) for b in traj["balls"]}
+        AT.render_frame(traj, proj, cush, W, H, 1.0, tracks, 500.0, "t")
+    finally:
+        AT.draw_ball = orig
+    assert 3 not in drawn and 4 not in drawn, "a parked ball was drawn on the table"
+    assert 0 in drawn, "the balls that are in play must still be drawn"

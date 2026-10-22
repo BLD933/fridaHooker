@@ -213,9 +213,13 @@ def main():
     step = (t1 - t0) / max(1, n - 1)
     for i in range(n):
         t = t0 + i * step
-        title = ("t = %6.2f s   %s" %
-                 ((t - t0) / 1000.0,
-                  traj.get("source", "?")))
+        # Say WHICH sampler and at what rate.  A --quick trajectory is 20 ms rows and
+        # a --fine one is 1 ms; drawn with the same balls and the same interpolation
+        # they look identical, and the coarser one is the one that can cut a corner.
+        hz = traj.get("sample_hz")
+        title = ("t = %6.2f s   %s%s" %
+                 ((t - t0) / 1000.0, traj.get("source", "?"),
+                  " at %.0f Hz" % hz if hz else ""))
         frames.append(render_frame(traj, proj, cush_px, W, H, t, tracks,
                                    args.max_gap, title).convert("P", palette=Image.ADAPTIVE))
 
