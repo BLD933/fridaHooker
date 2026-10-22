@@ -98,7 +98,7 @@ def line_clear(rack, x0, y0, x1, y1, skip):
     return True, None
 
 
-def run_sim(cue, vx, vy, target, out_path):
+def run_sim(cue, vx, vy, target, out_path, spin=(0.0, 0.0)):
     """Simulate the shot on the clone and draw it. Returns the exit code.
 
     Split out of main() so the one thing that matters here -- whether sample_traj's
@@ -112,13 +112,19 @@ def run_sim(cue, vx, vy, target, out_path):
     ball still sitting on the pocket line at state 4. Reading "target potted: yes" off
     that file is how a shot that was never simulated was reported as a pot, fired, and
     missed.
+
+    `spin` is a real input and the game loop had no way to ask about it: +0x48 bends
+    the path, +0x50 changes the distance (device-verified). A shot that a power sweep
+    refuses is exactly the case where spin is worth trying.
     """
-    sim = subprocess.run([sys.executable, os.path.join(HERE, "sample_traj.py"),
-                          "--shooter", "%.4f,%.4f" % (cue["x"], cue["y"]),
-                          "--target", str(target), "--quick",
-                          "--vx", "%.4f" % vx, "--vy", "%.4f" % vy,
-                          "--timeout", "8", "--out", out_path],
-                         capture_output=True, text=True)
+    cmd = [sys.executable, os.path.join(HERE, "sample_traj.py"),
+           "--shooter", "%.4f,%.4f" % (cue["x"], cue["y"]),
+           "--target", str(target), "--quick",
+           "--vx", "%.4f" % vx, "--vy", "%.4f" % vy,
+           "--timeout", "8", "--out", out_path]
+    if tuple(spin) != (0.0, 0.0):
+        cmd += ["--spin", "%.4f,%.4f" % (spin[0], spin[1])]
+    sim = subprocess.run(cmd, capture_output=True, text=True)
     if sim.returncode == 4:
         print("NO SHOT: the engine did not step the clones -- this is not a pot "
               "answer. Re-run before firing.")
@@ -146,6 +152,9 @@ def main():
     ap.add_argument("--target", type=int, required=True, help="ball id to pot")
     ap.add_argument("--pocket", default="TR", choices=sorted(POCKETS))
     ap.add_argument("--power", type=float, default=600.0)
+    ap.add_argument("--spin", default="0,0",
+                    help="cue spin SX,SY at ball+0x48 (default 0,0). +0x48 bends the "
+                         "path, +0x50 changes the distance -- both are real inputs")
     ap.add_argument("--out", default="/tmp/aim.json")
     ap.add_argument("--dry", action="store_true", help="print the aim, do not fire")
     ap.add_argument("--scan", action="store_true",
@@ -311,7 +320,11 @@ def main():
     # The cue's REAL position has to travel with the velocity: sample_traj moves
     # the shooter to its --shooter default (-63.5, 0.0), so a direction computed
     # from the cue's actual spot arrives at the clone displaced by the whole gap.
-    return run_sim(cue, vx, vy, args.target, args.out)
+    try:
+        sx, sy = [float(p) for p in args.spin.replace(",", " ").split()]
+    except ValueError:
+        raise SystemExit("--spin wants two numbers, e.g. --spin 40,-15")
+    return run_sim(cue, vx, vy, args.target, args.out, spin=(sx, sy))
 
 
 if __name__ == "__main__":
