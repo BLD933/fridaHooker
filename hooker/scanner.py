@@ -88,6 +88,15 @@ class MemoryScanner:
             rng, perms = parts[0], parts[1]
             if "w" not in perms:
                 continue
+            # SKIP SWAP-BACKED MAPPINGS ("rw-s", "r--s"). pread64 on one faults every
+            # page in from swap, so scanning them is not a memory read -- it is a
+            # swap-in. On this device that is 303 MB of the game's 2214 writable MB,
+            # and a whole-process sweep of that kind has driven it into LMK five times
+            # (see docs and the mem_scan fix in hookerd.c). The scanner reads in 1 MB
+            # chunks across EVERY writable span, so it hits this on the first pass,
+            # not at the edges.
+            if len(perms) > 3 and perms[3] == "s":
+                continue
             path = parts[5].strip() if len(parts) >= 6 else ""
 
             if region_spec == "heap":

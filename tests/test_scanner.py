@@ -213,3 +213,34 @@ def test_scanner_freeze(test_env):
     struct.pack_into("<i", page1, 0x10, 200)
     time.sleep(0.03)
     assert struct.unpack_from("<i", page1, 0x10)[0] == 200
+
+
+def test_swap_backed_mappings_are_never_scanned():
+    """A swap-backed mapping costs a page-in per page read, not a memory read.
+
+    The scanner reads every writable span in 1 MB chunks, so it hits these on the
+    first pass. On this device 303 MB of the game's 2214 writable MB are swap-backed,
+    and sweeping ranges like these is what drove the phone into LMK five times. This
+    is the same filter mem_scan already applies in hookerd.c and transport.py.
+    """
+    page1 = bytearray(4096)
+    page2 = bytearray(4096)
+    maps = (
+        "00001000-00002000 rw-p 00000000 00:00 0 [anon:live]\n"
+        "00002000-00003000 rw-s 00001000 00:00 0 [anon:swapped]\n"
+    )
+    dev = MockDevice({0x1000: page1, 0x2000: page2}, maps_text=maps)
+    mem = MockMemory(dev)
+
+    # Plant the same value in both, so a miss cannot be blamed on the value.
+    struct.pack_into("<i", page1, 0x20, 1337)
+    struct.pack_into("<i", page2, 0x20, 1337)
+
+    scanner = MemoryScanner(mem, data_type="i32", region="all")
+    scanner.first(value=1337)
+    addrs = [a for a, _ in scanner.results()]
+
+    assert 0x1020 in addrs, "the ordinary mapping must still be scanned"
+    assert 0x2020 not in addrs, (
+        "a swap-backed mapping was scanned; that faults its pages in from swap and is "
+        "how this device was pushed into LMK")
