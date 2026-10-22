@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pytest
 
 from hooker.memory import Memory, parse_aob
-from hooker.transport import SocketTransport, HK_MAGIC, CMD_MEM_SCAN, STATUS_OK
+from hooker.transport import SocketTransport, HK_MAGIC, STATUS_OK
 
 
 # ---------------------------------------------------------------- AOB parsing
@@ -254,7 +254,7 @@ def test_a_timeout_mid_request_closes_the_stream():
     socket's position in the stream is unknown. Keeping it open means the next request
     reads the previous one's answer. The seq check only catches that when the numbers
     differ, which is not a guarantee."""
-    from hooker.transport import SocketTransport, HK_MAGIC, CMD_SH, STATUS_OK
+    from hooker.transport import SocketTransport
 
     class Sock:
         def __init__(self):
