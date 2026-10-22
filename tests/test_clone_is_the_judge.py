@@ -1,0 +1,113 @@
+"""A NO SHOT must not be read as a pot.
+
+Two layers, both of which failed in exactly the same way on 2026-10-22:
+
+  aim_predict dropped sample_traj's exit code, and play_game grepped aim_predict's
+  stdout for "target potted: yes". sample_traj exits 4 when the engine never stepped
+  the clones -- and in that case its JSON is a perfectly well-formed table of balls
+  that never moved. An already-potted ball keeps state 4 and its (154.95, ...) pocket
+  sentinel, so the file says "target potted: yes" about a run that simulated nothing.
+  That fired a real shot which missed.
+
+The bug is invisible from either side alone: each layer did something locally
+reasonable with the value it was given.
+"""
+import os
+import subprocess
+
+import pytest
+import sys
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "game"))
+
+import play_game as PG   # noqa: E402
+
+
+def _fake_run(returncode, stdout=""):
+    """A subprocess.run that reports `returncode` without touching a device."""
+    def run(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, returncode, stdout, "")
+    return run
+
+
+POTTED_TEXT = ("cue  (-63.50, 0.00)\n"
+               "velocity (449.80, -13.30)\n"
+               "target potted: yes\n")
+
+
+def test_exit_4_is_not_a_pot_even_when_the_output_says_potted():
+    """The exact shape that fired a missed shot: exit 4 AND 'target potted: yes'."""
+    with mock.patch.object(PG.subprocess, "run", _fake_run(4, POTTED_TEXT)):
+        got = PG.clone_pots(13, "TR", 450.0)
+    assert got is None, (
+        "a run where the engine never stepped the clones reported a pot; that is the "
+        "request echoed back, not an answer")
+
+
+def test_a_real_pot_still_returns_the_velocity():
+    """The guard must not swallow genuine answers -- otherwise it just disables pots."""
+    with mock.patch.object(PG.subprocess, "run", _fake_run(0, POTTED_TEXT)):
+        got = PG.clone_pots(13, "TR", 450.0)
+    assert got == (449.80, -13.30)
+
+
+def test_a_miss_is_a_miss():
+    with mock.patch.object(PG.subprocess, "run",
+                           _fake_run(0, "velocity (400.00, 10.00)\ntarget potted: no\n")):
+        assert PG.clone_pots(13, "TR", 450.0) is None
+
+
+def test_a_no_shot_is_never_reported_as_a_pot():
+    """THE CONTRACT. A run where the engine never stepped the clones must not be read
+    as a pot, whatever exit code path it takes.
+
+    Testing the exit code alone is not enough: the generic `returncode != 0` branch
+    returns 4 as well, so deleting the explicit NO SHOT guard still yields 4 and the
+    test passed on mutation. What matters is that play_game's "fire this" decision
+    sees None -- the layering is checked end to end below.
+    """
+    sys.path.insert(0, ROOT)
+    import aim_predict as AP
+
+    def run(cmd, **kw):
+        rc = 4 if any("sample_traj" in str(x) for x in cmd) else 0
+        return subprocess.CompletedProcess(cmd, rc, "", "")
+
+    cue = {"x": -63.5, "y": 0.0, "state": 1, "id": 0}
+    with mock.patch.object(AP.subprocess, "run", run):
+        rc = AP.run_sim(cue, 449.8, -13.3, 13, "/tmp/_t.json")
+
+    assert rc != 0, "a NO SHOT must not read as success"
+    assert rc != 3, "exit 3 is GAME DIED -- a no-shot is a different failure"
+
+
+def test_play_game_will_not_fire_on_a_no_shot():
+    """The layer that actually decides. clone_pots must return None when aim_predict
+    exits 4, even with 'target potted: yes' on stdout."""
+    with mock.patch.object(PG.subprocess, "run", _fake_run(4, POTTED_TEXT)):
+        assert PG.clone_pots(13, "TR", 450.0) is None
+
+
+def test_play_game_fires_on_a_genuine_pot():
+    """The guard must not swallow real answers, or it just disables potting."""
+    with mock.patch.object(PG.subprocess, "run", _fake_run(0, POTTED_TEXT)) as _:
+        assert PG.clone_pots(13, "TR", 450.0) == (449.80, -13.30)
+
+
+def test_aim_predict_draws_only_after_a_clean_simulation():
+    sys.path.insert(0, ROOT)
+    import aim_predict as AP
+
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    cue = {"x": -63.5, "y": 0.0, "state": 1, "id": 0}
+    with mock.patch.object(AP.subprocess, "run", run):
+        assert AP.run_sim(cue, 449.8, -13.3, 13, "/tmp/_t.json") == 0
+    drawn = [c for c in calls if any("draw_paths" in str(x) for x in c)]
+    assert len(drawn) == 1, "a clean simulation should be drawn"

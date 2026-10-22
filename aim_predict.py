@@ -98,6 +98,40 @@ def line_clear(rack, x0, y0, x1, y1, skip):
     return True, None
 
 
+def run_sim(cue, vx, vy, target, out_path):
+    """Simulate the shot on the clone and draw it. Returns the exit code.
+
+    Split out of main() so the one thing that matters here -- whether sample_traj's
+    exit code is honoured -- can be tested without a device. It is not a tidy-up:
+    main() used to call both subprocesses with no check on either, so a run that
+    simulated NOTHING still produced a trajectory file and a drawing.
+
+    THE EXIT CODE IS THE ANSWER. sample_traj exits 4 when the engine never stepped
+    the clones, and in that case its output file is a well-formed table of balls that
+    never moved -- the cue still holding the written velocity, and every already-potted
+    ball still sitting on the pocket line at state 4. Reading "target potted: yes" off
+    that file is how a shot that was never simulated was reported as a pot, fired, and
+    missed.
+    """
+    sim = subprocess.run([sys.executable, os.path.join(HERE, "sample_traj.py"),
+                          "--shooter", "%.4f,%.4f" % (cue["x"], cue["y"]),
+                          "--target", str(target), "--quick",
+                          "--vx", "%.4f" % vx, "--vy", "%.4f" % vy,
+                          "--timeout", "8", "--out", out_path],
+                         capture_output=True, text=True)
+    if sim.returncode == 4:
+        print("NO SHOT: the engine did not step the clones -- this is not a pot "
+              "answer. Re-run before firing.")
+        return 4
+    if sim.returncode != 0:
+        print("the simulation failed (exit %d):" % sim.returncode)
+        print((sim.stdout + sim.stderr)[-1200:])
+        return sim.returncode
+    subprocess.run([sys.executable, os.path.join(HERE, "probes", "draw_paths.py"),
+                    out_path, "-o", out_path.replace(".json", ".png")])
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", type=int, required=True, help="ball id to pot")
@@ -268,13 +302,7 @@ def main():
     # The cue's REAL position has to travel with the velocity: sample_traj moves
     # the shooter to its --shooter default (-63.5, 0.0), so a direction computed
     # from the cue's actual spot arrives at the clone displaced by the whole gap.
-    subprocess.run([sys.executable, os.path.join(HERE, "sample_traj.py"),
-                    "--shooter", "%.4f,%.4f" % (cue["x"], cue["y"]),
-                    "--target", str(args.target), "--quick",
-                    "--vx", "%.4f" % vx, "--vy", "%.4f" % vy,
-                    "--timeout", "8", "--out", args.out])
-    subprocess.run([sys.executable, os.path.join(HERE, "probes", "draw_paths.py"),
-                    args.out, "-o", args.out.replace(".json", ".png")])
+    return run_sim(cue, vx, vy, args.target, args.out)
 
 
 if __name__ == "__main__":

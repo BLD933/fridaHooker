@@ -83,12 +83,25 @@ def clear_pots(rack, group):
 
 
 def clone_pots(ball, pocket, power=450.0):
+    """The velocity that pots `ball` into `pocket` per the clone, or None.
+
+    A NO SHOT IS NOT A MISS. aim_predict exits 4 when the engine never stepped the
+    clones; its output file is still well-formed and still says "target potted: yes"
+    for any ball that was ALREADY sitting on the pocket line, because a potted ball
+    keeps state 4 and its (x, 154.95) sentinel position in a table that never moved.
+    Grepping stdout for that string fired a shot that was never simulated -- measured
+    once, and it missed.
+    """
     out = "/tmp/pg_%d_%s.json" % (ball, pocket)
     r = subprocess.run([sys.executable, os.path.join(HERE, "aim_predict.py"),
                         "--target", str(ball), "--pocket", pocket,
                         "--power", str(power), "--out", out],
                        capture_output=True, text=True, timeout=400)
     txt = r.stdout + r.stderr
+    if r.returncode == 4:
+        log("    ball %d -> %s : NO SHOT (the engine did not step the clones) -- "
+            "not a pot answer" % (ball, pocket))
+        return None
     m = re.search(r"velocity \((-?\d+\.\d+), (-?\d+\.\d+)\)", txt)
     if "target potted: yes" not in txt or not m:
         return None
