@@ -141,3 +141,46 @@ def test_a_ball_that_moved_reports_the_velocity_at_that_moment():
     assert abs(deg - 90.0) < 1e-6
     assert speed == 250.0
     assert idx == 1
+
+
+def test_the_slow_sampler_uses_the_same_clock_as_readsnap():
+    """Both streams must be CLOCK_MONOTONIC, in microseconds.
+
+    readsnap writes CLOCK_MONOTONIC us. The host sampler read /proc/uptime, which is
+    CLOCK_BOOTTIME -- 51,825 s apart on this device after accumulated suspend. The
+    offset fit in cross_check spans +-2000 s, so it could not align them and reported
+    a 181-unit "same instant" deviation next to a 0.000 path deviation.
+
+    This pins the two things that broke: the clock source, and the unit.
+    """
+    src = open(os.path.join(ROOT, "sample_traj.py")).read()
+    assert "procread --clock" in src, "the slow sampler must read CLOCK_MONOTONIC"
+    # Check for the SHELL COMMAND, not the word: the comments deliberately explain
+    # what /proc/uptime was and why it was wrong, and matching prose would forbid
+    # documenting the bug.
+    assert "cut -d' ' -f1 /proc/uptime" not in src, (
+        "/proc/uptime is CLOCK_BOOTTIME, a different clock from readsnap's")
+    # and the unit conversion: us -> ms is a divide by 1000
+    assert "((t - t0) / 1000.0, balls) for t, balls in slow" in src, (
+        "slow samples are microseconds; the old code multiplied by 1000 as if seconds")
+
+
+def test_cross_check_aligns_two_streams_on_one_clock():
+    """With both streams in the same clock, the offset fit finds them and agrees."""
+    import sample_traj as S
+
+    def block(x, y):
+        return {0: {"x": x, "y": y}, 1: {"x": 100.0, "y": 0.0}}
+
+    # fast: 200 samples at 1 ms; slow: 10 samples every 20 ms, offset by 5000 us
+    fast = [(1000 + i * 1000, block(float(i), 0.0)) for i in range(200)]
+    slow = [(6000 + i * 20000, block(float((6000 + i * 20000 - 1000) / 1000.0), 0.0))
+            for i in range(10)]
+
+    cc = S.cross_check(fast, slow, [0])
+    assert cc is not None
+    r = cc[0]
+    assert r["path_max_dev"] < 1.0, "path match should be tight on a linear ball"
+    assert r["same_instant_max_dev"] < 2.0, (
+        "same-instant should agree once both streams share a clock; got %.2f"
+        % r["same_instant_max_dev"])

@@ -78,11 +78,19 @@ def fresh_read(pid, dev, addr, n, with_clock=False):
     local = os.path.join(_scratch, "r%d.bin" % _read_n)
     clock = None
     if with_clock:
-        out = P.root("/data/local/tmp/procread %d %x 0x%x %s; "
-                     "printf 'T %%s' $(cut -d' ' -f1 /proc/uptime)"
+        # CLOCK_MONOTONIC, because that is what readsnap timestamps with -- and there
+        # is no /proc file for it. This used to read /proc/uptime, which is
+        # CLOCK_BOOTTIME; on this device those differ by 51,825 s (~14.4 h) of
+        # accumulated suspend: measured MONOTONIC 167832.071 vs BOOTTIME 219657.010.
+        # cross_check then tried to align two streams that were 14 h apart and searched
+        # only +-2000 s, so it could never find the offset -- it reported "same instant:
+        # worst 181.4 units" beside "path match: 0.000". The path match (clock-free)
+        # was right; the same-instant number was a clock bug wearing a sampler's face.
+        out = P.root("/data/local/tmp/procread --clock; "
+                     "/data/local/tmp/procread %d %x 0x%x %s"
                      % (pid, addr, n, remote))
-        m = re.search(r"T\s+([0-9]+\.[0-9]+)", out or "")
-        clock = float(m.group(1)) if m else None
+        m = re.search(r"^(\d{6,})\s*$", out or "", re.MULTILINE)
+        clock = float(m.group(1)) if m else None      # already microseconds
     else:
         P.root("/data/local/tmp/procread %d %x 0x%x %s" % (pid, addr, n, remote))
     dev.pull(remote, local)
@@ -324,6 +332,14 @@ def cross_check(fast, slow, ball_idx):
     SAME INSTANT compares the two at identical instants after ONE common time offset
     is fitted across ALL the tracked balls; informational only, because the slow
     sampler's own timing jitter is tens of ms.
+
+    BOTH STREAMS MUST BE ON THE SAME CLOCK for this to mean anything, and they were
+    not: readsnap writes CLOCK_MONOTONIC, the host sampler read /proc/uptime
+    (CLOCK_BOOTTIME), and on this device those are 51,825 s apart. The offset search
+    below spans +-2000 s, so it could not bridge the gap and reported a 181-unit
+    "same instant" deviation beside a 0.000 path deviation -- the clock-free half was
+    right and the clock-dependent half was measuring the clock. fresh_read's
+    with_clock now reads CLOCK_MONOTONIC too.
     """
     if not fast or not slow:
         return None
@@ -343,7 +359,7 @@ def cross_check(fast, slow, ball_idx):
         for t_dev, sb in slow:
             for bi in ball_idx:
                 s = sb[bi]
-                i = bisect.bisect_left(times, int(t_dev * 1e6) + step_us)
+                i = bisect.bisect_left(times, int(t_dev) + step_us)
                 j = max(0, min(len(fast) - 1, i))
                 fb = fast[j][1][bi]
                 w = max(w, math.hypot(s["x"] - fb["x"], s["y"] - fb["y"]))
@@ -360,7 +376,7 @@ def cross_check(fast, slow, ball_idx):
         devs = []
         for t_dev, sb in slow:
             s = sb[bi]
-            i = bisect.bisect_left(times, int(t_dev * 1e6) + best_off)
+            i = bisect.bisect_left(times, int(t_dev) + best_off)
             j = max(0, min(len(fast) - 1, i))
             fb = fast[j][1][bi]
             devs.append(math.hypot(s["x"] - fb["x"], s["y"] - fb["y"]))
@@ -885,7 +901,9 @@ def run(args):
         source = "readsnap"
     else:
         t0 = slow[0][0] if slow else 0.0
-        samples = [((t - t0) * 1000.0, balls) for t, balls in slow]
+        # slow times are CLOCK_MONOTONIC microseconds (procread --clock), the same unit
+        # and clock as the readsnap records, so this is us -> ms.
+        samples = [((t - t0) / 1000.0, balls) for t, balls in slow]
         source = "adb-poll"
     rows = build_rows(samples)
 

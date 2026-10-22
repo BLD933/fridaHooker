@@ -19,6 +19,13 @@
  *   procread <pid> <addr_hex> <n>                 hex dump to stdout
  *   procread <pid> <addr_hex> <n> <out.bin>       write to a file
  *   procread --struct <pid> <addr_hex> <fmt>      fmt like "QQ2d" (see below)
+ *   procread --clock                              CLOCK_MONOTONIC, microseconds
+ *
+ * --clock exists because there is NO /proc file for CLOCK_MONOTONIC (uptime is
+ * CLOCK_BOOTTIME and differs by the total suspend time -- 51,825 s on this device).
+ * Timestamping a sample with uptime while the sampler timestamps with MONOTONIC makes
+ * the two streams unalignable, which showed up as a cross-check reporting a 0.000 path
+ * deviation beside a 181-unit "same instant" deviation.
  *
  * The --struct format is a compact way to print a struct's words and doubles:
  *   Q = uint64, I = uint32, d = float64, f = float32.
@@ -31,6 +38,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 static int memfd = -1;
@@ -116,9 +124,18 @@ static void print_struct(const unsigned char *p, const char *fmt)
 
 int main(int argc, char **argv)
 {
+    /* The monotonic clock, the one readsnap timestamps with. Checked before argc so
+     * `procread --clock` needs no pid. */
+    if (argc >= 2 && !strcmp(argv[1], "--clock")) {
+        struct timespec ts;
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 1;
+        printf("%lld\n", (long long)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000LL);
+        return 0;
+    }
     if (argc < 4) {
         fprintf(stderr, "usage: procread <pid> <addr_hex> <n> [out.bin]\n"
-                        "       procread --struct <pid> <addr_hex> <fmt>\n");
+                        "       procread --struct <pid> <addr_hex> <fmt>\n"
+                        "       procread --clock\n");
         return 2;
     }
     int ai = 1;
