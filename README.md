@@ -73,7 +73,11 @@ copies, which is why cloning is mandatory rather than optional.
 
 | dir | what is in it |
 |---|---|
-| *(repo root)* | the Python drivers and library, and the built probe binaries |
+| *(repo root)* | the seven libraries, the four documented entry points, and the built probe binaries |
+| `game/` | `clear_table`, `safety`, `play_game`, `fire_real` — the scripts that play the table |
+| `ask/` | `ask_class`, `ask_context`, `ask_probe`, `ask_traj`, `ask_unknowns` — one-shot questions to the engine |
+| `checks/` | `*_check.py`, `tool_check[1-4]`, `verify_*`, `test_*`, `symbols_diff` — controls that can fail |
+| `probes/` | the remaining investigation scripts, one experiment each |
 | `src/` | every C source, including the KPMs |
 | `scripts/` | the shell drivers; `devenv.sh` is sourced by 19 of them |
 | `docs/` | the finding documents, `README-hooker.md` first |
@@ -81,10 +85,27 @@ copies, which is why cloning is mandatory rather than optional.
 | `archive/` | disproved one-off experiments, kept because the reasoning was wrong |
 | `tests/` | pytest |
 
-The Python stays in the root on purpose: it is one import cluster — 62 files do
-`import predict_shot` — so moving it means a real package rather than a move. The binaries
-stay in the root because every driver pushes a bare name (`/data/local/tmp/rdwatch`);
-`make` builds them from `src/` via `VPATH`.
+**The root holds what is imported or documented; everything else moved.** Only 7 of the 127
+root modules were ever imported by another one — `predict_shot` (by 62), `sample_traj`,
+`sel_resolve`, `aim_predict`, `turn`, `fit_screen`, `capture_real` — so those stay where
+the import finds them. `predict_open.py`, `capture_shots.py`, `wait_and_predict.py` and
+`reregister.py` stay because the docs and the commands above name them by bare filename.
+
+Every moved script carries the same two lines:
+
+```python
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # repo root
+SELF = os.path.dirname(os.path.abspath(__file__))                    # this script's own dir
+sys.path.insert(0, HERE)
+```
+
+`HERE` is the repo root rather than the script's own directory on purpose: it is what
+`sys.path` needs *and* what locating the built probes needs (`os.path.join(HERE, "pt_spin")`),
+and those binaries stay in the root. `SELF` exists for the few scripts that run a sibling
+by path, such as `game/play_game.py` calling `game/fire_real.py`.
+
+The binaries stay in the root because every driver pushes a bare name
+(`/data/local/tmp/rdwatch`); `make` builds them from `src/` via `VPATH`.
 
 
 ## Two rules that matter

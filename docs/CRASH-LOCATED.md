@@ -202,7 +202,7 @@ class pointer.
 
 ## Why the clone causes the free
 
-`fire_real.py` — the harness that shoots the *real* cue — never touches the clones, and it
+`game/fire_real.py` — the harness that shoots the *real* cue — never touches the clones, and it
 did not run in this crash. The only thing pointing at the real cue's instance at that
 moment was **our clone**.
 
@@ -270,7 +270,7 @@ clone needs an engine instance of its own.
 **The verification for any fix:** after a clone ask, read the real cue's `+0x18` and
 check that the instance's first word is still the live class pointer
 (`0x77cdbc02f0` on that launch) and that the chunk size word is a real size, not
-`0xffffffff`. `probe_inner.py` reads those fields and is the check.
+`0xffffffff`. `probes/probe_inner.py` reads those fields and is the check.
 
 ## How this relates to WHY-RESTORE-CRASHES.md
 
@@ -295,7 +295,7 @@ So neither route is safe as it stood:
 | clone the 0x180 struct | the ball's engine **instance**, which the engine frees | the clone needs its own instance, created by the engine's own constructor |
 
 The re-register route is the one that survives today. It is what `reregister.py` does and
-what `clear_table.py` should use until a clone can be given an instance of its own.
+what `game/clear_table.py` should use until a clone can be given an instance of its own.
 
 ## Reproducing the evidence offline
 

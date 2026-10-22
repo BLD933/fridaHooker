@@ -1,8 +1,8 @@
 # Audit of the hooker toolkit — index
 
 Date: 2026-10-20. Scope: the `hooker/` package (~9,000 lines) and the shot pipeline
-(`predict_shot.py`, `sample_traj.py`, `aim_predict.py`, `fire_real.py`, `clear_table.py`,
-`draw_paths.py`).
+(`predict_shot.py`, `sample_traj.py`, `aim_predict.py`, `game/fire_real.py`, `game/clear_table.py`,
+`probes/draw_paths.py`).
 
 **This directory holds reports only.** A finding is marked FIXED in a report when a commit
 fixed it, and the commit is named. Everything else is a defect that is still there.
@@ -125,9 +125,9 @@ forbidden instructions.
 
 ```
 python3 -m pytest tests/ -q      ->  421 passed
-python3 test_aim_geometry.py      ->  aim geometry: ok
-python3 test_kh.py                ->  Ran 15 tests ... OK
-python3 test_sh_retry.py          ->  sh() retry semantics: ok
+python3 checks/test_aim_geometry.py      ->  aim geometry: ok
+python3 checks/test_kh.py                ->  Ran 15 tests ... OK
+python3 checks/test_sh_retry.py          ->  sh() retry semantics: ok
 python3 audit/undef_globals.py    ->  1 undefined global
 python3 audit/verify_msr.py       ->  OK: no MRS/MSR to MDSCR_EL1, DBGBCR*_EL1, DBGBVR*_EL1
 python3 audit/verify_parsers.py   ->  62 passed, 0 failed (54 checks + 8 negative controls)
@@ -140,19 +140,19 @@ passes on the safe build and fails on the unsafe one is a check that works.
 
 **The last two findings were verified ON THE DEVICE**, because no offline check could
 reach them: the second level of a chase was unreachable from every fixture that existed.
-`via_check.py` runs the live probe against `btvia` — a fixture built for it — and the
+`checks/via_check.py` runs the live probe against `btvia` — a fixture built for it — and the
 same script FAILS against the old device binary and passes against the new one. That is
 the same discipline the offline verifier uses, applied to the device.
 
 Note the project's standing warning: a green signal from the wrong suite has fooled this
 project three times, and `tests/` does **not** cover the shot pipeline at all —
-`test_aim_geometry.py` is a separate script, so `pytest tests/` does not run it.
+`checks/test_aim_geometry.py` is a separate script, so `pytest tests/` does not run it.
 
 ## What is still open, and why
 
 The 27 open findings are open **by design**: the request was to fix the hard breaks and
 the defects in the `hooker/` package, and the rest are either in the shot pipeline
-(`predict_shot.py`, `sample_traj.py`, `clear_table.py`, `aim_predict.py`), or are the
+(`predict_shot.py`, `sample_traj.py`, `game/clear_table.py`, `aim_predict.py`), or are the
 "the world is a worse place than the code assumes" kind of finding that needs a device to
 settle.
 
@@ -163,7 +163,7 @@ The pipeline-side ones worth naming, because they are the ones that will bite ne
 * `predict_shot.snapshot()` uses the **unchecked** array walk, so a pointer the engine has
   freed is read as a ball.
 * `sample_traj.restore()` reports "array restored" without restoring anything.
-* `clear_table.py` reads the rack from a JSON file it may not have written, and
+* `game/clear_table.py` reads the rack from a JSON file it may not have written, and
   regex-parses the answers.
 * `predict_shot.engine_base` and `Device._pick_engine` are two implementations of the
   same question with different acceptance criteria.

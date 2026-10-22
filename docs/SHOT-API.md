@@ -21,7 +21,7 @@ ptr  = struct.unpack("<Q", read(slot, 8))[0]
 name = read(ptr, 48).split(b"\x00")[0]     # b'setAimAngle:'
 ```
 
-`probe_selref_names.py` does this for a window of code; the table below came from
+`probes/probe_selref_names.py` does this for a window of code; the table below came from
 running it over the shot controller's function.
 
 ## The shot controller
@@ -114,7 +114,7 @@ is actually fired.
 
 | file | what it does |
 |---|---|
-| `probe_selref_census.py` | every selector the engine dispatches, with counts |
-| `probe_selref_names.py` | name the selectors in a window of engine code |
-| `probe_bl_callers.py` | every caller of a known engine function, by scanning for BL |
-| `vel_watch.py` | write watchpoint on the cue's velocity — names the shot-release function |
+| `probes/probe_selref_census.py` | every selector the engine dispatches, with counts |
+| `probes/probe_selref_names.py` | name the selectors in a window of engine code |
+| `probes/probe_bl_callers.py` | every caller of a known engine function, by scanning for BL |
+| `probes/vel_watch.py` | write watchpoint on the cue's velocity — names the shot-release function |

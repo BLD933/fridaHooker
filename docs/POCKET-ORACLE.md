@@ -711,7 +711,7 @@ table in well under a second, so 7 Hz was a smear, not a trajectory.
 
 ## The paths draw
 
-`draw_paths.py` renders the captured trajectory. With `--overlay <screenshot> --no-table` it
+`probes/draw_paths.py` renders the captured trajectory. With `--overlay <screenshot> --no-table` it
 draws only the paths, so the game's own table shows through underneath.
 
 The result: the cue's path running right into the rack, and the object balls' paths fanning
@@ -784,7 +784,7 @@ bookkeeping and the identity assignment.
 # THE CLONE IS FAITHFUL — 0.13 units, measured against a real shot
 
 The section above said the engine simulates. This one says the *clone* simulates the same
-thing the real game does, on a real table, with a real shot. `verify_predict.py`:
+thing the real game does, on a real table, with a real shot. `checks/verify_predict.py`:
 
 1. freeze the engine, snapshot the 16 real ball structs (the pristine rack)
 2. **real run** -- write velocity into the real cue, release, sample the 16 real structs
@@ -866,7 +866,7 @@ Each of these read as a physics limit and was a bug in the ask, not in the engin
 
 ### Firing a real break without killing the process
 
-`fire_real.py` writes a velocity into the real cue and restores **nothing** — only the gate
+`game/fire_real.py` writes a velocity into the real cue and restores **nothing** — only the gate
 byte is dropped on release. The whole-rack restore is what ended the process on a fired
 shot, and putting the balls back is the opposite of a break. The table opens and the process
 survives.

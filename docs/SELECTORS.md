@@ -105,7 +105,7 @@ of `(0,-35)` is the sentinel, not the write.
 
 **The input test is therefore: write `+0x30` on a LIVE ball (state 1, at the baulk
 spot) and watch the ball move in the written direction.** That is what
-`spin_test.py` does, and it aborts if the ball does not move rather than reporting a
+`probes/spin_test.py` does, and it aborts if the ball does not move rather than reporting a
 result.
 
 ## The live build is not the Ghidra image

@@ -659,11 +659,11 @@ Measured on this device, not inferred:
 ```sh
 python3 -m pytest tests/ -q          # host suite
 sh scripts/build_verify.sh                    # binaries current
-python3 parser_device_check.py        # the parser contract, on hardware
-python3 tool_check.py                 # Device, Hook
-python3 tool_check2.py                # Watch, KPM writes, Memory
-python3 tool_check3.py                # PtraceLeave
-python3 tool_check4.py                # the remaining exports
+python3 checks/parser_device_check.py        # the parser contract, on hardware
+python3 checks/tool_check.py                 # Device, Hook
+python3 checks/tool_check2.py                # Watch, KPM writes, Memory
+python3 checks/tool_check3.py                # PtraceLeave
+python3 checks/tool_check4.py                # the remaining exports
 sh scripts/call_check.sh                      # the .so loader, against a known-answer target
 sh scripts/tolerance_check.sh                 # whether a target survives being traced
 ```

@@ -273,7 +273,7 @@ def main():
                     "--target", str(args.target), "--quick",
                     "--vx", "%.4f" % vx, "--vy", "%.4f" % vy,
                     "--timeout", "8", "--out", args.out])
-    subprocess.run([sys.executable, os.path.join(HERE, "draw_paths.py"),
+    subprocess.run([sys.executable, os.path.join(HERE, "probes", "draw_paths.py"),
                     args.out, "-o", args.out.replace(".json", ".png")])
 
 

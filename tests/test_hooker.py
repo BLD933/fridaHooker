@@ -4085,6 +4085,8 @@ def test_an_address_in_a_module_but_without_a_symbol_still_says_module():
 # saying the two must agree. Imported here so a change to one and not the other is
 # caught.
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))), "probes"))
 from ring_math import advance as _ring_advance, ring_span as _ring_span
 
 
@@ -4411,7 +4413,7 @@ def test_the_device_scripts_clean_up_before_they_start():
     something else entirely."""
     import os
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for name in ("onleave_check.py", "onleave_delivery.py"):
+    for name in ("checks/onleave_check.py", "checks/onleave_delivery.py"):
         src = open(os.path.join(here, name)).read()
         assert "cleanup()" in src, f"{name} must call cleanup()"
         assert "def cleanup(" in src, f"{name} must define it"
@@ -4429,7 +4431,7 @@ def test_cleanup_tolerates_a_silent_detach():
     import ast
     import os
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    tree = ast.parse(open(os.path.join(here, "onleave_delivery.py")).read())
+    tree = ast.parse(open(os.path.join(here, "checks", "onleave_delivery.py")).read())
     fn = next(n for n in ast.walk(tree)
               if isinstance(n, ast.FunctionDef) and n.name == "cleanup")
     body = ast.dump(fn)
@@ -5224,8 +5226,8 @@ def test_a_good_snapshot_still_works_and_restores(dev):
 import pathlib
 import re
 
-DRIVERS = ("tool_check.py", "tool_check2.py", "tool_check3.py", "tool_check4.py",
-           "parser_device_check.py")
+DRIVERS = ("checks/tool_check.py", "checks/tool_check2.py", "checks/tool_check3.py",
+           "checks/tool_check4.py", "checks/parser_device_check.py")
 
 
 def test_every_device_driver_proves_its_probe_before_reporting_results():
@@ -5424,7 +5426,7 @@ def test_the_dead_address_control_in_tool_check_reads_a_key_that_exists():
     control reads is a key exit_at actually returns.
     """
     import ast as _ast
-    src = pathlib.Path("tool_check.py").read_text()
+    src = pathlib.Path("checks/tool_check.py").read_text()
     assert "exit_at on a DEAD address" in src
 
     from hooker.exit import ExitHook

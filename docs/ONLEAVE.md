@@ -74,8 +74,8 @@ These are refused, not silently approximated:
 ## Verifying
 
 ```
-python3 onleave_delivery.py     # the caller RECEIVES the value (needs the phone)
-python3 onleave_check.py        # the refusals and the arming
+python3 checks/onleave_delivery.py     # the caller RECEIVES the value (needs the phone)
+python3 checks/onleave_check.py        # the refusals and the arming
 ```
 
 `btshape` needs its `exit2` mode for the delivery test: a return hook can only be armed

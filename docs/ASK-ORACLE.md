@@ -124,9 +124,9 @@ measurements confirm: the step is at `base+0x3a94dd4` and Ghidra calls it
 
 * **Where the spin is.** The docs disagree — `docs/CONSOLIDATED.md` says +0x48,
   `LIVE-PHYSICS.md` says +0x84 — and neither was measured. The scan that would
-  measure it is written (`ask_unknowns.py`); it is blocked on a harness bug, recorded
+  measure it is written (`ask/ask_unknowns.py`); it is blocked on a harness bug, recorded
   in that file's header, that makes a control failure look like a result.
 * **Whether the engine clamps a velocity.** The plan's third unknown. A first
-  measurement is in `ask_unknowns.py`, and it is not yet trustworthy for the same
+  measurement is in `ask/ask_unknowns.py`, and it is not yet trustworthy for the same
   reason: it fired at a potted ball.
 * **The clone's own engine instance.**

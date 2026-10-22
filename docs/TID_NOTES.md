@@ -3,7 +3,7 @@
     ALL tids: 19 fired   top (31944, 139618)     <- MCRenderer, the render thread
 
 Every previous sweep of this game reported zero. Every one of them was wrong, and the
-ladder in step1_ladder.py shows why in one line:
+ladder in probes/step1_ladder.py shows why in one line:
 
     busiest tid=1003 -> traps=0 shown=0 head=0 tail=0 lost=0 lapped=0
 

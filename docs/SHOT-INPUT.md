@@ -11,7 +11,7 @@ address of the selector string. Scanning the engine's whole 66 MB code mapping f
 every such pair, and reading the selref table (13 MB) to name each slot, gives:
 
 ```
-$ python3 probe_selref_census.py
+$ python3 probes/probe_selref_census.py
 19908 dispatches, 2786 distinct selectors
 ```
 
@@ -133,10 +133,10 @@ cue.
 
 | file | what it does |
 |---|---|
-| `probe_selref_census.py` | every selector the engine dispatches, with counts; `--name X` to annotate the callers |
-| `probe_selref_names.py` | name the selectors in a window of engine code |
-| `probe_spin_callers.py` | the narrower scan: who dispatches `spin` / `setSpin:` |
-| `query_payload.c` + `query_call.S` + `query_run.py` | call the engine's own getters with x8 set, so a struct return lands in a real buffer |
+| `probes/probe_selref_census.py` | every selector the engine dispatches, with counts; `--name X` to annotate the callers |
+| `probes/probe_selref_names.py` | name the selectors in a window of engine code |
+| `probes/probe_spin_callers.py` | the narrower scan: who dispatches `spin` / `setSpin:` |
+| `query_payload.c` + `query_call.S` + `probes/query_run.py` | call the engine's own getters with x8 set, so a struct return lands in a real buffer |
 
 ## Two traps, both paid for
 
