@@ -97,6 +97,14 @@ def track(ball):
     return out
 
 
+# A ball cannot travel faster than this on this table. The shot primitive writes
+# velocities around 450 units/s and the engine's own bound is 5000; anything above
+# SPEED_MAX between two ADJACENT samples is a teleport, not motion.  A real recording
+# contains one: after the shot settles the game re-places the cue at its default spot,
+# and interpolating across that draws the cue sliding 45 units in a few milliseconds.
+SPEED_MAX = 2000.0
+
+
 def at_time(trk, t, max_gap_ms):
     """(x, y, state) at time t, or None if there is no sample close enough.
 
@@ -117,6 +125,10 @@ def at_time(trk, t, max_gap_ms):
     span = b[0] - a[0]
     if span > max_gap_ms:
         # Inside a gap: snap to the earlier sample, do not interpolate across it.
+        return a[1], a[2], a[3]
+    if span > 0 and math.hypot(b[1] - a[1], b[2] - a[2]) / (span / 1000.0) > SPEED_MAX:
+        # Faster than anything the engine can do: this is a disposal/re-placement,
+        # not travel. Snap, do not draw a line through it.
         return a[1], a[2], a[3]
     f = 0.0 if span <= 0 else (t - a[0]) / span
     return (a[1] + (b[1] - a[1]) * f,
@@ -185,6 +197,10 @@ def main():
     ap.add_argument("--size", type=int, default=900, help="output width in pixels")
     ap.add_argument("--max-gap", type=float, default=250.0,
                     help="ms; sample gaps longer than this are NOT interpolated across")
+    ap.add_argument("--tail", type=float, default=400.0,
+                    help="ms of stillness to keep after the last ball moves")
+    ap.add_argument("--no-trim", action="store_true",
+                    help="animate the whole recording, including the still tail")
     ap.add_argument("--speed", type=float, default=1.0,
                     help="playback speed vs real time (2.0 = twice as fast)")
     args = ap.parse_args()
@@ -201,6 +217,18 @@ def main():
         print("error: no samples in %s" % args.traj, file=sys.stderr)
         return 2
     t0, t1 = min(times), max(times)
+    # Trim the dead tail.  A real recording is 16 s because the recorder runs for --settle
+    # while a break is over in 6; the cue then sits on its default spot with every ball
+    # still.  Animation of that is 10 s of nothing.  End at the last instant ANY ball
+    # was still moving, plus --tail.  A trajectory that never moved is left alone.
+    if not args.no_trim:
+        last_moving = None
+        for trk in tracks.values():
+            for a, b in zip(trk, trk[1:]):
+                if math.hypot(b[1] - a[1], b[2] - a[2]) > 1e-6 or b[3] != a[3]:
+                    last_moving = b[0] if last_moving is None else max(last_moving, b[0])
+        if last_moving is not None and t0 < last_moving < t1:
+            t1 = min(t1, last_moving + args.tail)
     dur = max(1.0, (t1 - t0) / max(1e-6, args.speed))
 
     W = args.size
@@ -260,11 +288,21 @@ def _self_check():
     assert at_time(trk, -50.0, 250.0)[:2] == (0.0, 0.0)
     assert at_time(trk, 500.0, 250.0)[:2] == (100.0, 0.0)
 
-    # 5. A potted ball is reported as state 4 so the renderer can hide it.
+    # 5. A teleport is not interpolated. 59 units in 10 ms is 5900 units/s; the
+    #    engine's shot speeds are ~450. A real recording contains exactly this when
+    #    the game re-places the cue after a shot.
+    jump = [(0.0, 0.0, 0.0, 1), (10.0, -63.5, 45.4, 1)]
+    assert at_time(jump, 5.0, 250.0)[:2] == (0.0, 0.0), "interpolated across a teleport"
+    #    ...and a legitimately fast ball is NOT mistaken for one: 4.5 units in 10 ms
+    #    is 450 units/s, the shot speed itself.
+    fast = [(0.0, 0.0, 0.0, 1), (10.0, 4.5, 0.0, 1)]
+    assert abs(at_time(fast, 5.0, 250.0)[0] - 2.25) < 1e-9, "a real shot was refused"
+
+    # 6. A potted ball is reported as state 4 so the renderer can hide it.
     trk2 = [(0.0, 0.0, 0.0, 1), (10.0, 1.0, 1.0, 4)]
     assert at_time(trk2, 10.0, 250.0)[2] == 4
 
-    print("self-check ok: interpolation, gap refusal, clamping, potted state")
+    print("self-check ok: interpolation, gap refusal, teleport refusal, clamping, potted state")
     return 0
 
 

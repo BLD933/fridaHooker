@@ -136,14 +136,12 @@ def main():
     else:
         print("wrote velocity; readback UNAVAILABLE (the write still went in)")
 
-    release()
-    print("released")
-
-    # RECORD THE REAL SHOT so it can be animated. Without this a real shot leaves no
-    # trajectory at all -- the loop above only samples until the table is still, then
-    # reads the final rack -- so animate_traj.py had nothing to draw for the shots that
-    # actually happened. readsnap is a separate process on the device and does not
-    # touch the gate, so it is safe to run alongside the settle loop.
+    # RECORD THE REAL SHOT so it can be animated -- and start the recorder BEFORE the
+    # release, not after it. Started after, the first record lands mid-shot: measured
+    # on a 380/40 break, the cue's first recorded position was already 60 units from
+    # where it started, so the animation of a real shot began in the middle of it.
+    # readsnap16 is a separate process and does not touch the gate, so it runs while
+    # the table is still frozen and the first records are the pre-shot rack.
     #
     # 12 ms is ~83 Hz for 16 scattered structs: enough to see the sequence without
     # pulling a 60 MB file back over adb for every shot.
@@ -162,6 +160,9 @@ def main():
         else:
             print("readsnap16 is not on the device -- not recording "
                   "(make readsnap16, or device.deploy(\"readsnap16\"))")
+    release()
+    print("released")
+
     # Wait for the table to be STILL, not for a fixed clock.  A break settles in
     # ~2 s and the old fixed 12-14 s sleep was the single largest cost in a shot;
     # a shot that has not settled by --settle is reported, not silently truncated.

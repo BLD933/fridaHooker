@@ -257,3 +257,20 @@ def test_parked_balls_are_not_drawn_and_not_reported_as_moving(tmp_path):
         AT.draw_ball = orig
     assert 3 not in drawn and 4 not in drawn, "a parked ball was drawn on the table"
     assert 0 in drawn, "the balls that are in play must still be drawn"
+
+
+def test_a_teleport_is_not_drawn_as_a_fast_roll():
+    """A real recording contains a disposal: after the shot the game re-places the
+    cue at its default spot. 42.1 units in 12.1 ms is 3480 units/s -- the engine's
+    shot speeds are ~450. Interpolated, that is a cue sliding across the table.
+    """
+    sys.path.insert(0, os.path.join(ROOT, "probes"))
+    import animate_traj as AT
+
+    trk = [(0.0, -76.0, 40.0, 1), (12.0, -63.5, 0.0, 1)]
+    assert AT.at_time(trk, 6.0, 250.0)[:2] == (-76.0, 40.0), (
+        "interpolated across a re-placement")
+
+    # a real shot at the engine's own speed must still interpolate
+    fast = [(0.0, 0.0, 0.0, 1), (12.0, 5.4, 0.0, 1)]      # 450 units/s
+    assert abs(AT.at_time(fast, 6.0, 250.0)[0] - 2.7) < 1e-9
