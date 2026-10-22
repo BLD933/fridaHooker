@@ -63,6 +63,44 @@ SUKEY = "bouloud2006"   # KernelPatch/APatch superkey; adb has no cached su cred
 ADB_DEV = os.environ.get("ADB_DEV", "R9YRB07CKZH")
 
 _ADB = None          # the resolved adb argv, cached after the first call
+_DEV = None          # the hookerd-backed Device, cached after the first use
+
+
+def _dev():
+    """The hookerd-backed Device, or None if there is no daemon to talk to.
+
+    THIS MODULE USED TO TALK ONLY TO adb. Every read was a `procread` fork+pull and
+    every write a `procwrite`: ~140 ms each, against ~0.03 s for one request over the
+    daemon's socket. The game loop is built almost entirely out of these calls -- a
+    single shot re-reads 16 ball structs several times -- so the shot cost was dominated
+    by process spawns, not by the engine.
+
+    Absence of the daemon is not an error: hookerd is started by hooker.Device's "auto"
+    transport and this module must keep working on a device where it is not running. So
+    a failure to build the Device returns None and every caller falls back to adb, which
+    is exactly the behaviour this module had before.
+
+    Imported inside the function, not at module scope: hooker imports predict_shot, so a
+    top-level import would be circular.
+    """
+    global _DEV
+    if _DEV is not None:
+        return _DEV if _DEV is not False else None
+    try:
+        from hooker import Device
+        d = Device(serial=ADB_DEV, sukey=SUKEY, check_device=False,
+                   transport_mode="auto")
+        # Force the transport to be built now, so a daemon that is not there is caught
+        # here rather than in the middle of a shot.
+        if type(d.transport).__name__ != "SocketTransport":
+            _DEV = False
+            return None
+        _DEV = d
+        return d
+    except Exception:
+        _DEV = False
+        return None
+
 
 
 def _adb():
@@ -132,6 +170,20 @@ def root(cmd, timeout=60, tries=3):
     bug in the probe instead of in the transport. So an empty result is retried.
     """
     out = ""
+    # The daemon first: one socket request instead of an adb shell, an su handshake
+    # and a process spawn. It keeps the caller's timeout; a command that legitimately
+    # takes longer than the socket's default 15 s must not be reported as a drop.
+    d = _dev()
+    if d is not None:
+        try:
+            out = d.sh(cmd, timeout=timeout)
+            if out:
+                return out
+        except Exception:
+            # Deliberately swallowed and retried below: a daemon that died mid-session
+            # must not make every shell command fail. The adb path is the fallback and
+            # is what this module did unconditionally before the daemon was used here.
+            pass
     for attempt in range(tries):
         r = subprocess.run(_adb() + ["shell", "su -c 'sh -s'"],
                            input=f"{SUKEY}\n{cmd}\n", capture_output=True,
@@ -179,6 +231,15 @@ def read_mem(pid, addr, n, tries=3):
     the shot pipeline looking for a mapping that was there all along.
     """
     tmp = "/data/local/tmp/ps.bin"
+    d = _dev()
+    if d is not None:
+        try:
+            got = d.read_mem(pid, addr, n)
+            # None means NOT MAPPED here too, so it is returned as-is. Any other
+            # failure raises and falls through to the adb path below.
+            return got
+        except Exception:
+            pass
     for attempt in range(tries):
         root(f"rm -f {tmp}; /data/local/tmp/procread {pid} {addr:x} 0x{n:x} {tmp}")
         # The LOCAL file goes too. Removing the remote one is not enough: a pull
@@ -227,6 +288,15 @@ def write_mem(pid, addr, data):
     if not isinstance(data, (bytes, bytearray)):
         raise TypeError(f"write_mem expects bytes at {addr:#x}, got {type(data).__name__}")
     raw = bytes(data)
+    d = _dev()
+    if d is not None:
+        try:
+            # Device.write_mem does its own chunking and raises on a short write, which
+            # procwrite cannot -- a truncated payload there still exits 0.
+            d.write_mem(pid, addr, raw)
+            return
+        except Exception:
+            pass                      # fall through to the adb path
     CHUNK = 4096
     for off in range(0, len(raw), CHUNK):
         piece = raw[off:off + CHUNK]
