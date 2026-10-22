@@ -254,6 +254,23 @@ static void handle_write_mem(int client_fd, const struct hk_hdr *hdr, const uint
     send_resp(client_fd, hdr->cmd, STATUS_OK, hdr->seq, &written, sizeof(written));
 }
 
+/* Scan one range for `word`. Returns the address, or 0 if it is not there. */
+static uint64_t scan_word(int mem_fd, uint64_t lo, uint64_t hi, uint32_t word,
+                          uint32_t *chunk, size_t chunk_sz)
+{
+    uint64_t cur = lo;
+    while (cur < hi) {
+        size_t want = (hi - cur > chunk_sz) ? chunk_sz : (size_t)(hi - cur);
+        ssize_t n = pread64(mem_fd, chunk, want, (off64_t)cur);
+        if (n <= 0) break;
+        size_t words = (size_t)n / sizeof(uint32_t);
+        for (size_t i = 0; i < words; i++)
+            if (chunk[i] == word) return cur + i * sizeof(uint32_t);
+        cur += n;
+    }
+    return 0;
+}
+
 static void handle_scan_gadget(int client_fd, const struct hk_hdr *hdr, const uint8_t *payload)
 {
     if (hdr->len < sizeof(struct req_scan_gadget)) {
@@ -267,37 +284,6 @@ static void handle_scan_gadget(int client_fd, const struct hk_hdr *hdr, const ui
         return;
     }
 
-    uint64_t lo = req->lo, hi = req->hi;
-    if (lo == 0 && hi == 0) {
-        /* Discover from maps */
-        char map_path[64];
-        snprintf(map_path, sizeof(map_path), "/proc/%u/maps", req->pid);
-        FILE *fp = fopen(map_path, "r");
-        if (!fp) {
-            send_resp(client_fd, hdr->cmd, STATUS_ERR, hdr->seq, NULL, 0);
-            return;
-        }
-        char line[512];
-        while (fgets(line, sizeof(line), fp)) {
-            char perms[16] = {0};
-            uint64_t a = 0, b = 0;
-            if (sscanf(line, "%" SCNx64 "-%" SCNx64 " %15s", &a, &b, perms) >= 2) {
-                if (perms[0] == 'r' && perms[2] == 'x') {
-                    lo = a;
-                    hi = b;
-                    break;
-                }
-            }
-        }
-        fclose(fp);
-    }
-
-    if (lo >= hi) {
-        send_resp(client_fd, hdr->cmd, STATUS_NOTFOUND, hdr->seq, NULL, 0);
-        return;
-    }
-
-    /* Scan chunk by chunk */
     const size_t CHUNK_SZ = 64 * 1024;
     uint32_t *chunk = (uint32_t *)malloc(CHUNK_SZ);
     if (!chunk) {
@@ -305,21 +291,34 @@ static void handle_scan_gadget(int client_fd, const struct hk_hdr *hdr, const ui
         return;
     }
 
-    uint64_t cur = lo;
     uint64_t found_addr = 0;
-    while (cur < hi) {
-        size_t want = (hi - cur > CHUNK_SZ) ? CHUNK_SZ : (size_t)(hi - cur);
-        ssize_t n = pread64(mem_fd, chunk, want, (off64_t)cur);
-        if (n <= 0) break;
-        size_t words = (size_t)n / sizeof(uint32_t);
-        for (size_t i = 0; i < words; i++) {
-            if (chunk[i] == req->word) {
-                found_addr = cur + i * sizeof(uint32_t);
-                break;
-            }
+
+    if (req->lo != 0 || req->hi != 0) {
+        found_addr = scan_word(mem_fd, req->lo, req->hi, req->word, chunk, CHUNK_SZ);
+    } else {
+        /* Discover from maps, and scan EVERY executable mapping -- not just the first.
+         * The first r-xp in a real target is libc (2 MB); the `b .` this looks for lives
+         * in the game's own 70 MB image, so stopping at the first mapping reported "no
+         * gadget" for a process that plainly has one. Call.gadget_in() always took an
+         * explicit range and so never hit this; the daemon path did. */
+        char map_path[64];
+        snprintf(map_path, sizeof(map_path), "/proc/%u/maps", req->pid);
+        FILE *fp = fopen(map_path, "r");
+        if (!fp) {
+            free(chunk);
+            send_resp(client_fd, hdr->cmd, STATUS_ERR, hdr->seq, NULL, 0);
+            return;
         }
-        if (found_addr != 0) break;
-        cur += n;
+        char line[512];
+        while (fgets(line, sizeof(line), fp)) {
+            char perms[16] = {0};
+            uint64_t a = 0, b = 0;
+            if (sscanf(line, "%" SCNx64 "-%" SCNx64 " %15s", &a, &b, perms) < 2) continue;
+            if (perms[0] != 'r' || perms[2] != 'x') continue;
+            found_addr = scan_word(mem_fd, a, b, req->word, chunk, CHUNK_SZ);
+            if (found_addr) break;
+        }
+        fclose(fp);
     }
 
     free(chunk);

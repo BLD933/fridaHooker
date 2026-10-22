@@ -595,18 +595,24 @@ class Call:
             # Clamp default 15s timeout to 3.0s to remain strictly under the 3.5s watchdog ceiling
             timeout = 3.0
 
-        # Fast-path: direct in-process/daemon call via transport
-        if hasattr(self.device, "transport") and hasattr(self.device.transport, "call_func"):
-            try:
-                x0, d0 = self.device.transport.call_func(
-                    self.pid, self.tid or self.pid, func, self.gadget,
-                    args=tuple(args), fp=fp, timeout=timeout
-                )
-                if return_float or fp:
-                    return d0
-                return x0
-            except Exception:
-                pass  # Fall through to pt_call over sh
+        # Fast-path: the daemon can ptrace the target in-process (0.03 s measured,
+        # against ~0.3 s for a pushed pt_call). BaseTransport.call_func raises
+        # NotImplementedError when a transport has no such path; ANY other failure is
+        # remembered rather than discarded, because the pt_call fallback below fails
+        # for its own reasons and the report should name both.
+        fast_err = None
+        try:
+            x0, d0 = self.device.transport.call_func(
+                self.pid, self.tid or self.pid, func, self.gadget,
+                args=tuple(args), fp=fp, timeout=timeout
+            )
+            if return_float or fp:
+                return d0
+            return x0
+        except NotImplementedError:
+            pass
+        except Exception as e:
+            fast_err = e
 
         self._push()
 
@@ -630,7 +636,9 @@ class Call:
         if not m:
             raise CallError(
                 "the call did not report a return value. The probe's own output follows, "
-                "and it names the stage that failed:\n" + out.strip()[-1200:])
+                "and it names the stage that failed:\n" + out.strip()[-1200:]
+                + (f"\n\n(the daemon fast path had already failed too: {fast_err!r})"
+                   if fast_err is not None else ""))
         if return_float or fp:
             mf = re.search(r"RETURN  d0=([0-9.eE+-]+)", out)
             if not mf:

@@ -104,13 +104,48 @@ def main():
         log(f"the ball under test is {cue_addr:#x}  id={cue['id']}  "
             f"pos=({cue['x']:.2f},{cue['y']:.2f})")
 
-        c = Call(pid=pid, tid=tid)
+        # The DEVICE, not just a pid. Call(pid=...) builds its own Device with no serial
+        # and transport_mode="auto"; when hookerd is already up it dials it and gets
+        # root, but any fallback to adb then runs with no -s and no su key, and pt_call's
+        # SEIZE comes back EPERM -- which reads as "the game refuses to be traced".
+        # Pass the same adb/serial/key this probe already uses.
+        _adb = P._adb()
+        from hooker.device import Device as _Device
+        dev = _Device(serial=(_adb[2] if len(_adb) > 2 else None),
+                      sukey=P.SUKEY, check_device=False)
+        c = Call(device=dev, pid=pid, tid=tid)
         g = c.gadget_in(process_name=PKG)
         log(f"gadget {g:#x}")
         scratch = c._map_rwx(0x1000)
         log(f"scratch page {scratch:#x}")
         if not scratch:
             raise SystemExit("no scratch page -- the round trip cannot be read")
+
+        def live_tid(preferred=None):
+            """A MCRenderer tid that exists RIGHT NOW.
+
+            The renderer threads are short-lived: measured over 10 s the set went
+            1 -> 6 -> 4 threads, and a tid picked before the gate work was gone by
+            the time pt_call attached, so SEIZE failed with ESRCH and that reads as
+            "the game refuses to be traced". Re-resolve per call, prefer the one that
+            was proven to reach the physics step, and name the failure when none is
+            left rather than attaching to a corpse.
+            """
+            alive = []
+            for x in P.sh(f"for d in /proc/{pid}/task/*; do "
+                          f"c=$(cat $d/comm 2>/dev/null); "
+                          f"[ \"$c\" = MCRenderer ] && basename $d; done").split():
+                if x.isdigit() and P.sh(f"ls -d /proc/{x} 2>/dev/null").strip():
+                    alive.append(int(x))
+            if preferred in alive:
+                return preferred
+            if not alive:
+                raise SystemExit(
+                    f"no MCRenderer thread is alive in pid {pid} (the game is "
+                    f"{'running' if P.sh(f'pidof {PKG}').strip() else 'GONE'}). "
+                    "Aborting: an ESRCH from attaching to a dead tid is not a "
+                    "statement about the engine.")
+            return alive[0]
 
         def call_getter(off, name):
             """Call the getter with its out-parameter register set to the scratch page.
@@ -128,6 +163,7 @@ def main():
             in x0..x2 because this is a method call with an explicit out-parameter,
             not a C function returning a struct.
             """
+            c.tid = live_tid(preferred=tid)
             r = c.call(base + off, [cue_addr, scratch, 0])
             blob = P.read_mem(pid, scratch, 64)
             return r, blob
