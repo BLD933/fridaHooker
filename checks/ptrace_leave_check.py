@@ -27,8 +27,8 @@ SELF = os.path.dirname(os.path.abspath(__file__))                   # this scrip
 sys.path.insert(0, HERE)
 from hooker import Device, PtraceLeave
 
-TARGET = os.path.join(HERE, "pt_spin")
-HOOK = os.path.join(HERE, "onleave2")
+TARGET = os.path.join(HERE, "bin", "pt_spin")
+HOOK = os.path.join(HERE, "bin", "onleave2")
 
 fails = 0
 

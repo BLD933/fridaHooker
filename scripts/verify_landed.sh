@@ -24,9 +24,9 @@ PROBE=/data/local/tmp/onleave2
 OUT=/data/local/tmp/pt2.out
 TGT=/data/local/tmp/ptt.out
 
-adb -s "$DEV" push onleave2 "$PROBE" >/dev/null
-adb -s "$DEV" push pt_spin "$BIN" >/dev/null
-adb -s "$DEV" push pt_text /data/local/tmp/pt_text >/dev/null
+adb -s "$DEV" push bin/onleave2 "$PROBE" >/dev/null
+adb -s "$DEV" push bin/pt_spin "$BIN" >/dev/null
+adb -s "$DEV" push bin/pt_text /data/local/tmp/pt_text >/dev/null
 a "chmod 755 $PROBE $BIN /data/local/tmp/pt_text"
 
 # The r-xp page of the target, hashed through /proc/<pid>/mem by pt_text -- which reports

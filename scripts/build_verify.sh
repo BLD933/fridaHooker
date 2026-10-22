@@ -65,8 +65,10 @@ for pair in $PAIRS; do
     # binaries that are actually built, and then reported a false alarm on `rdbt` -- whose
     # bare file is a stale leftover while rdbt_arm64 is freshly built. A false alarm is
     # the same failure as no alarm at all, so the check names the binary make produces.
-    real="${bin}_arm64"
-    [ -f "$real" ] || real="$bin"
+    # Both the built form and the bare name live in bin/ now. Check the built one first,
+    # for the reason below -- the bare name is a hand copy and can be older.
+    real="bin/${bin}_arm64"
+    [ -f "$real" ] || real="bin/${bin}"
     if [ ! -f "$real" ]; then
         echo "MISSING $bin (neither ${bin}_arm64 nor $bin exists)"
         stale=$((stale + 1))

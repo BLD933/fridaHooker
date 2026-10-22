@@ -28,8 +28,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 cd "$HERE/.." || exit 2
 
 echo "=== pushing pt_tolerate, pt_spin, tolerance_device.sh ==="
-adb -s "$DEV" push pt_tolerate /data/local/tmp/pt_tolerate >/dev/null || exit 2
-adb -s "$DEV" push pt_spin     /data/local/tmp/pt_spin     >/dev/null || exit 2
+adb -s "$DEV" push bin/pt_tolerate /data/local/tmp/pt_tolerate >/dev/null || exit 2
+adb -s "$DEV" push bin/pt_spin     /data/local/tmp/pt_spin     >/dev/null || exit 2
 adb -s "$DEV" push "$HERE/tolerance_device.sh" /data/local/tmp/tol.sh >/dev/null || exit 2
 adb -s "$DEV" shell "chmod 755 /data/local/tmp/pt_tolerate /data/local/tmp/pt_spin /data/local/tmp/tol.sh"
 

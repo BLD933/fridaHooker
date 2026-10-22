@@ -73,7 +73,8 @@ copies, which is why cloning is mandatory rather than optional.
 
 | dir | what is in it |
 |---|---|
-| *(repo root)* | the seven libraries, the four documented entry points, and the built probe binaries |
+| *(repo root)* | the seven libraries and the four documented entry points |
+| `bin/` | every built probe, `make`'s output; `deploy("rdwatch")` prefers `rdwatch_arm64` |
 | `game/` | `clear_table`, `safety`, `play_game`, `fire_real` — the scripts that play the table |
 | `ask/` | `ask_class`, `ask_context`, `ask_probe`, `ask_traj`, `ask_unknowns` — one-shot questions to the engine |
 | `checks/` | `*_check.py`, `tool_check[1-4]`, `verify_*`, `test_*`, `symbols_diff` — controls that can fail |
@@ -100,12 +101,13 @@ sys.path.insert(0, HERE)
 ```
 
 `HERE` is the repo root rather than the script's own directory on purpose: it is what
-`sys.path` needs *and* what locating the built probes needs (`os.path.join(HERE, "pt_spin")`),
-and those binaries stay in the root. `SELF` exists for the few scripts that run a sibling
-by path, such as `game/play_game.py` calling `game/fire_real.py`.
+`sys.path` needs *and* what locating the built probes needs (`os.path.join(HERE, "bin", "pt_spin")`).
+`SELF` exists for the few scripts that run a sibling by path, such as `game/play_game.py`
+calling `game/fire_real.py`.
 
-The binaries stay in the root because every driver pushes a bare name
-(`/data/local/tmp/rdwatch`); `make` builds them from `src/` via `VPATH`.
+Every built probe lives in `bin/`, from `make` (which compiles `src/*.c` via `VPATH`).
+`deploy("rdwatch")` resolves to `bin/rdwatch_arm64` when that exists, because a bare
+`bin/rdwatch` may be an older hand-copy — seven were when this was written.
 
 
 ## Two rules that matter

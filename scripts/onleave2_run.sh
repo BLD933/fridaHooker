@@ -29,8 +29,8 @@ BIN=/data/local/tmp/pt_target
 PROBE=/data/local/tmp/onleave2
 GATE=/data/local/tmp/pt_gate
 
-adb -s "$DEV" push onleave2 "$PROBE" >/dev/null
-adb -s "$DEV" push pt_target "$BIN" >/dev/null
+adb -s "$DEV" push bin/onleave2 "$PROBE" >/dev/null
+adb -s "$DEV" push bin/pt_target "$BIN" >/dev/null
 a "chmod 755 $PROBE $BIN"
 
 r "pkill -9 -f pt_target; pkill -9 -f onleave2; true" >/dev/null

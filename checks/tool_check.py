@@ -31,9 +31,9 @@ import hooker
 from hooker import devexec
 
 DEV = "R9YRB07CKZH"
-SPIN = os.path.join(HERE, "pt_spin")
-TARGET = os.path.join(HERE, "pt_target")
-SHAPE = os.path.join(HERE, "btshape")
+SPIN = os.path.join(HERE, "bin", "pt_spin")
+TARGET = os.path.join(HERE, "bin", "pt_target")
+SHAPE = os.path.join(HERE, "bin", "btshape")
 
 passes, fails = 0, []
 

@@ -15,8 +15,8 @@ cd "$HERE/.." || exit 2
 make -s pt_call pt_target_call || exit 2
 
 echo "=== pushing ==="
-adb -s "$DEV" push pt_call        /data/local/tmp/pt_call        >/dev/null || exit 2
-adb -s "$DEV" push pt_target_call /data/local/tmp/pt_target_call >/dev/null || exit 2
+adb -s "$DEV" push bin/pt_call        /data/local/tmp/pt_call        >/dev/null || exit 2
+adb -s "$DEV" push bin/pt_target_call /data/local/tmp/pt_target_call >/dev/null || exit 2
 adb -s "$DEV" push "$HERE/call_device.sh" /data/local/tmp/call_device.sh >/dev/null || exit 2
 adb -s "$DEV" shell "chmod 755 /data/local/tmp/pt_call /data/local/tmp/pt_target_call /data/local/tmp/call_device.sh"
 

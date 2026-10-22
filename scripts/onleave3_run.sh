@@ -22,8 +22,8 @@ PROBE=/data/local/tmp/onleave2
 OUT=/data/local/tmp/pt2.out
 TGT=/data/local/tmp/ptt.out
 
-adb -s "$DEV" push onleave2 "$PROBE" >/dev/null
-adb -s "$DEV" push pt_target "$BIN" >/dev/null
+adb -s "$DEV" push bin/onleave2 "$PROBE" >/dev/null
+adb -s "$DEV" push bin/pt_target "$BIN" >/dev/null
 a "chmod 755 $PROBE $BIN"
 
 echo "=== .text BEFORE ==="

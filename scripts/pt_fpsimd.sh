@@ -9,8 +9,8 @@ DEV=R9YRB07CKZH
 BIN=/data/local/tmp/pt_spin
 PROBE=/data/local/tmp/pt_fpsimd
 
-adb -s "$DEV" push pt_fpsimd "$PROBE" >/dev/null
-adb -s "$DEV" push pt_spin "$BIN" >/dev/null
+adb -s "$DEV" push bin/pt_fpsimd "$PROBE" >/dev/null
+adb -s "$DEV" push bin/pt_spin "$BIN" >/dev/null
 a "chmod 755 $PROBE $BIN"
 
 # pt_spin parks in a nanosleep before its call loop, so the pid is readable while it is

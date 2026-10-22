@@ -237,6 +237,17 @@ class Call:
                 continue
             if scanned >= max_scan_mb * 1024 * 1024:
                 break
+
+            # Fast-path: device-side scanning if available on transport
+            if hasattr(self.device, "transport") and hasattr(self.device.transport, "scan_gadget"):
+                try:
+                    found = self.device.transport.scan_gadget(self.pid, B_ALIGNED, lo, hi)
+                    if found:
+                        self.gadget = found
+                        return found
+                except Exception:
+                    pass
+
             off = lo
             CHUNK = 1 << 20
             while off < hi - 4 and scanned < max_scan_mb * 1024 * 1024:
@@ -528,6 +539,20 @@ class Call:
         if len(args) > 8:
             raise CallError(f"{len(args)} arguments: only x0..x7 can carry a value, so at "
                             "most 8 are supported")
+
+        # Fast-path: direct in-process/daemon call via transport
+        if hasattr(self.device, "transport") and hasattr(self.device.transport, "call_func"):
+            try:
+                x0, d0 = self.device.transport.call_func(
+                    self.pid, self.tid or self.pid, func, self.gadget,
+                    args=tuple(args), fp=fp, timeout=timeout
+                )
+                if return_float or fp:
+                    return d0
+                return x0
+            except Exception:
+                pass  # Fall through to pt_call over sh
+
         self._push()
 
         argv = [f"{self.remote}", str(self.tid or self.pid), "--gadget", hex(self.gadget),

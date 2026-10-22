@@ -10,8 +10,8 @@ BIN=/data/local/tmp/pt_target
 PROBE=/data/local/tmp/pt_slots
 GATE=/data/local/tmp/pt_gate
 
-adb -s "$DEV" push pt_slots "$PROBE" >/dev/null
-adb -s "$DEV" push pt_target "$BIN" >/dev/null
+adb -s "$DEV" push bin/pt_slots "$PROBE" >/dev/null
+adb -s "$DEV" push bin/pt_target "$BIN" >/dev/null
 a "chmod 755 $PROBE $BIN"
 
 start() {

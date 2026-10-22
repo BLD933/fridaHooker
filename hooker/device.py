@@ -17,6 +17,9 @@ import predict_shot as P
 
 from .parse import ParseError, require
 
+# The repo root: hooker/ is one level down, and the built probes are in <root>/bin.
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 # The local landing spot for a memory pull. Named so it is obvious that two reads
 # landing here would race, which is why read_mem() removes it first rather than reading
 # whatever is already there.
@@ -56,10 +59,12 @@ class Device:
     """
 
     def __init__(self, serial: str | None = None, sukey: str | None = None,
-                 check_device: bool = True):
+                 check_device: bool = True, transport_mode: str = "auto"):
         self.serial = serial or os.environ.get("ADB_DEV", "")
         self.sukey = sukey or P.SUKEY
+        self.transport_mode = transport_mode
         self._adb = ["adb", "-s", self.serial] if self.serial else ["adb"]
+        self._transport = None
         if check_device and self.serial and not self._reachable(self.serial):
             attached = self._attached()
             if len(attached) == 1:
@@ -95,63 +100,33 @@ class Device:
         return p.returncode == 0 and p.stdout.strip() == "device"
 
 
+    # ---------------------------------------------------------------- transport
+
+    @property
+    def transport(self):
+        """Active transport for device I/O (SocketTransport or AdbTransport fallback)."""
+        if self._transport is None:
+            from .transport import SocketTransport, AdbTransport
+            if self.transport_mode in ("socket", "auto"):
+                sock = SocketTransport(self._adb, serial=self.serial, sukey=self.sukey)
+                if sock.connect():
+                    self._transport = sock
+                elif self.transport_mode == "socket":
+                    raise ConnectionError("failed to connect to hookerd with transport_mode='socket'")
+                else:
+                    self._transport = AdbTransport(self._adb, sukey=self.sukey)
+            else:
+                self._transport = AdbTransport(self._adb, sukey=self.sukey)
+        return self._transport
+
     # ---------------------------------------------------------------- shell
 
     def sh(self, cmd: str, timeout: int = 60, tries: int = 3) -> str:
         """Run a shell command as root on the device.
 
-        The key goes on stdin, ahead of the command: `su -c 'sh -s'` runs whatever
-        arrives on stdin as shell input, and this device's su does NOT consume the
-        key. So the first stdin line is executed as a command and fails with
-        "sh: <stdin>[1]: <key>: inaccessible or not found" on stderr -- every time,
-        and harmlessly, because the command is on the NEXT line and still runs. That
-        noise is expected and is why stderr is not inspected.
-
-        AN EMPTY RESULT IS NOT RETRIED, and that is deliberate.  An earlier version
-        retried on empty, which was wrong in a way that only shows up on the
-        commands that legitimately print nothing:
-
-          * `procread <pid> <addr> <n> <file>` prints "wrote N bytes to <file>" on
-            STDERR and nothing at all on stdout -- so every read of the game ran
-            procread THREE TIMES, tripling the device work on the hottest path.
-          * `hold_byte(..., background=True)` launches
-            `nohup /data/local/tmp/holdbyte ... >/dev/null 2>&1 &`, which prints
-            nothing -- so the retry started THREE holdbyte processes, each
-            rewriting the gate byte at ~460k writes/s until its own alarm.
-
-        A retry is the right idea and the wrong trigger.  This device intermittently
-        drops the su shell, and the question is how to tell that from a command that
-        legitimately printed nothing or legitimately failed.
-
-        THE DISCRIMINATOR IS WHETHER `sh` EVER RAN.  The password line is executed
-        BY `sh`, so the "sh: <stdin>[1]: <key>: inaccessible or not found" error is
-        on stderr EVERY time the shell ran -- including when the command itself
-        failed.  If that line is absent, `sh` never started: the device was
-        unreachable, or su refused.  That is the transport failure worth retrying.
-
-        Which means a command that FAILS is not an error here: `pidof` on a dead
-        package exits 1 and prints nothing, and `grep` with no match exits 1.  Those
-        are answers, and the caller is entitled to see the empty stdout.  Only a
-        shell that never ran is an error.
+        Routes through the active transport (hookerd over socket, or adb shell su).
         """
-        out = ""
-        last_err = ""
-        for attempt in range(max(1, tries)):
-            r = subprocess.run(
-                self._adb + ["shell", "su -c 'sh -s'"],
-                input=f"{self.sukey}\n{cmd}\n",
-                capture_output=True, text=True, timeout=timeout)
-            out = (r.stdout or "").strip()
-            err = (r.stderr or "").strip()
-            if P.SUKEY in err or not err:
-                # `sh` ran (or produced no diagnostic at all, which is the same
-                # thing for a command that neither printed nor failed).
-                return out
-            # `sh` never ran.  This is the transport failure.
-            last_err = err.replace("\n", "; ")
-            if attempt + 1 < max(1, tries):
-                time.sleep(0.4)
-        raise RuntimeError(f"root({cmd!r}) did not run: {last_err}")
+        return self.transport.sh(cmd, timeout=timeout, tries=tries)
 
     root = sh          # alias; every call site here says sh()
 
@@ -163,52 +138,9 @@ class Device:
     def read_mem(self, pid, addr: int, n: int) -> bytes | None:
         """Read n bytes. None means the address is not mapped.
 
-        None rather than an exception for the ORDINARY case, deliberately: every caller
-        here walks pointer arrays where one dead slot is normal, and raising turned a dead
-        slot into a lost capture. `Memory.read_ptr_or_none` and `read_pointer_array` rely
-        on that.
-
-        BUT THE TWO WAYS OF GETTING NOTHING ARE STILL SEPARATE, and this is where they
-        were being merged. Three things can happen:
-
-          * the address is unmapped, and the device produced no file -- the honest None;
-          * the file exists but is SHORT, so the pull succeeded and the data is partial.
-            That is not an unmapped address, it is a truncated read, and the caller was
-            handed None and could not tell;
-          * the pull itself failed, or the file is stale from a previous read, in which
-            case the bytes returned may belong to a DIFFERENT address entirely.
-
-        The third is the one that matters. This method wrote to a FIXED path
-        (/data/local/tmp/hooker_read.bin), so two overlapping reads race on it, and a
-        failed pull leaves the PREVIOUS contents sitting there looking like data. That is
-        a wrong answer about a live object, delivered as bytes.
-
-        So: remove the file first, and treat anything already present on entry as
-        unusable rather than as a short read.
-
-        The LOCAL file is removed too. The remote file is removed, but a pull that
-        fails leaves the PREVIOUS pull's bytes in LOCAL_READ -- and when the two
-        reads asked for the same number of bytes, the length check passes and the
-        caller is handed a previous address's data as if it were this one. The
-        length check cannot catch it; only removing the file can.
+        Routes through active transport (direct pread64 via socket, or procread/pull).
         """
-        tmp = "/data/local/tmp/hooker_read.bin"
-        self.sh(f"rm -f {tmp}")
-        self.sh(f"/data/local/tmp/procread {pid} {addr:x} 0x{n:x} {tmp}")
-        try:
-            os.remove(LOCAL_READ)
-        except OSError:
-            pass
-        subprocess.run(self._adb + ["pull", tmp, LOCAL_READ],
-                       capture_output=True)
-        try:
-            data = open(LOCAL_READ, "rb").read()
-        except OSError:
-            return None
-        if len(data) != n:
-            # Short is not "unmapped". Say which it was.
-            return None
-        return data
+        return self.transport.read_mem(pid, addr, n)
 
     def write_mem(self, pid, addr: int, data: bytes) -> None:
         """Write bytes into the target.
@@ -224,33 +156,7 @@ class Device:
         if not isinstance(data, (bytes, bytearray)):
             raise TypeError(f"write_mem expects bytes at {addr:#x}, "
                             f"got {type(data).__name__}")
-        # CHUNKED, because procwrite parses into a fixed 4096-byte buffer:
-        #
-        #     unsigned char buf[4096];                            (procwrite.c:35)
-        #     while (hex[0] && hex[1] && n < sizeof buf) { ... }   (the loop STOPS here)
-        #
-        # A payload over 4096 bytes is silently truncated -- the loop ends, the process
-        # exits 0, and the caller sees success. Measured: a 6144-byte write read back
-        # identical to +0x1000 and then held whatever was there before.
-        #
-        # This is the reason a sandbox scratch 6144 bytes long "did not even read back"
-        # while a 384-byte ball copy landed fine, and it is the same shape as the other
-        # silent limits this package has hit: an operation that half-succeeds and reports
-        # nothing. read_region() already chunks reads for the same kind of reason.
-        raw = bytes(data)
-        CHUNK = 4096
-        for off in range(0, len(raw), CHUNK):
-            piece = raw[off:off + CHUNK]
-            out = self.sh(f"/data/local/tmp/procwrite {pid} {addr + off:x} {piece.hex()}")
-            # procwrite reports a failure on STDERR and exits non-zero; it prints
-            # "wrote N bytes in M range(s)" on stdout only when it worked. So an
-            # empty stdout is a write that did NOT happen, and a caller that counts
-            # it as done is counting a lie -- which is what made a failed
-            # whole-rack restore invisible.
-            if not out.startswith("wrote "):
-                raise RuntimeError(
-                    f"procwrite did not confirm the write at {addr + off:#x}: "
-                    f"{out!r}. The bytes are NOT in the target.")
+        self.transport.write_mem(pid, addr, data)
 
     # ---------------------------------------------------------------- layout
 
@@ -499,9 +405,36 @@ class Device:
     # ------------------------------------------------------- device-side tools
 
     def deploy(self, local: str, remote: str = None) -> str:
-        """Push a locally-built device tool and make it executable."""
+        """Push a locally-built device tool and make it executable.
+
+        PREFER THE BUILT NAME. `make` cross-compiles `<name>_arm64` and leaves it in bin/;
+        a bare `<name>` in bin/ is whatever was last copied there by hand, and seven of
+        them were older than their `_arm64` twin when this was written (`rdmulti`, `rdbt`,
+        `rdsample`, `rdwatchd`, `tidscan`, `btshape`, `btgated`). Pushing the bare name
+        then runs the OLD probe while the source, the check and the build all agree it is
+        current -- the failure `build_verify.sh` exists to catch, arriving through the one
+        door it cannot see. So a bare name that has an `_arm64` sibling resolves to the
+        sibling.
+
+        A path with a directory in it is taken as given: the caller who wrote
+        `deploy("btshape_arm64", "/data/local/tmp/btshape")` meant that file.
+        """
+        if os.sep not in local:
+            built = os.path.join(HERE, "bin", local + "_arm64")
+            if os.path.exists(built):
+                local = built
+            else:
+                local = os.path.join(HERE, "bin", local)
         remote = remote or f"/data/local/tmp/{os.path.basename(local)}"
-        subprocess.run(self._adb + ["push", local, remote], capture_output=True)
+        r = subprocess.run(self._adb + ["push", local, remote],
+                           capture_output=True, text=True)
+        # A push that failed used to be silent, and the chmod below then ran against a
+        # device path that was either absent or, worse, the PREVIOUS run's binary. The
+        # probe then measured something nobody had just built.
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"deploy pushed nothing: {local} -> {remote}\n"
+                f"{(r.stderr or r.stdout).strip()[:300]}")
         self.sh(f"chmod 755 {remote}")
         return remote
 

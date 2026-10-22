@@ -35,8 +35,8 @@ DEV=R9YRB07CKZH
 # while the source plainly contained both. An out-of-tree binary is not a small problem:
 # it is a script reporting on a version of the code that no longer exists, and the report
 # is entirely fluent. The Makefile carries the same note about the other probes.
-adb -s "$DEV" push pt_fpsimd /data/local/tmp/pt_fpsimd >/dev/null
-adb -s "$DEV" push pt_spin /data/local/tmp/pt_spin >/dev/null
+adb -s "$DEV" push bin/pt_fpsimd /data/local/tmp/pt_fpsimd >/dev/null
+adb -s "$DEV" push bin/pt_spin /data/local/tmp/pt_spin >/dev/null
 a "chmod 755 /data/local/tmp/pt_fpsimd /data/local/tmp/pt_spin"
 
 r "

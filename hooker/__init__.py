@@ -125,6 +125,7 @@ from .intercept import Interceptor, Invocation
 from .ptraceleave import PtraceLeave, PtraceLeaveError
 from .call import Call, CallError
 from .so import SoFile, SoError
+from .transport import BaseTransport, SocketTransport, AdbTransport
 
 __all__ = [
     "Hook", "Device", "Memory", "Watch", "WatchResult", "Gate", "mask_for",
@@ -136,4 +137,5 @@ __all__ = [
     "PtraceLeave", "PtraceLeaveError", "Call", "CallError", "SoFile", "SoError",
     "HotRegion", "HotRegionHunter", "SymbolResolver", "ResolveError",
     "ParseError", "MemoryReadError",
+    "BaseTransport", "SocketTransport", "AdbTransport",
 ]

@@ -2,11 +2,16 @@ ifndef KP_DIR
     KP_DIR = ../KernelPatch
 endif
 
-# The C sources live in src/ and the binaries they build stay in the repo root, because
-# every driver pushes a bare name (`/data/local/tmp/rdwatch`) and `build_verify.sh` looks
-# for the binary next to its source. VPATH lets the rules below keep naming the source
-# plainly (`rdwatch.c`) while make finds it in src/ and resolves `$<` to the real path.
+# The C sources live in src/ and every executable this Makefile builds lands in $(BIN).
+# VPATH lets the rules below keep naming the source plainly (`rdwatch.c`) while make
+# finds it in src/ and resolves `$<` to the real path.
 VPATH = src
+BIN ?= bin
+
+# Every executable this Makefile produces lands in $(BIN), and that is where the drivers
+# and the shell scripts look for it. The .o and .kpm files stay in the root: they are link
+# inputs, consumed by the next recipe, never pushed.
+$(shell mkdir -p $(BIN))
 
 CROSS_COMPILE ?= aarch64-linux-gnu-
 KPM_CC = $(CROSS_COMPILE)gcc
@@ -37,12 +42,12 @@ endif
 # --- kh: hardware-breakpoint register sampler -------------------------------
 # Static so it runs on device with no libc dependency.
 khsample: khsample.c
-	$(ANDROID_CC) -O2 -Wall -Wextra -static -o $@ $<
+	$(ANDROID_CC) -O2 -Wall -Wextra -static -o $(BIN)/$@ $<
 
 # Build, push and make executable in one step.
 .PHONY: kh kh-test
 kh: khsample
-	adb push khsample /data/local/tmp/khsample
+	adb push $(BIN)/khsample /data/local/tmp/khsample
 	adb shell su -c 'chmod 755 /data/local/tmp/khsample'
 
 kh-test:
@@ -98,41 +103,46 @@ kfmile.o: kfmile.c
 	${KPM_CC} $(KPM_CFLAGS) $(INCLUDE_FLAGS) -c -o $@ $<
 
 shade_lab_arm64: shade_lab.c
-	${ANDROID_CC} -O2 -Wall -o $@ $<
+	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 
 kpm_compat.o: kpm_compat.c
 	${KPM_CC} $(KPM_CFLAGS) $(INCLUDE_FLAGS) -c -o $@ $<
 
 test_target: test_target.c
-	${HOST_CC} -O2 -Wall -o $@ $<
+	${HOST_CC} -O2 -Wall -o $(BIN)/$@ $<
 
 kfrida_cli: kfrida_cli.c
-	${HOST_CC} -O2 -Wall -o $@ $<
+	${HOST_CC} -O2 -Wall -o $(BIN)/$@ $<
 
 ifeq ($(HAVE_ANDROID_CC),1)
-arm64_bins: src/test_target.c src/kfrida_cli.c
-	${ANDROID_CC} -O2 -Wall -o test_target_arm64 src/test_target.c
-	${ANDROID_CC} -O2 -Wall -o kfrida_cli_arm64 src/kfrida_cli.c
+arm64_bins: src/test_target.c src/kfrida_cli.c hookerd_arm64
+	${ANDROID_CC} -O2 -Wall -o $(BIN)/test_target_arm64 src/test_target.c
+	${ANDROID_CC} -O2 -Wall -o $(BIN)/kfrida_cli_arm64 src/kfrida_cli.c
 	@echo "[+] arm64 userspace binaries built (NDK present)"
+
+hookerd_arm64: hookerd.c
+	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
+hookerd: hookerd_arm64
+	cp $(BIN)/$@ /data/local/tmp/hookerd 2>/dev/null || true
 
 # The /proc/<pid>/mem pair. These are separate targets because the shot predictor
 # drives them as a pair: read the rack, write an impulse, read it back, restore.
 procwrite_arm64: procwrite.c
-	${ANDROID_CC} -O2 -Wall -o $@ $<
+	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 procwrite: procwrite_arm64
-	cp $< /data/local/tmp/procwrite 2>/dev/null || true
+	cp $(BIN)/$@ /data/local/tmp/procwrite 2>/dev/null || true
 
 procread_arm64: tools/procread.c
-	${ANDROID_CC} -O2 -Wall -o $@ $<
+	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 procread: procread_arm64
-	cp $< /data/local/tmp/procread 2>/dev/null || true
+	cp $(BIN)/$@ /data/local/tmp/procread 2>/dev/null || true
 
 # The hardware-breakpoint probe. Kept in the build because it was missing from
 # it: out-of-tree rebuilds drifted and its 4th argument silently changed meaning.
 rdwatch_arm64: rdwatch.c
-	${ANDROID_CC} -O2 -Wall -o $@ $<
+	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 rdwatch: rdwatch_arm64
-	cp $< /data/local/tmp/rdwatch 2>/dev/null || true
+	cp $(BIN)/$@ /data/local/tmp/rdwatch 2>/dev/null || true
 
 # These four were ALSO missing, which build_verify.sh is what made visible. Every one of
 # them is pushed to the device by a driver, and not one had a make target, so `make`
@@ -146,31 +156,31 @@ rdwatch: rdwatch_arm64
 # which is the only place that walk can happen at all, and a stale rdbt reports a frame
 # chain from a version of the parser that no longer matches.
 rdbt_arm64: rdbt.c
-	${ANDROID_CC} -O2 -Wall -o $@ $<
+	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 rdbt: rdbt_arm64
-	cp $< /data/local/tmp/rdbt 2>/dev/null || true
+	cp $(BIN)/$@ /data/local/tmp/rdbt 2>/dev/null || true
 
 rdwatchd_arm64: rdwatchd.c
-	${ANDROID_CC} -O2 -Wall -o $@ $<
+	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 rdwatchd: rdwatchd_arm64
-	cp $< /data/local/tmp/rdwatchd 2>/dev/null || true
+	cp $(BIN)/$@ /data/local/tmp/rdwatchd 2>/dev/null || true
 
 rdmulti_arm64: rdmulti.c
-	${ANDROID_CC} -O2 -Wall -o $@ $<
+	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 rdmulti: rdmulti_arm64
-	cp $< /data/local/tmp/rdmulti 2>/dev/null || true
+	cp $(BIN)/$@ /data/local/tmp/rdmulti 2>/dev/null || true
 
 rdsample_arm64: rdsample.c
-	${ANDROID_CC} -O2 -Wall -o $@ $<
+	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 rdsample: rdsample_arm64
-	cp $< /data/local/tmp/rdsample 2>/dev/null || true
+	cp $(BIN)/$@ /data/local/tmp/rdsample 2>/dev/null || true
 
 # The thread scanner: one breakpoint per thread, counted in the kernel. Same reasoning
 # as rdwatch above -- these drift if they are not in the build.
 tidscan_arm64: tidscan.c
-	${ANDROID_CC} -O2 -Wall -o $@ $<
+	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 tidscan: tidscan_arm64
-	cp $< /data/local/tmp/tidscan 2>/dev/null || true
+	cp $(BIN)/$@ /data/local/tmp/tidscan 2>/dev/null || true
 
 # The .text-free hook pair: onleave2 is the hook, pt_spin is the target it is verified
 # against. In the build for the same reason as rdwatch above -- a probe that is not built
@@ -183,16 +193,16 @@ tidscan: tidscan_arm64
 # from "the gate is holding", because a gate that silently failed produces measurements of
 # a CLOSED gate -- which is what this package exists to prevent.
 holdbyte_arm64: holdbyte.c
-	${ANDROID_CC} -O2 -Wall -o $@ $<
+	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 holdbyte: holdbyte_arm64
-	cp $< /data/local/tmp/holdbyte 2>/dev/null || true
+	cp $(BIN)/$@ /data/local/tmp/holdbyte 2>/dev/null || true
 
 # The on-device heap walker: finds the object whose +0x4D0 is a shot object, reading
 # /proc/PID/mem at native speed instead of one adb round trip per megabyte.
 ctrlscan_arm64: ctrlscan.c
-	${ANDROID_CC} -O2 -Wall -o $@ $<
+	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 ctrlscan: ctrlscan_arm64
-	cp $< /data/local/tmp/ctrlscan 2>/dev/null || true
+	cp $(BIN)/$@ /data/local/tmp/ctrlscan 2>/dev/null || true
 
 # ptrace_onleave is the older tracer behind hooker/ptraceleave.py, kept because it is what
 # the .text-free write was first proven with. build_verify.sh flagged it as MISSING, which
@@ -200,29 +210,29 @@ ctrlscan: ctrlscan_arm64
 # either the source or the Python could leave the device running a different program than
 # the one in the tree.
 ptrace_onleave_arm64: ptrace_onleave.c
-	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+	${ANDROID_CC} -O1 -g -Wall -o $(BIN)/$@ $<
 ptrace_onleave: ptrace_onleave_arm64
-	cp $< /data/local/tmp/ptrace_onleave 2>/dev/null || true
+	cp $(BIN)/$@ /data/local/tmp/ptrace_onleave 2>/dev/null || true
 
 onleave2: onleave2.c
-	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+	${ANDROID_CC} -O1 -g -Wall -o $(BIN)/$@ $<
 pt_spin: pt_spin.c
-	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+	${ANDROID_CC} -O1 -g -Wall -o $(BIN)/$@ $<
 pt_text: pt_text.c
-	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+	${ANDROID_CC} -O1 -g -Wall -o $(BIN)/$@ $<
 # pt_tolerate asks whether the live game survives being traced -- the one unknown gating
 # the NativeFunction route. In the build for the usual reason, plus one of its own: an
 # unbuilt probe reports the OLD binary's answer, and here the answer is a single word
 # ("SURVIVED") that is exactly what a stale build would keep saying.
 pt_tolerate: pt_tolerate.c
-	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+	${ANDROID_CC} -O1 -g -Wall -o $(BIN)/$@ $<
 # pt_call is the NativeFunction primitive: call an arbitrary address with our arguments and
 # read the result, with no .text write. pt_target_call is its benign control -- four
 # functions whose answers are arithmetic and therefore checkable in advance.
 pt_call: pt_call.c
-	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+	${ANDROID_CC} -O1 -g -Wall -o $(BIN)/$@ $<
 pt_target_call: pt_target_call.c
-	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+	${ANDROID_CC} -O1 -g -Wall -o $(BIN)/$@ $<
 
 # The TEST FIXTURES.  btshape, btgated and btvia are the targets the parser and
 # trap checks run against, and they were MISSING from the build for the same reason
@@ -237,14 +247,14 @@ pt_target_call: pt_target_call.c
 # No other fixture can: btshape's struct has no pointer, and btgated's sink is a plain
 # unsigned long with nothing to point at.
 btvia_arm64: btvia.c
-	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+	${ANDROID_CC} -O1 -g -Wall -o $(BIN)/$@ $<
 btvia: btvia_arm64
-	cp $< /data/local/tmp/btvia 2>/dev/null || true
+	cp $(BIN)/$@ /data/local/tmp/btvia 2>/dev/null || true
 
 btshape_arm64: btshape.c
-	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+	${ANDROID_CC} -O1 -g -Wall -o $(BIN)/$@ $<
 btgated_arm64: btgated.c
-	${ANDROID_CC} -O1 -g -Wall -o $@ $<
+	${ANDROID_CC} -O1 -g -Wall -o $(BIN)/$@ $<
 
 fixtures: btvia_arm64 btshape_arm64 btgated_arm64
 
@@ -260,7 +270,8 @@ arm64_bins:
 endif
 
 clean:
-	rm -f *.o *.kpm *_arm64 ctrlscan onleave2 pt_spin pt_text
+	rm -f *.o *.kpm
+	rm -rf $(BIN)
 
 .PHONY: all clean arm64_bins
 

@@ -33,7 +33,7 @@ from hooker import devexec
 from hooker.parse import ParseError
 
 DEV = os.environ.get("ADB_DEV", "R9YRB07CKZH")
-SPIN = os.path.join(HERE, "pt_spin")
+SPIN = os.path.join(HERE, "bin", "pt_spin")
 
 fails = []
 npass = 0
@@ -132,7 +132,7 @@ def main():
 
     # Killed mid-window: a real probe against the hot address, killed before its summary.
     print("\n=== 6/7. rdsample's two terminal lines, both parsed ===")
-    subprocess.run(["adb", "-s", DEV, "push", os.path.join(HERE, "rdsample"),
+    subprocess.run(["adb", "-s", DEV, "push", os.path.join(HERE, "bin", "rdsample"),
                     "/data/local/tmp/rdsample"], capture_output=True)
     devexec.sh("chmod 755 /data/local/tmp/rdsample")
     s = w.sample(t["pid"], t["entry"], secs=6)

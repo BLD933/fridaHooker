@@ -7,8 +7,8 @@ BIN=/data/local/tmp/pt_target
 PROBE=/data/local/tmp/pt_reach
 GATE=/data/local/tmp/pt_gate
 
-adb -s "$DEV" push pt_reach "$PROBE" >/dev/null
-adb -s "$DEV" push pt_target "$BIN" >/dev/null
+adb -s "$DEV" push bin/pt_reach "$PROBE" >/dev/null
+adb -s "$DEV" push bin/pt_target "$BIN" >/dev/null
 a "chmod 755 $PROBE $BIN"
 
 r "pkill -9 -f pt_target; pkill -9 -f pt_reach; true" >/dev/null

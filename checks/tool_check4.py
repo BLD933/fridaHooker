@@ -27,7 +27,7 @@ import hooker
 from hooker import devexec
 
 DEV = "R9YRB07CKZH"
-SPIN = os.path.join(HERE, "pt_spin")
+SPIN = os.path.join(HERE, "bin", "pt_spin")
 
 fails = []
 npass = 0

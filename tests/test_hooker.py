@@ -2678,6 +2678,10 @@ def scan_dev(dev):
     """
     d = Device(serial="test", check_device=False)
     d.sh = dev.sh
+    # deploy() shells out to real adb and raises when the push fails, so a serial that
+    # is not a phone would fail every tid_scan test at the push. `true` accepts any
+    # argv and exits 0: the push "lands" and the call under test is unaffected.
+    d._adb = ["true"]
     return d
 
 
