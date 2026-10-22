@@ -45,10 +45,47 @@ from draw_paths import (BALL_R, SOLID, FELT, RAIL, POCKET, CANVAS_BG, INK, DIM, 
 
 TITLE_H, LEGEND_H, MARGIN = 58, 96, 22
 
+# The same table geometry the simulator uses. A REAL shot has no trajectory file --
+# fire_real writes velocity, releases the gate and reads the rack once at rest -- so a
+# real shot can only be animated if it was recorded. This table is what makes a
+# recorded real shot renderable with the same code as a simulated one.
+TABLE = {"xmin": -127.0, "xmax": 127.0, "ymin": -63.5, "ymax": 63.5,
+         "pockets": [[-127.0, -63.5], [127.0, -63.5], [-127.0, 63.5], [127.0, 63.5],
+                     [0.0, -63.5], [0.0, 63.5]]}
+
 
 def load(path):
+    """The trajectory JSON, or a readsnap16 .bin recording converted to the same shape.
+
+    Two producers, one renderer: sample_traj writes JSON for a SIMULATED shot, and
+    fire_real --record writes a raw readsnap16 stream for a REAL one. Converting the
+    real recording here (via capture_real.parse, the decoder that already exists) means
+    a real shot and a simulated shot are animated by the same code, so the two can be
+    compared frame for frame.
+    """
+    if path.endswith(".bin"):
+        # capture_real.py lives at the repo root, not next to this probe.
+        root = os.path.dirname(HERE)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        import capture_real
+        recs = capture_real.parse(path)
+        if not recs:
+            raise SystemExit("no usable records in %s" % path)
+        t0 = recs[0][0]
+        balls = {}
+        for t_us, row in recs:
+            for b in row:
+                balls.setdefault(b["id"], []).append(
+                    [(t_us - t0) / 1000.0, b["x"], b["y"], b["vx"], b["vy"], b["state"]])
+        return {"table": TABLE, "source": "real (readsnap16)",
+                "balls": [{"id": i, "type": None, "samples": s}
+                          for i, s in sorted(balls.items())]}
     with open(path) as f:
-        return json.load(f)
+        d = json.load(f)
+    if "table" not in d:
+        d["table"] = TABLE
+    return d
 
 
 def track(ball):

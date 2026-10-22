@@ -21,6 +21,7 @@
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,6 +33,18 @@
 #define NBALL 16
 #define BALLSZ 0x180
 #define RECSZ (48 * NBALL)
+
+/* SIGTERM is the NORMAL exit: the host stops the recorder as soon as the table is
+ * still, which is usually before <secs> elapses.  With the default disposition the
+ * process dies inside the loop and the buffered tail is never written -- so the
+ * caller pulls a recording that stops early and reads the truncation as "the shot
+ * ended there".  The same bug was fixed in readsnap.c; this is the 16-address twin. */
+static volatile sig_atomic_t g_stop = 0;
+
+static void on_term(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
 
 static uint64_t now_us(void) {
     struct timespec ts;
@@ -67,12 +80,20 @@ int main(int argc, char **argv) {
     unsigned char *packed = malloc(RECSZ);
     if (!ball || !packed) { fprintf(stderr, "readsnap16: oom\n"); return 1; }
 
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_term;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;              /* no SA_RESTART: the usleep must wake up */
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
     uint64_t t0 = now_us();
     uint64_t deadline = t0 + (uint64_t)(secs * 1000000.0);
     long long samples = 0;
     int died = 0;
 
-    while (now_us() < deadline) {
+    while (!g_stop && now_us() < deadline) {
         uint64_t t = now_us();
         int ok = 1;
         for (int i = 0; i < NBALL; i++) {
@@ -108,8 +129,11 @@ int main(int argc, char **argv) {
     close(fd);
 
     uint64_t t1 = now_us();
-    fprintf(stderr, "readsnap16: %lld samples in %.3f s (%.0f Hz), %llu bytes\n",
+    if (t1 <= t0) t1 = t0 + 1;    /* a sub-microsecond run must not divide by zero */
+    fprintf(stderr, "readsnap16: %lld samples in %.3f s (%.0f Hz), %llu bytes%s\n",
             samples, (double)(t1 - t0) / 1e6,
-            samples / ((double)(t1 - t0) / 1e6), (unsigned long long)samples * (RECSZ + 12));
+            samples / ((double)(t1 - t0) / 1e6),
+            (unsigned long long)samples * (RECSZ + 12),
+            g_stop ? " [stopped by signal]" : "");
     return died ? 2 : 0;
 }

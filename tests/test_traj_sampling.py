@@ -184,3 +184,44 @@ def test_cross_check_aligns_two_streams_on_one_clock():
     assert r["same_instant_max_dev"] < 2.0, (
         "same-instant should agree once both streams share a clock; got %.2f"
         % r["same_instant_max_dev"])
+
+
+def test_a_real_recording_animates_through_the_same_loader(tmp_path):
+    """fire_real --record writes a readsnap16 stream; animate_traj must draw it.
+
+    The loader lives in probes/ while capture_real.py lives at the repo root, so the
+    import only works if the loader adds the root to sys.path itself. It did not, and
+    every real recording raised ModuleNotFoundError -- which is a "no animation" that
+    looks like a missing feature rather than a one-line path bug.
+    """
+    sys.path.insert(0, os.path.join(ROOT, "probes"))
+    import animate_traj as AT
+
+    # readsnap16's COMPACT record (48 bytes/ball), not the 0x180 struct block.
+    def snap16(t_us):
+        payload = b"".join(struct.pack("<ddddd", 0.0, 0.0, 10.0, 0.0, 0.0)
+                           + struct.pack("<ii", 1, i) for i in range(16))
+        return struct.pack("<QI", t_us, len(payload)) + payload
+
+    recs = b"".join(snap16(1000 * k) for k in range(1, 4))
+    path = tmp_path / "real.bin"
+    path.write_bytes(recs)
+
+    # Reproduce the real condition: capture_real is NOT importable on the bare path.
+    # Otherwise this test passes with the loader's sys.path fix deleted, because the
+    # test file itself put the repo root on sys.path at import time.
+    saved_modules = sys.modules.pop("capture_real", None)
+    saved_path = list(sys.path)
+    sys.path[:] = [p for p in sys.path if os.path.abspath(p or ".") != ROOT]
+    try:
+        traj = AT.load(str(path))
+    finally:
+        sys.path[:] = saved_path
+        if saved_modules is not None:
+            sys.modules["capture_real"] = saved_modules
+
+    assert traj["source"].startswith("real"), traj["source"]
+    assert len(traj["balls"]) == 16, "every ball in the recording should be animatable"
+    assert traj["balls"][0]["samples"][0][0] == 0.0, "first sample is t=0, not raw us"
+    trk = AT.track(traj["balls"][0])
+    assert [r[0] for r in trk] == [0.0, 1.0, 2.0], "ms of the recording clock"

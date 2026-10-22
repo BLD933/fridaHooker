@@ -15,6 +15,7 @@ that is actually open.
 import argparse
 import os
 import struct
+import subprocess
 import sys
 import time
 
@@ -42,6 +43,10 @@ def main():
     ap.add_argument("--settle", type=float, default=14.0,
                     help="max seconds to wait for rest (returns as soon as all "
                          "balls are still)")
+    ap.add_argument("--record", action="store_true",
+                    help="record the shot with readsnap16 so animate_traj.py can draw it")
+    ap.add_argument("--traj-out", default="/tmp/real_shot.bin",
+                    help="with --record, where the device recording is pulled to")
     args = ap.parse_args()
 
     pid = int(P.sh("pidof %s" % P.PKG).split()[0])
@@ -133,6 +138,30 @@ def main():
 
     release()
     print("released")
+
+    # RECORD THE REAL SHOT so it can be animated. Without this a real shot leaves no
+    # trajectory at all -- the loop above only samples until the table is still, then
+    # reads the final rack -- so animate_traj.py had nothing to draw for the shots that
+    # actually happened. readsnap is a separate process on the device and does not
+    # touch the gate, so it is safe to run alongside the settle loop.
+    #
+    # 12 ms is ~83 Hz for 16 scattered structs: enough to see the sequence without
+    # pulling a 60 MB file back over adb for every shot.
+    snap_file = "/data/local/tmp/fire_%d.bin" % pid
+    snap_err = "/data/local/tmp/fire_%d.log" % pid
+    snapshot = None
+    if args.record:
+        if P.sh("ls /data/local/tmp/readsnap16 2>/dev/null").strip():
+            # readsnap16 takes 16 addresses: pid, out, secs, interval_us, then addrs.
+            addr_args = " ".join("%x" % p for p in ptrs)
+            P.root("pkill -9 -f readsnap16; %s %d %s %.1f %d %s >/dev/null 2>%s & "
+                   "sleep 0.3; pidof readsnap16"
+                   % ("/data/local/tmp/readsnap16", pid, snap_file,
+                      args.settle + 2.0, 12000, addr_args, snap_err))
+            snapshot = snap_file
+        else:
+            print("readsnap16 is not on the device -- not recording "
+                  "(make readsnap16, or device.deploy(\"readsnap16\"))")
     # Wait for the table to be STILL, not for a fixed clock.  A break settles in
     # ~2 s and the old fixed 12-14 s sleep was the single largest cost in a shot;
     # a shot that has not settled by --settle is reported, not silently truncated.
@@ -155,6 +184,28 @@ def main():
             break
     print("settled after %.1f s%s" % (time.time() - t0,
                                      "" if settled else " (NOT at rest -- reading anyway)"))
+
+    if snapshot:
+        # SIGTERM flushes readsnap16's stdio buffer; SIGKILL would drop the tail.
+        P.sh("pkill -f readsnap16")
+        time.sleep(0.4)
+        local = args.traj_out
+        try:
+            # This script has no Device (it talks to predict_shot only), so the pull
+            # goes through the adb argv predict_shot itself resolved -- the same serial
+            # every other call here uses.
+            r = subprocess.run(P._adb() + ["pull", snapshot, local],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError((r.stderr or r.stdout).strip()[:200])
+            print("recorded the shot -> %s" % local)
+        except Exception as e:
+            print("could not pull the recording: %s" % e)
+        try:
+            print("device says: %s" % P.sh("cat %s" % snap_err).strip())
+        except Exception:
+            pass
+        P.sh("rm -f %s %s" % (snapshot, snap_err))
 
     print("\nafter the break:")
     for p in ptrs:

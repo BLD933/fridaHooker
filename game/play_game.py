@@ -114,6 +114,11 @@ def fire(vx, vy, settle=10.0):
                         "--settle", str(settle)],
                        capture_output=True, text=True, timeout=400)
     txt = r.stdout + r.stderr
+    # NOTE: "after the break" is printed even when the settle loop timed out, so this
+    # return value does NOT mean "at rest" -- only that the rack was read after the
+    # shot. The caller's message said "no readback" for the whole of a round where the
+    # shot had in fact fired and potted (ball 6, round 1 of run 2); that was this flag
+    # reading as "nothing happened" when it means "the script did not get this far".
     after = {}
     for line in txt.splitlines():
         m = re.match(r"\s+ball\s+(\d+)\s+\(\s*(-?[\d.]+),\s*(-?[\d.]+)\)\s+state (\d)",
