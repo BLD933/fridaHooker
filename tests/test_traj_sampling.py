@@ -1,0 +1,143 @@
+"""The sampler's own accounting: does a record stream decode, and does a rate line parse.
+
+Both are pure, so a byte-layout mistake is caught here instead of being reported as
+physics. That is the failure this file exists to prevent: `parse_readsnap` returning []
+for a stream it did not understand reads downstream as "nothing moved", which is a
+perfectly plausible shot result.
+"""
+import os
+import struct
+import sys
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+import sample_traj as ST   # noqa: E402
+
+
+def _ball(x, y, vx, vy, state=1, ident=0):
+    """One 0x180-byte ball struct with the fields parse_ball reads."""
+    blob = bytearray(ST.BALL)
+    struct.pack_into("<d", blob, 0x10, 136.0)      # halfwidth: the self-validator
+    struct.pack_into("<dd", blob, 0x20, x, y)
+    struct.pack_into("<dd", blob, 0x30, vx, vy)
+    struct.pack_into("<i", blob, 0xA4, state)
+    struct.pack_into("<i", blob, 0xA8, ident)
+    return bytes(blob)
+
+
+def _block(balls):
+    return b"".join(balls)
+
+
+def _record(t_us, block):
+    return struct.pack("<QI", t_us, len(block)) + block
+
+
+def test_a_record_stream_decodes_to_sixteen_balls_and_keeps_its_clock(tmp_path):
+    balls = [_ball(float(i), 2.0 * i, 10.0, -5.0, ident=i) for i in range(16)]
+    block = _block(balls)
+    path = tmp_path / "traj.bin"
+    path.write_bytes(_record(1_000, block) + _record(2_000, block))
+
+    got = ST.parse_readsnap(str(path))
+
+    assert len(got) == 2, "both records should survive"
+    t_us, parsed = got[0]
+    assert t_us == 1_000
+    assert len(parsed) == 16
+    # The decoder must agree with parse_ball field for field, not just in length.
+    assert parsed[3]["id"] == 3
+    assert parsed[3]["x"] == 3.0
+    assert parsed[3]["vy"] == -5.0
+    assert parsed[3]["state"] == 1
+
+
+def test_a_torn_tail_ends_the_stream_instead_of_inventing_a_record(tmp_path):
+    balls = [_ball(0.0, 0.0, 1.0, 0.0, ident=i) for i in range(16)]
+    block = _block(balls)
+    good = _record(500, block)
+    # a header claiming more bytes than the file has
+    torn = struct.pack("<QI", 900, len(block))
+    path = tmp_path / "torn.bin"
+    path.write_bytes(good + torn)
+
+    got = ST.parse_readsnap(str(path))
+
+    assert len(got) == 1, "the short tail is not a usable sample"
+    assert got[0][0] == 500
+
+
+def test_a_block_that_is_not_a_rack_is_rejected_not_reported_as_a_ball(tmp_path):
+    """A block read from the wrong address must not reach the caller as a trajectory.
+
+    `sane` is the guard here -- finite fields and a plausible table position. A block
+    read at an offset lands a ball 500 units off the table, which is what this feeds.
+    (Halfwidth 136.0 is the stronger validator, but it is checked where the ARRAY is
+    validated, not per record: see sample_traj.py:555.)
+    """
+    balls = [_ball(0.0, 0.0, 0.0, 0.0, ident=i) for i in range(16)]
+    balls[7] = _ball(500.0, 0.0, 0.0, 0.0, ident=7)     # off the table, |x| > 200
+    path = tmp_path / "garbage.bin"
+    path.write_bytes(_record(1, _block(balls)))
+
+    assert ST.parse_readsnap(str(path)) == []
+
+
+def test_a_non_finite_field_is_rejected(tmp_path):
+    balls = [_ball(0.0, 0.0, 0.0, 0.0, ident=i) for i in range(16)]
+    blob = bytearray(balls[3])
+    struct.pack_into("<d", blob, 0x20, float("nan"))
+    balls[3] = bytes(blob)
+    path = tmp_path / "nan.bin"
+    path.write_bytes(_record(1, _block(balls)))
+
+    assert ST.parse_readsnap(str(path)) == []
+
+
+@pytest.mark.parametrize("msg,expect", [
+    ("readsnap: 12345 samples in 1.140 s (10829 Hz), 24691234 bytes",
+     (12345, 1.14, 10829.0)),
+    ("readsnap: 5 samples in 2.000 s (2 Hz), 1544 bytes", (5, 2.0, 2.0)),
+])
+def test_the_achieved_rate_line_is_parsed(msg, expect):
+    assert ST.parse_rate(msg) == expect
+
+
+def test_a_run_with_no_rate_line_reports_none_rather_than_a_number():
+    """readsnap killed before it printed says nothing; that is not '0 Hz achieved'."""
+    assert ST.parse_rate("") is None
+    assert ST.parse_rate("readsnap: out of memory") is None
+    assert ST.parse_rate(None) is None
+
+
+# --------------------------------------------------------------------- ask_traj
+# ask_traj lives in ask/ and imports nothing device-side at module level.
+
+sys.path.insert(0, os.path.join(ROOT, "ask"))
+import ask_traj as AT   # noqa: E402
+
+
+def test_a_ball_that_never_moved_has_no_direction(tmp_path):
+    """THE BUG THIS PINS. A clone keeps whatever velocity was written into it even when
+    the engine never stepped it, so a velocity-based reading reported "direction 90.0,
+    speed 250.0" for a ball that stayed exactly where it was. The tell was travelled
+    0.0 alongside a confident direction."""
+    still = [[0.0, -63.5, 0.0, 0.0, 250.0, 1],       # velocity present, position fixed
+             [10.0, -63.5, 0.0, 0.0, 250.0, 1],
+             [20.0, -63.5, 0.0, 0.0, 250.0, 1]]
+    assert AT.direction(still) is None
+
+
+def test_a_ball_that_moved_reports_the_velocity_at_that_moment():
+    moving = [[0.0, -63.5, 0.0, 0.0, 250.0, 1],
+              [1.0, -63.5, 2.5, 0.0, 250.0, 1],      # position changed
+              [2.0, -63.5, 5.0, 0.0, 250.0, 1]]
+    got = AT.direction(moving)
+    assert got is not None
+    deg, speed, idx = got
+    assert abs(deg - 90.0) < 1e-6
+    assert speed == 250.0
+    assert idx == 1

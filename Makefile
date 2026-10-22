@@ -180,6 +180,24 @@ rdsample_arm64: rdsample.c
 rdsample: rdsample_arm64
 	cp $(BIN)/$< /data/local/tmp/rdsample 2>/dev/null || echo "[!] $@ not pushed: this host has no /data/local/tmp (fine unless you build on the device)" >&2
 
+# The trajectory samplers. These were the worst case of the rule above: NOT built, NOT
+# in build_verify, and the one driver that needs readsnap (sample_traj.py) does not push
+# it -- it checks for it and silently falls back to a ~2.5 Hz adb poll when it is absent.
+# The run then writes a file that looks exactly like a trajectory. At 2.5 Hz a 2 s shot
+# is five points; readsnap gives ~10.9 kHz. The instrument was missing and the output
+# said nothing about it.
+readsnap_arm64: readsnap.c
+	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
+readsnap: readsnap_arm64
+	cp $(BIN)/$< /data/local/tmp/readsnap 2>/dev/null || echo "[!] $@ not pushed: this host has no /data/local/tmp (fine unless you build on the device)" >&2
+
+# readsnap16 takes 16 scattered addresses (argc 21) instead of one contiguous block;
+# capture_real.py drives it. Same reasoning, same omission.
+readsnap16_arm64: readsnap16.c
+	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
+readsnap16: readsnap16_arm64
+	cp $(BIN)/$< /data/local/tmp/readsnap16 2>/dev/null || echo "[!] $@ not pushed: this host has no /data/local/tmp (fine unless you build on the device)" >&2
+
 # The thread scanner: one breakpoint per thread, counted in the kernel. Same reasoning
 # as rdwatch above -- these drift if they are not in the build.
 tidscan_arm64: tidscan.c

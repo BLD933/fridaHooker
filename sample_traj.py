@@ -370,6 +370,20 @@ def cross_check(fast, slow, ball_idx):
         out[bi]["same_instant_median_dev"] = devs[len(devs) // 2] if devs else 0.0
     return out
 
+def parse_rate(msg):
+    """The (samples, seconds, hz) readsnap reports on stderr, or None.
+
+    readsnap prints `readsnap: <n> samples in <s> s (<hz> Hz), <bytes>` when it exits
+    cleanly. That line is the instrument's own account of what it achieved, and it was
+    being logged and thrown away -- the trajectory file then carried no sample count and
+    no rate, so a 2.5 Hz adb-poll run was byte-for-byte indistinguishable from a
+    10.9 kHz one.
+    """
+    m = re.search(r"(\d+) samples in ([\d.]+) s \(([\d.]+) Hz\)", msg or "")
+    if not m:
+        return None
+    return int(m.group(1)), float(m.group(2)), float(m.group(3))
+
 def build_rows(samples):
     """[(t_ms, balls)] -> per-ball rows, thinned by movement: a row is kept when the
     ball moved more than MOVE_EPS or its state changed; the first and last row of
@@ -680,8 +694,15 @@ def run(args):
     vel = ((args.power, 0.0) if args.vx is None and args.vy is None
            else (args.vx or 0.0, args.vy or 0.0))
     put(copies[cue_i] + P.BALL_VEL, "<dd", vel[0], vel[1])
-    log("  shooter (%9.3f, %9.3f)   velocity (%.3f, %.3f)"
-        % (args.shooter[0], args.shooter[1], vel[0], vel[1]))
+    # SPIN, in the same frozen window as the velocity and for the same reason: outside
+    # it the engine reasserts the field before the next integrate. Two components only;
+    # +0x58 is dead on this build (see memory: +0x48 bends the path, +0x50 changes the
+    # distance, +0x58 is dead).
+    if args.spin != (0.0, 0.0):
+        put(copies[cue_i] + P.BALL_SPIN, "<dd", args.spin[0], args.spin[1])
+    log("  shooter (%9.3f, %9.3f)   velocity (%.3f, %.3f)   spin (%.3f, %.3f)"
+        % (args.shooter[0], args.shooter[1], vel[0], vel[1],
+           args.spin[0], args.spin[1]))
     check, _ = fresh_read(pid, dev, copies[cue_i], BALL)
     if check is None:
         raise SystemExit("the clone block is unreadable")
@@ -690,6 +711,16 @@ def run(args):
         % (cb["x"], cb["y"], cb["vx"], cb["vy"], cb["state"]))
     if abs(cb["vx"] - vel[0]) > 1e-6 or abs(cb["vy"] - vel[1]) > 1e-6:
         raise SystemExit("the velocity write did not land -- refusing to fire")
+    # SAME GUARD FOR SPIN. A spin write that did not land produces a path that is a
+    # perfectly good shot and answers a different question, so it is refused here rather
+    # than reported as a spin result.
+    if args.spin != (0.0, 0.0):
+        sx, sy = struct.unpack_from("<2d", check, P.BALL_SPIN)
+        if abs(sx - args.spin[0]) > 1e-6 or abs(sy - args.spin[1]) > 1e-6:
+            raise SystemExit(
+                "the spin write did not land (wrote %s, read back (%.6f, %.6f)) -- "
+                "refusing to fire: the path would be a shot with no spin on it, "
+                "reported as a spin result" % (args.spin, sx, sy))
 
     # ---- the fast sampler starts AFTER the shot is written but BEFORE the release,
     #      so the first samples are the pre-shot rack ----
@@ -713,6 +744,7 @@ def run(args):
         log("  raising the device-side interval to %d us to keep the file under %d MB"
             % (interval, args.max_mb))
     fast_mode = False
+    rate = None          # readsnap's own (samples, secs, hz), when it reported one
     if P.sh("ls %s 2>/dev/null" % READSNAP).strip():
         log("  starting readsnap: %.1f s at %d us (about %.0f MB on the device)"
             % (readsnap_secs, interval, readsnap_secs * 1e6 / interval * (BLOCK + 12) / 1e6))
@@ -722,7 +754,14 @@ def run(args):
         else:
             log("  readsnap did not start -- falling back to the adb poll")
     else:
-        log("  %s is not on the device -- falling back to the adb poll" % READSNAP)
+        # NOT a quiet fallback. The adb poll is ~2.5 Hz; at that rate a 2 s shot is a
+        # handful of points and a "path" drawn from it is a straight line between two
+        # reads, not a trajectory. The run continues (the pot decision is still readable
+        # off the final state) but the output says which sampler produced it, and this
+        # banner says the instrument is missing rather than the shot being smooth.
+        log("  *** %s is NOT on the device ***" % READSNAP)
+        log("  *** falling back to the adb poll at ~2.5 Hz. This is a POT DECISION, not")
+        log("  *** a trajectory. Install it with: make readsnap (or device.deploy(\"readsnap\"))")
     # without the fast sampler the slow one IS the trajectory, so it has to be fast
     # The host loop only decides WHEN TO STOP; the trajectory itself comes from
     # readsnap at 720 Hz.  So it can poll slowly -- at 0.4 s it was costing up to
@@ -739,6 +778,7 @@ def run(args):
                               "16 reads of 0x180 (the block read did not come back clean)"))
     slow, fast, died = [], [], False
     t_release = time.time()
+    fired = False                # did the cue clone actually LEAVE its start position?
     try:
         if not release():
             raise SystemExit("release failed -- the gate byte never came back as 1")
@@ -772,6 +812,10 @@ def run(args):
                     balls.append(b2)
             if balls is not None:
                 slow.append((clock if clock is not None else 0.0, balls))
+                c0 = balls[cue_i]
+                if math.hypot(c0["x"] - start[cue_i][0],
+                              c0["y"] - start[cue_i][1]) > 0.5:
+                    fired = True
                 if at_rest(balls):
                     rest_streak += 1
                 else:
@@ -812,6 +856,10 @@ def run(args):
                 msg = open(os.path.join(_scratch, "readsnap.log")).read().strip()
                 if msg:
                     log("  device says: %s" % msg)
+                    rate = parse_rate(msg)
+                    if rate:
+                        log("  achieved %.1f Hz (%d samples over %.2f s)"
+                            % (rate[2], rate[0], rate[1]))
             except OSError:
                 pass
     finally:
@@ -843,14 +891,16 @@ def run(args):
 
     moved, first_move, last_move = [], None, None
     for i in range(N):
-        seen = None
+        # The same test the cue check above uses: POSITION, not velocity. A clone whose
+        # velocity field was written but never integrated is not a ball that moved.
+        if any(math.hypot(r[1] - start[i][0], r[2] - start[i][1]) > 0.5
+               for r in rows[i]):
+            moved.append(i)
         for r in rows[i]:
-            if seen is None and math.hypot(r[1] - start[i][0],
-                                           r[2] - start[i][1]) > 0.5:
-                seen = r[0]
-                moved.append(i)
-                first_move = r[0] if first_move is None else min(first_move, r[0])
-            last_move = r[0] if last_move is None else max(last_move, r[0])
+            if first_move is None or r[0] < first_move:
+                first_move = r[0]
+            if last_move is None or r[0] > last_move:
+                last_move = r[0]
     duration_ms = 0.0 if first_move is None else max(0.0, last_move - first_move)
 
     balls_out = []
@@ -873,7 +923,31 @@ def run(args):
     out = {"pid": pid, "array": hex(array),
            "table": {"xmin": -HL, "xmax": HL, "ymin": -HW, "ymax": HW,
                      "pockets": [list(p) for p in POCKETS]},
+           # WHAT PRODUCED THIS. It was absent, so a 2.5 Hz adb-poll file and a 10.9 kHz
+           # readsnap file were indistinguishable once written -- and every downstream
+           # reader (ask_traj, draw_paths, compare_runs) drew them the same way.
+           "source": "readsnap" if fast else "adb-poll",
+           "samples": len(samples),
+           "sample_hz": round(rate[2], 1) if rate else None,
+           "shot": {"vx": vel[0], "vy": vel[1],
+                    "spin": [args.spin[0], args.spin[1]],
+                    "shooter": [args.shooter[0], args.shooter[1]]},
            "duration_ms": round(duration_ms, 1), "balls": balls_out}
+    if not fast:
+        out["warning"] = (
+            "sampled by the adb poll, not readsnap: read this as a pot decision, not a "
+            "trajectory. readsnap is not installed on the device.")
+    # THE SHOT DID NOT HAPPEN. The gate can read 1 while the engine never integrates the
+    # clones -- measured here at roughly one run in three under memory pressure. The
+    # samples then hold the velocity that was written and a position that never left the
+    # start, which is a perfect-looking echo of the requested shot. Exit non-zero and say
+    # so: the caller's retry is cheap, a fabricated path is not.
+    if not fired and not died:
+        out["warning"] = ((out.get("warning") + " ") if out.get("warning") else "") + (
+            "THE CUE NEVER LEFT ITS START POSITION. The engine did not step the clones, "
+            "so this file records no shot -- every ball is at its start, and any "
+            "velocity in the samples is the one that was written, not one the engine "
+            "integrated. Re-run.")
     with open(args.out, "w") as f:
         json.dump(out, f, indent=1)
     log("  wrote %s" % args.out)
@@ -901,13 +975,23 @@ def run(args):
     log("\nballs that moved: %d/16  duration: %dms  target potted: %s"
         "  real balls moved: %d/16"
         % (len(moved), int(duration_ms), "yes" if target_potted else "no", moved_real))
-    log("sample source: %s   read mode: %s" % (source, mode))
+    log("sample source: %s   read mode: %s   samples: %d%s"
+        % (source, mode, len(samples),
+           "   achieved: %.1f Hz" % rate[2] if rate else ""))
+    if not fast:
+        log("*** NOT A TRAJECTORY: the adb poll was the only sampler (readsnap absent). "
+            "The %d points in this file are a pot decision, not a path. ***"
+            % len(samples))
     if moved_real:
         log("*** %d REAL BALLS MOVED (worst %.3f units) -- the clones were supposed "
             "to contain this ***" % (moved_real, worst_real))
     if died:
         log("GAME DIED")
         return 3
+    if not fired:
+        log("*** NO SHOT: the cue never left its start position -- the engine did not "
+            "step the clones. This run produced no trajectory; re-run. ***")
+        return 4
     return 0
 
 def main():
@@ -920,6 +1004,9 @@ def main():
                     help="shot velocity x (overrides --power)")
     ap.add_argument("--vy", type=float, default=None,
                     help="shot velocity y (overrides --power)")
+    ap.add_argument("--spin", type=two_floats, default=(0.0, 0.0),
+                    help="cue spin SX,SY written at ball+0x48 (default 0,0). Only two "
+                         "components: +0x58 is dead on this build")
     ap.add_argument("--quick", action="store_true",
                     help="coarse sampling (20 ms) for a yes/no pot decision; "
                          "the default is fine enough to draw")

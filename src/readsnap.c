@@ -22,12 +22,26 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+
+/* The host stops this program at rest rather than waiting out its duration
+ * (sample_traj.py stop_readsnap), so SIGTERM is the NORMAL exit, not an error.
+ * Without a handler the default action kills the process outright: the summary line
+ * on stderr is never written, and the caller has no account of how many samples it
+ * actually got. That reads downstream as "the rate was not reported", which is
+ * indistinguishable from a sampler that produced nothing.
+ *
+ * So SIGTERM sets a flag and the loop ends normally, which flushes the file and
+ * prints the summary. */
+static volatile sig_atomic_t g_stop = 0;
+
+static void on_term(int sig) { (void)sig; g_stop = 1; }
 
 static uint64_t now_us(void) {
     struct timespec ts;
@@ -55,6 +69,17 @@ int main(int argc, char **argv) {
 
     char path[64];
     snprintf(path, sizeof path, "/proc/%s/mem", pid_s);
+
+    /* Installed before the first read: a SIGTERM that arrives during setup must not
+     * leave the file open and the summary unwritten. */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_term;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;              /* no SA_RESTART: the usleep must wake up */
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
     int fd = open(path, O_RDONLY);
     if (fd < 0) { perror("open /proc/PID/mem"); return 1; }
 
@@ -71,7 +96,7 @@ int main(int argc, char **argv) {
     long long samples = 0;
     int died = 0;
 
-    while (now_us() < deadline) {
+    while (!g_stop && now_us() < deadline) {
         uint64_t t = now_us();
         ssize_t n = pread(fd, buf, len, (off_t)addr);
         if (n <= 0) {
@@ -96,8 +121,10 @@ int main(int argc, char **argv) {
     close(fd);
 
     uint64_t t1 = now_us();
-    fprintf(stderr, "readsnap: %lld samples in %.3f s (%.0f Hz), %llu bytes\n",
+    if (t1 <= t0) t1 = t0 + 1;    /* a sub-microsecond run must not divide by zero */
+    fprintf(stderr, "readsnap: %lld samples in %.3f s (%.0f Hz), %llu bytes%s\n",
             samples, (double)(t1 - t0) / 1e6,
-            samples / ((double)(t1 - t0) / 1e6), (unsigned long long)samples * (len + 12));
+            samples / ((double)(t1 - t0) / 1e6), (unsigned long long)samples * (len + 12),
+            g_stop ? " [stopped by signal]" : "");
     return died ? 2 : 0;
 }

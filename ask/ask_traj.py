@@ -41,6 +41,14 @@ sys.path.insert(0, HERE)
 
 REST_V = 0.5          # |v| at or under this is at rest, in engine units
 POCKET_STATE = 4
+BALL_R = 3.80048      # the engine's radius (docs/LIVE-PHYSICS.md:116)
+HL, HW = 127.0, 63.5
+POCKETS = [(-HL, -HW), (HL, -HW), (-HL, HW), (HL, HW), (0.0, -HW), (0.0, HW)]
+# A potted ball is not obliged to be exactly at a pocket MOUTH when its state flips: the
+# engine carries it down the pocket line afterwards. So this is a sanity bound, not a
+# coincidence test. Three ball diameters is generous against the documented travel and
+# still catches a state-4 that has nothing to do with a pocket.
+POCKET_SANE = 3 * 2 * BALL_R
 
 
 def log(m):
@@ -52,11 +60,23 @@ def direction(samples):
 
     The samples are [t_ms, x, y, vx, vy, state].  The FIRST moving sample is the
     launch direction; later ones have already been bent by collisions.
+
+    MOTION IS POSITION, NOT VELOCITY. This used to return the first sample whose
+    VELOCITY was above rest -- and the velocity field still holds whatever was written
+    into the clone, even when the engine never stepped it. A run that did not fire then
+    reported "direction 90.0, speed 250.0, travelled 0.0": the requested shot echoed
+    back as if it were an answer. Requiring the position to have actually changed makes
+    a ball the engine never moved report "still".
     """
     for i, s in enumerate(samples):
         t, x, y, vx, vy, st = s
         sp = math.hypot(vx, vy)
-        if sp > REST_V:
+        if sp <= REST_V:
+            continue
+        if i == 0:
+            continue                     # no earlier sample to have moved from
+        p = samples[i - 1]
+        if math.hypot(x - p[1], y - p[2]) > 1e-9:
             return math.degrees(math.atan2(vy, vx)), sp, i
     return None
 
@@ -111,27 +131,69 @@ def report(traj):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--vx", type=float, default=600.0)
-    ap.add_argument("--vy", type=float, default=0.0)
+    ap.add_argument("--vx", type=float, default=None,
+                    help="shot velocity x (overrides --aim)")
+    ap.add_argument("--vy", type=float, default=None,
+                    help="shot velocity y (overrides --aim)")
+    ap.add_argument("--aim", type=float, default=None,
+                    help="shot direction in DEGREES. Aim IS the velocity's direction "
+                         "(atan2(vy,vx), exact to 0.00 deg), so this sets vx,vy from "
+                         "--power. Mutually exclusive with --vx/--vy.")
+    ap.add_argument("--power", type=float, default=600.0,
+                    help="shot speed when --aim is given (default 600)")
+    ap.add_argument("--spin", default="0,0",
+                    help="cue spin SX,SY written at ball+0x48 (default 0,0)")
     ap.add_argument("--shooter", default="-63.5,0")
     ap.add_argument("--target", type=int, default=None)
     ap.add_argument("--timeout", type=float, default=8.0)
+    ap.add_argument("--fine", action="store_true",
+                    help="keep the full sampling rate. WITHOUT this the run is a pot "
+                         "decision: --quick coarsens sampling to 20 ms, which is right "
+                         "for a yes/no and wrong for a path (a 2 s shot becomes ~100 "
+                         "points on a 0x1800-byte block read). Use --fine to draw.")
     ap.add_argument("--json", default="/tmp/ask_traj.json")
     ap.add_argument("--raw", default="/tmp/ask_traj_raw.json",
                     help="where sample_traj writes its raw trajectory")
     args = ap.parse_args()
 
+    if args.aim is not None and (args.vx is not None or args.vy is not None):
+        ap.error("--aim and --vx/--vy ask the same question two ways; pick one")
+    if args.aim is not None:
+        vx = args.power * math.cos(math.radians(args.aim))
+        vy = args.power * math.sin(math.radians(args.aim))
+    else:
+        vx = 600.0 if args.vx is None else args.vx
+        vy = 0.0 if args.vy is None else args.vy
+    try:
+        sx, sy = [float(p) for p in args.spin.replace(",", " ").split()]
+    except ValueError:
+        ap.error("--spin wants two numbers, e.g. --spin 40,-15")
+
     cmd = [sys.executable, os.path.join(HERE, "sample_traj.py"),
            "--shooter", args.shooter,
-           "--quick", "--timeout", str(args.timeout),
-           "--vx", "%.4f" % args.vx, "--vy", "%.4f" % args.vy,
+           "--timeout", str(args.timeout),
+           "--vx", "%.4f" % vx, "--vy", "%.4f" % vy,
            "--out", args.raw]
+    if (sx, sy) != (0.0, 0.0):
+        cmd += ["--spin", "%.4f,%.4f" % (sx, sy)]
+    # --quick is a POT DECISION, not a trajectory. This used to be unconditional, so
+    # every report drawn from ask_traj came from 20 ms sampling and said nothing about
+    # it. The fine path is opt-in.
+    if not args.fine:
+        cmd += ["--quick"]
     if args.target is not None:
         cmd += ["--target", str(args.target)]
-    log("running one simulation: v=(%.2f, %.2f) from %s"
-        % (args.vx, args.vy, args.shooter))
+    log("running one simulation: v=(%.2f, %.2f)%s from %s"
+        % (vx, vy, "" if (sx, sy) == (0.0, 0.0) else " spin=(%.2f, %.2f)" % (sx, sy),
+           args.shooter))
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     txt = r.stdout + r.stderr
+    if r.returncode == 4:
+        # "NO SHOT" -- the engine did not step the clones. Its JSON is a well-formed file
+        # full of balls that never moved, so it must not be parsed as an answer.
+        log("the run produced NO SHOT (the engine did not step the clones):")
+        log(txt[-900:])
+        return 2
     if r.returncode != 0:
         log("the simulation did not complete:")
         log(txt[-1500:])
@@ -147,7 +209,34 @@ def main():
     moved = [r for r in rows if r.get("direction_deg") is not None]
     potted = [r for r in rows if r.get("status") == "POTTED"]
 
+    # SAY WHICH SAMPLER PRODUCED THIS. A pot decision off the adb poll and a trajectory
+    # off readsnap print identically otherwise, and the difference is a straight line
+    # between two reads versus 10.9 kHz of samples.
+    if traj.get("warning"):
+        log("\n*** %s ***" % traj["warning"])
+    log("\nsampled by: %s   samples: %s   rate: %s"
+        % (traj.get("source", "unknown"), traj.get("samples", "?"),
+           ("%.0f Hz" % traj["sample_hz"]) if traj.get("sample_hz") else "not reported"))
+
     log("\n%d of %d balls moved; %d potted\n" % (len(moved), len(rows), len(potted)))
+
+    # THE POTTED SET NEEDS A SECOND WITNESS. State 4 is the engine's sentinel and the
+    # docs flag that its semantics were never independently validated -- a state that
+    # means something else would read as a pot, and the report would be the only thing
+    # asserting it. So every POTTED claim is checked against the pocket geometry: the
+    # last position before the flip must be near one of the six mouths.
+    suspects = []
+    for r in potted:
+        ex, ey = r["end"]
+        near = min(math.hypot(ex - px, ey - py) for px, py in POCKETS)
+        r["pocket_dist"] = round(near, 2)
+        if near > POCKET_SANE:
+            suspects.append((r["id"], near))
+    if suspects:
+        log("*** %d POTTED claim(s) are nowhere near a pocket: %s"
+            % (len(suspects),
+               ", ".join("id %s at %.1f units" % (i, d) for i, d in suspects)))
+        log("*** state 4 does not mean 'potted' for these -- do not read this as a pot")
     log("  %-4s %-12s %-8s %-10s %-22s %s"
         % ("ball", "direction", "speed", "travelled", "end (x, y)", "status"))
     for r in rows:
@@ -157,7 +246,12 @@ def main():
             % (r["id"], d, sp, r.get("travelled", "?"),
                "(%.1f, %.1f)" % tuple(r.get("end", (0, 0))), r.get("status")))
 
-    json.dump({"shot": {"vx": args.vx, "vy": args.vy, "shooter": args.shooter},
+    shot = {"vx": vx, "vy": vy, "shooter": args.shooter,
+            "aim_deg": args.aim, "power": args.power, "spin": [sx, sy]}
+    json.dump({"shot": shot,
+               "source": traj.get("source"), "samples": traj.get("samples"),
+               "sample_hz": traj.get("sample_hz"),
+               "warning": traj.get("warning"),
                "balls": rows}, open(args.json, "w"), indent=1)
     log("\nwrote %s" % args.json)
 

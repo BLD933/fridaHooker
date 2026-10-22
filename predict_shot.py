@@ -40,6 +40,8 @@ BALL_INSTANCE = 0x18      # uint64, the ball's engine instance (see CRASH-LOCATE
 BALL_POS = 0x20           # double x, double y
 BALL_VEL = 0x30           # double vx, double vy
 BALL_RADIUS = 0x40        # double, reads 3.8005
+BALL_SPIN = 0x48          # double sx, double sy -- two LIVE spin inputs (device-verified:
+                          # +0x48 bends the path, +0x50 changes distance); +0x58 is dead
 BALL_STATE = 0xA4         # int32, 1 = on table, 4 = pocketed
 BALL_ID = 0xA8            # int32 ball number, confirmed by slot i -> id i (0 = white cue)
 BALL_SNAP = 0x180         # bytes snapshotted per ball (the whole struct)

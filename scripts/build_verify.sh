@@ -18,6 +18,8 @@ make arm64_bins >/dev/null 2>&1 || { echo "[!] build failed"; make arm64_bins; e
 # driver that can ship a stale instrument, so the list is checked too.
 PAIRS="
 rdsample:rdsample.c
+readsnap:readsnap.c
+readsnap16:readsnap16.c
 rdwatch:rdwatch.c
 rdwatchd:rdwatchd.c
 rdbt:rdbt.c
