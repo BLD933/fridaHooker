@@ -586,12 +586,20 @@ class Memory:
           7f8d745000-7f8d746000 r-xp 00001000 fd:05 1234 /data/app/.../libengine.so
         The field count is the tell: an anonymous mapping has no `fd:dev inode path`
         tail, so 5 or fewer fields means nothing to compare against.
+
+        FAILS CLOSED. When the maps cannot be read at all this returns True, because
+        "could not determine" is not "safe to write": the guard exists to stop a write
+        to game .text, and letting it through whenever its evidence is missing is the
+        silent-success failure this project has been burned by repeatedly. A caller
+        who really wants the write has force_text=True, which skips this entirely.
         """
         try:
             maps = self.device.sh(f"cat /proc/{p}/maps 2>/dev/null")
         except Exception:
             maps = ""
-        for line in (maps or "").splitlines():
+        if not maps:
+            return True
+        for line in maps.splitlines():
             parts = line.split()
             if not parts:
                 continue
@@ -603,7 +611,9 @@ class Memory:
                 continue
             perms = parts[1] if len(parts) > 1 else ""
             return "x" in perms and len(parts) >= 6
-        return False
+        # The address is in NO mapping at all. That is not a page that can be written
+        # safely either, and it is certainly not "known to be anonymous".
+        return True
 
 
 def parse_aob(aob: str) -> tuple[bytes, bytes]:

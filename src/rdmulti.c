@@ -445,6 +445,7 @@ int main(int argc, char **argv)
 			if (!S[s].armed || S[s].nshown >= nwant) continue;
 
 			head = H(S[s].m, OFF_HEAD);
+			rmb();
 			tail = H(S[s].m, OFF_TAIL);
 			if (head == tail) continue;
 			if (head - tail > S[s].dsize) tail = head - S[s].dsize;  /* wrapped under us */
@@ -500,6 +501,7 @@ int main(int argc, char **argv)
 				p += rs;
 				if (S[s].nshown >= nwant) break;
 			}
+			__atomic_store_n((uint64_t *)(S[s].m + OFF_TAIL), p - S[s].doff, __ATOMIC_RELEASE);
 		}
 		fflush(stdout);
 

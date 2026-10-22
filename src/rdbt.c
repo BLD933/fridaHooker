@@ -916,8 +916,8 @@ int main(int argc, char **argv)
 		                "  n_exit caps how many traps do it; exit_skip picks the frame.\n");
 		return 2;
 	}
-	/* default x0,x1,x19,x29,x30,sp -- sp is bit 31, LR is bit 30 */
-	regs = (argc > 3) ? strtoull(argv[3], NULL, 16) : 0x60003ULL;
+	/* default x0,x1,x19,x29,x30,sp -- sp is bit 31, LR is bit 30, FP is bit 29 */
+	regs = (argc > 3) ? strtoull(argv[3], NULL, 16) : 0xe0080003ULL;
 	if (argc > 4) maxs = atoi(argv[4]);
 	if (argc > 5) nwant = atoi(argv[5]);
 	if (argc > 6) depth = atoi(argv[6]);
@@ -1130,6 +1130,7 @@ int main(int argc, char **argv)
 			p += rs;
 			if (nshown >= nwant) break;
 		}
+		__atomic_store_n((uint64_t *)(m + OFF_TAIL), p - doff, __ATOMIC_RELEASE);
 		fflush(stdout);
 		/* Take the breakpoint out of the thread now that it has said what we
 		 * needed. See the header: leaving it armed traps ~700/s on the render

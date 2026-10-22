@@ -378,11 +378,14 @@ class Call:
         overwrite.
         """
         MUNMAP_OFF = 0xE7100
-        libc = self._libc_base()
-        if libc is None:
-            return False
+        munmap_fn = self._libc_symbol("munmap") if hasattr(self, "_libc_symbol") else None
+        if munmap_fn is None:
+            libc = self._libc_base()
+            if libc is None:
+                return False
+            munmap_fn = libc + MUNMAP_OFF
         try:
-            r = self.call(libc + MUNMAP_OFF, [page, size])
+            r = self.call(munmap_fn, [page, size])
         except CallError:
             return False
         # munmap returns 0 on success. It returns 0 for a range that WAS NOT MAPPED too,
@@ -506,6 +509,26 @@ class Call:
             return None
         return _dynsym_addr(data, name, load)
 
+    def _libc_symbol(self, name: str) -> int | None:
+        """Resolve a libc symbol dynamically; falls back to known offsets on failure."""
+        if not hasattr(self, "_libc_sym_cache"):
+            self._libc_sym_cache = {}
+        if name in self._libc_sym_cache:
+            return self._libc_sym_cache[name]
+        try:
+            addr = self._symbol_in("libc.so", name)
+            if addr is not None:
+                self._libc_sym_cache[name] = addr
+                return addr
+        except Exception:
+            pass
+        libc = self._libc_base()
+        if libc is not None:
+            fallbacks = {"mmap": 0xE7720, "munmap": 0xE7100}
+            if name in fallbacks:
+                return libc + fallbacks[name]
+        return None
+
     def _map_rwx(self, size):
         """An executable page in the target, or None.
 
@@ -515,11 +538,14 @@ class Call:
         an otherwise deterministic sequence.
         """
         MMAP_OFF = 0xE7720
-        libc = self._libc_base()
-        if libc is None:
-            return None
+        mmap_fn = self._libc_symbol("mmap") if hasattr(self, "_libc_symbol") else None
+        if mmap_fn is None:
+            libc = self._libc_base()
+            if libc is None:
+                return None
+            mmap_fn = libc + MMAP_OFF
         for _ in range(6):
-            r = self.call(libc + MMAP_OFF, [0, size, 7, 0x22, 0xFFFFFFFFFFFFFFFF, 0])
+            r = self.call(mmap_fn, [0, size, 7, 0x22, 0xFFFFFFFFFFFFFFFF, 0])
             if r < (1 << 63) and r > 0x1000:
                 return r
         return None
@@ -619,8 +645,10 @@ class Call:
         return self
 
     def __exit__(self, *exc):
-        # Nothing to unwind: pt_call attaches and detaches within one invocation, so a
-        # failure inside it leaves the target running untraced. Saying so here rather than
-        # leaving __exit__ empty, because an empty one reads as "we might be attached" and
-        # the next person adds a detach that detaches somebody else's tracer.
+        # Free any pages allocated or loaded into the target during this session
+        if hasattr(self, "_loaded") and self._loaded:
+            try:
+                self.free()
+            except Exception:
+                pass
         return False

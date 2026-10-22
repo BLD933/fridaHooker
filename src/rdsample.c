@@ -177,7 +177,7 @@ int main(int argc, char **argv)
 {
 	struct attr a;
 	unsigned char *m;
-	uint64_t doff, dsize, dend, head, regs;
+	uint64_t doff, dsize, head, regs;
 	uint64_t nslot;
 	int fd, i, k, maxs = 10, nwant = 200, every = 1, nshown = 0;
 	struct regstat st[MAXREGS];
@@ -228,7 +228,6 @@ int main(int argc, char **argv)
 		        (unsigned long)doff, (unsigned long)dsize);
 		return 1;
 	}
-	dend = doff + dsize;
 
 	memset(vals, 0, sizeof vals);
 	memset(nv, 0, sizeof nv);
@@ -276,13 +275,14 @@ int main(int argc, char **argv)
 			while (cursor < head && nshown < nwant) {
 				unsigned rt, rs;
 				unsigned char *q;
+				uint64_t roff = cursor % dsize;
 
-				p = (unsigned long)(doff + cursor);
-				if (p + 24 + 8 * nslot > dend) break;
+				p = (unsigned long)(doff + roff);
+				if (roff + 24 + 8 * nslot > dsize) break;
 				memcpy(&rt, m + p, 4);
 				memcpy(&rs, m + p + 6, 2);
 				rs &= 0xffff;
-				if (rs < 24 || rs > 4096 || p + rs > dend) break;
+				if (rs < 24 || rs > 4096 || roff + rs > dsize) break;
 			if (rt == REC_LOST) {
 					/* The kernel dropped records and said so. Counted here
 					 * because in the default mode it is the ONLY signal that
@@ -324,6 +324,7 @@ int main(int argc, char **argv)
 				}
 				cursor += rs;
 			}
+			__atomic_store_n((uint64_t *)(m + OFF_TAIL), cursor, __ATOMIC_RELEASE);
 			fflush(stdout);
 		}
 	}

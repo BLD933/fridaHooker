@@ -203,6 +203,10 @@ static void handle_read_mem(int client_fd, const struct hk_hdr *hdr, const uint8
         send_resp(client_fd, hdr->cmd, STATUS_OK, hdr->seq, NULL, 0);
         return;
     }
+    if (req->count > 64 * 1024 * 1024) {
+        send_resp(client_fd, hdr->cmd, STATUS_ERR, hdr->seq, NULL, 0);
+        return;
+    }
     int fd = get_mem_fd(req->pid);
     if (fd < 0) {
         send_resp(client_fd, hdr->cmd, STATUS_ERR, hdr->seq, NULL, 0);
@@ -230,7 +234,8 @@ static void handle_write_mem(int client_fd, const struct hk_hdr *hdr, const uint
         return;
     }
     const struct req_write_mem *req = (const struct req_write_mem *)payload;
-    if (hdr->len < sizeof(struct req_write_mem) + req->count) {
+    if (req->count > 64 * 1024 * 1024 ||
+        hdr->len - sizeof(struct req_write_mem) < req->count) {
         send_resp(client_fd, hdr->cmd, STATUS_ERR, hdr->seq, NULL, 0);
         return;
     }
@@ -327,17 +332,14 @@ static void handle_scan_gadget(int client_fd, const struct hk_hdr *hdr, const ui
 
 static void scan_range(int mem_fd, uint64_t lo, uint64_t hi,
                        const uint8_t *pat, const uint8_t *mask, uint32_t pat_len,
-                       uint64_t *hits, uint32_t max_hits, uint32_t *hit_count)
+                       uint64_t *hits, uint32_t max_hits, uint32_t *hit_count,
+                       uint8_t *chunk, size_t chunk_sz)
 {
-    if (lo >= hi || *hit_count >= max_hits || pat_len == 0) return;
-
-    const size_t CHUNK_SZ = 64 * 1024;
-    uint8_t *chunk = (uint8_t *)malloc(CHUNK_SZ);
-    if (!chunk) return;
+    if (lo >= hi || *hit_count >= max_hits || pat_len == 0 || !chunk || chunk_sz < pat_len) return;
 
     uint64_t cur = lo;
     while (cur < hi && *hit_count < max_hits) {
-        size_t want = (hi - cur > CHUNK_SZ) ? CHUNK_SZ : (size_t)(hi - cur);
+        size_t want = (hi - cur > chunk_sz) ? chunk_sz : (size_t)(hi - cur);
         ssize_t n = pread64(mem_fd, chunk, want, (off64_t)cur);
         if (n < (ssize_t)pat_len) {
             /* Unmapped or gap: skip forward to the next page boundary */
@@ -372,8 +374,6 @@ static void scan_range(int mem_fd, uint64_t lo, uint64_t hi,
             cur += n;
         }
     }
-
-    free(chunk);
 }
 
 static void handle_mem_scan(int client_fd, const struct hk_hdr *hdr, const uint8_t *payload)
@@ -410,6 +410,14 @@ static void handle_mem_scan(int client_fd, const struct hk_hdr *hdr, const uint8
         return;
     }
 
+    const size_t CHUNK_SZ = 64 * 1024;
+    uint8_t *chunk_buf = (uint8_t *)malloc(CHUNK_SZ);
+    if (!chunk_buf) {
+        free(hits);
+        send_resp(client_fd, hdr->cmd, STATUS_ERR, hdr->seq, NULL, 0);
+        return;
+    }
+
     uint32_t hit_count = 0;
     if (req->lo == 0 && req->hi == 0) {
         /* Scan all readable mapped ranges from /proc/<pid>/maps */
@@ -423,14 +431,14 @@ static void handle_mem_scan(int client_fd, const struct hk_hdr *hdr, const uint8
                 uint64_t a = 0, b = 0;
                 if (sscanf(line, "%" SCNx64 "-%" SCNx64 " %15s", &a, &b, perms) >= 2) {
                     if (perms[0] == 'r') {
-                        scan_range(mem_fd, a, b, pat, mask, req->pat_len, hits, max_hits, &hit_count);
+                        scan_range(mem_fd, a, b, pat, mask, req->pat_len, hits, max_hits, &hit_count, chunk_buf, CHUNK_SZ);
                     }
                 }
             }
             fclose(fp);
         }
     } else {
-        scan_range(mem_fd, req->lo, req->hi, pat, mask, req->pat_len, hits, max_hits, &hit_count);
+        scan_range(mem_fd, req->lo, req->hi, pat, mask, req->pat_len, hits, max_hits, &hit_count, chunk_buf, CHUNK_SZ);
     }
 
     if (hit_count > 0) {
@@ -439,6 +447,7 @@ static void handle_mem_scan(int client_fd, const struct hk_hdr *hdr, const uint8
         send_resp(client_fd, hdr->cmd, STATUS_NOTFOUND, hdr->seq, NULL, 0);
     }
 
+    free(chunk_buf);
     free(hits);
 }
 

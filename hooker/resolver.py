@@ -210,12 +210,28 @@ class Resolver:
 
     def __init__(self, curated=None, modules=None, libcache=CACHE_DIR):
         self.curated = curated            # hooker.symbols.SymbolTable, may be None
-        self.ghidra = None                # {offset: name}, the V2 export
+        self._ghidra = None               # {offset: name}, the V2 export
+        self._ghidra_pairs = []           # [(offset, name)] sorted once for O(log N) lookup
+        self._ghidra_offs = []            # [offset] parallel to _ghidra_pairs
         self.modules = modules            # hooker.modules.ModuleMap, may be None
         self.libcache = libcache
         self._libs = {}                   # path -> LibSymbols, cached in memory
         self._tried = set()               # paths already attempted, so a failure is
                                           # asked about once and not re-pulled per frame
+
+    @property
+    def ghidra(self):
+        return self._ghidra
+
+    @ghidra.setter
+    def ghidra(self, val):
+        self._ghidra = val
+        if val:
+            self._ghidra_pairs = sorted(val.items())
+            self._ghidra_offs = [o for o, _ in self._ghidra_pairs]
+        else:
+            self._ghidra_pairs = []
+            self._ghidra_offs = []
 
     # ---------------------------------------------------------------- sources
 
@@ -248,8 +264,12 @@ class Resolver:
             with open(path) as f:
                 doc = json.load(f)
             self.ghidra = {int(k, 16): v for k, v in (doc.get("symbols") or {}).items()}
+            self._ghidra_pairs = sorted(self.ghidra.items())
+            self._ghidra_offs = [o for o, _ in self._ghidra_pairs]
         except (OSError, ValueError) as e:
             self.ghidra = {}
+            self._ghidra_pairs = []
+            self._ghidra_offs = []
             self._ghidra_note = f"could not read {path}: {e}"
         return self
 
@@ -366,14 +386,16 @@ class Resolver:
         # V2 -- the Ghidra export. Auto-named, so it says code exists here and nothing
         # more; it still beats no name at all, and it is scoped to the engine because
         # that is what the export describes.
-        if self.ghidra and off is not None and mod is not None \
+        if self._ghidra and off is not None and mod is not None \
                 and mod.name.startswith("VHx1KJM"):
-            pairs = sorted(self.ghidra.items())
-            i = bisect_right([o for o, _ in pairs], off) - 1
+            if len(self._ghidra_offs) != len(self._ghidra):
+                self._ghidra_pairs = sorted(self._ghidra.items())
+                self._ghidra_offs = [o for o, _ in self._ghidra_pairs]
+            i = bisect_right(self._ghidra_offs, off) - 1
             if i >= 0:
-                delta = off - pairs[i][0]
+                delta = off - self._ghidra_pairs[i][0]
                 if delta <= 0x1000:
-                    return Resolved(name=pairs[i][1], module=mod.name, offset=off,
+                    return Resolved(name=self._ghidra_pairs[i][1], module=mod.name, offset=off,
                                     source="ghidra", delta=delta)
 
         # Nothing named it. The module is still the answer -- but only if there IS a

@@ -268,6 +268,7 @@ int main(int argc, char **argv)
 			p += rs;
 			if (nshown >= nwant) break;
 		}
+		__atomic_store_n((uint64_t *)(m + OFF_TAIL), p - doff, __ATOMIC_RELEASE);
 		fflush(stdout);
 		/* Take the breakpoint out of the thread now that it has said what we
 		 * needed. See the header: leaving it armed traps ~700/s on the render

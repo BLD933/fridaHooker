@@ -43,9 +43,9 @@ def _short(path: str) -> str:
 class Module:
     """One loaded file, with every mapping the process made of it."""
 
-    __slots__ = ("path", "name", "base", "ranges", "exec_ranges")
+    __slots__ = ("path", "name", "base", "ranges", "exec_ranges", "all_spans")
 
-    def __init__(self, path, ranges, base=None):
+    def __init__(self, path, ranges, base=None, all_spans=None):
         self.path = path
         self.name = _short(path)
         # The module base is the LOWEST mapping of the file, not the executable one.
@@ -61,6 +61,7 @@ class Module:
         self.base = base if base is not None else (
             min(lo for lo, _, _ in ranges) if ranges else 0)
         self.ranges = ranges
+        self.all_spans = all_spans or [(lo, hi) for lo, hi, _ in ranges]
         self.exec_ranges = [(lo, hi) for lo, hi, x in ranges if x]
 
     @property
@@ -75,20 +76,8 @@ class Module:
         return sum(hi - lo for lo, hi, _ in self.ranges)
 
     def contains(self, addr: int) -> bool:
-        """Is this address inside the module at all?
-
-        Covers the kept ranges AND the gaps between them. A module is mapped in pieces
-        with unmapped holes between, and an address in a hole is still in the module's
-        address space -- reporting the neighbouring library for it would be wrong in the
-        direction that matters, because it sends whoever reads the output to the wrong
-        binary.
-        """
-        if any(lo <= addr < hi for lo, hi, _ in self.ranges):
-            return True
-        # No kept range, but the file was mapped at all: the address lies between this
-        # module's base and its last mapping.
-        top = max((hi for _, hi, _ in self.ranges), default=self.base)
-        return self.base <= addr < top
+        """Is this address inside any mapping of this module?"""
+        return any(lo <= addr < hi for lo, hi in self.all_spans)
 
     def offset(self, addr: int) -> int:
         """Offset from the module base, not from the text segment."""
@@ -125,12 +114,16 @@ class ModuleMap:
         the kind of error that makes a symbol lookup "almost" work.
         """
         ranges_by_path = {}
+        all_spans_by_path = {}
         base_by_path = {}
         for line in maps_text.splitlines():
-            parts = line.split()
+            parts = line.split(None, 5)
             if len(parts) < 6:
                 continue
-            rng, perms, _off, _dev, _inode, path = parts[:6]
+            rng, perms, _off, _dev, _inode, path = parts
+            path = path.strip()
+            if path.endswith(" (deleted)"):
+                path = path[:-10]
 
             # Only real files under /. This drops [anon:...], [heap], [stack], and every
             # memfd: mapping -- the jit-cache alone is 128 MB of the address space and
@@ -147,6 +140,8 @@ class ModuleMap:
             if path not in base_by_path or lo < base_by_path[path]:
                 base_by_path[path] = lo
 
+            all_spans_by_path.setdefault(path, []).append((lo, hi))
+
             # r-xp and rw-p are kept as addressable; r--p is not, because it holds
             # headers and relocations and no frame can land in it.
             if perms in ("r-xp", "rw-p"):
@@ -157,7 +152,8 @@ class ModuleMap:
             # A file whose mappings were ALL r--p has nothing addressable but it is
             # still a module, and an address inside it should say so rather than
             # reporting the neighbouring library.
-            mods.append(Module(path, ranges_by_path.get(path, []), base=base))
+            mods.append(Module(path, ranges_by_path.get(path, []), base=base,
+                               all_spans=all_spans_by_path.get(path, [])))
         return cls(mods)
 
     @classmethod

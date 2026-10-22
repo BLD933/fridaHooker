@@ -47,9 +47,10 @@ def _decoder():
 class Hook:
     """One target process on one device."""
 
-    def __init__(self, package: str, serial: str | None = None):
+    def __init__(self, package: str, serial: str | None = None,
+                 device: Device | None = None):
         self.package = package
-        self.device = Device(serial)
+        self.device = device or Device(serial)
         self.memory = Memory(self.device)
         self._watcher = Watch(self.device)
         self._pid = None
@@ -177,6 +178,33 @@ class Hook:
         if len(want) % 4:
             raise ValueError(f"pattern {want.hex()} is {len(want)} bytes, "
                              "not a whole number of instructions")
+
+        # Fast path: use daemon memory scanner directly over socket if available,
+        # avoiding dumping tens of megabytes of .text across USB.
+        if (not expect_callers and hasattr(self.device, "mem_scan")
+                and hasattr(self.device, "text_range")
+                and not getattr(self.device, "text", None)):
+            try:
+                t_start, t_end = self.device.text_range(self.pid)
+                scan_limit = limit * 4 if verify else limit
+                matches = self.device.mem_scan(self.pid, pattern=want, lo=t_start, hi=t_end, max_hits=scan_limit)
+                if matches:
+                    if not verify:
+                        return matches[:limit]
+                    md = _decoder()
+                    out = []
+                    for addr in matches:
+                        if addr % 4 == 0:
+                            if hasattr(self.device, "read_mem"):
+                                window = self.device.read_mem(self.pid, addr - 16, 32)
+                                if window and len(window) == 32 and self._starts_an_instruction(md, window, 16):
+                                    out.append(addr)
+                                    if len(out) >= limit:
+                                        return out
+                    if out:
+                        return out
+            except Exception:
+                pass
 
         data = open(self.device.dump_text(self.pid), "rb").read()
         text = self.device.text_range(self.pid)[0]

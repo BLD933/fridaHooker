@@ -141,7 +141,7 @@ def test_socket_transport_mem_scan_packet():
             self._forwarded = True
             self.last_sent = None
 
-        def _send_recv(self, cmd, payload):
+        def _send_recv(self, cmd, payload, timeout=15.0):
             self.last_sent = (cmd, payload)
             # Return STATUS_OK with two 64-bit addresses: 0x70001000, 0x70002000
             resp_payload = struct.pack("<QQ", 0x70001000, 0x70002000)

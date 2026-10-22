@@ -64,14 +64,14 @@ def classify_perms(perms: str, path) -> str:
         return STACK
     if path == "[heap]":
         return HEAP
+    if "x" in perms:
+        return EXE
     if path is None or path == "":
         # A path we could not read: an anonymous mapping, or a special file. Distinguished
         # from `unk` -- it IS mapped, which is the fact that matters.
         return ANON
     if path.startswith("["):
-        return ANON                       # [anon:...], [vdso], [vvar] and friends
-    if "x" in perms:
-        return EXE
+        return ANON                       # [anon:...], [vvar] and friends
     # A real file, not executable. "lib" rather than "data" because that is what a
     # library's data segment is, and a pointer into one is a different failure from a
     # pointer into the heap.

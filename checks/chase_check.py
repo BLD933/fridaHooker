@@ -22,6 +22,8 @@ SELF = os.path.dirname(os.path.abspath(__file__))                   # this scrip
 sys.path.insert(0, HERE)
 from hooker import Hook
 from hooker.watch import Chase, ChaseField
+import predict_shot as P     # used on line ~59; the old import sat inside the try:
+                             # below, so this module died with NameError before it
 
 PKG = "com.miniclip.eightballpool"
 MASK = ["x0", "x1", "x8", "x19", "x22", "x26", "x29", "x30", "sp"]
@@ -57,6 +59,12 @@ print(f"pid={pid}  base={base:#x}  physics_step={step:#x}")
 # Find the thread with the device-side scanner. Probing ~280 threads one at a time takes
 # two minutes, and the gate is not held here: this runs on the live game.
 tids = P.renderer_tids(pid)
+if not tids:
+    raise SystemExit(
+        "no thread named MCRenderer -- renderer_tids returned nothing, so there is "
+        "nothing to scan. Either the game has not finished loading or the physics "
+        "thread is named differently in this build; this is a control failure, and "
+        "scanning every thread instead is what killed a game (see renderer_tids).")
 hit = sh(f"/data/local/tmp/tidscan {step:x} 3 {' '.join(tids)} 2>&1")
 rows = [(int(t), int(h)) for t, h in re.findall(r"^TID (\d+) HITS (\d+)$", hit, re.M)]
 fired = sorted((r for r in rows if r[1] > 0), key=lambda x: -x[1])
@@ -82,7 +90,6 @@ print("=== one arming: frames AND the chased struct ===\n")
 res = None
 gate_held = False
 try:
-    import predict_shot as P
     P.PHYS_TID, _hits = P.pick_physics_tid(int(pid), base, step)
     out = P.sh(f"timeout 20 /data/local/tmp/rdwatch {P.PHYS_TID} {step:x} "
                f"{(1 << 1):#x} 15 1 2>&1", timeout=40)

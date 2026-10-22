@@ -144,7 +144,7 @@ def main(argv=None):
         print(f"Error: Target '{args.package}' is not running on device {dev.serial or 'default'}.")
         sys.exit(1)
 
-    hook = Hook(args.package, serial=args.serial)
+    hook = Hook(args.package, serial=args.serial, device=dev)
     if args.tid is not None:
         hook.tid = args.tid
 

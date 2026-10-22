@@ -6,6 +6,7 @@ fact it does not have -- the failure this project has hit repeatedly.
 import os
 import struct
 import sys
+import threading
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -46,37 +47,44 @@ def test_xx_wildcard_variants():
 
 # ---------------------------------------------------------------- mem_scan timeout
 
-def _scan_transport(timeout_seen, replies):
+def _fake_sock(timeout_seen, reply_payload):
+    """A socket real enough for _send_recv, which is the layer the timeout is applied
+    at. Stubbing _send_recv itself would make the test assert its own stub was called --
+    the bug lived in exactly the code the stub replaces."""
     class Sock:
         def __init__(self):
             self.timeout = 15.0
+            self.rbuf = b""
 
-        def settimeout(self, t):
-            timeout_seen.append(t)
-            self.timeout = t
+        def settimeout(self, v):
+            timeout_seen.append(v)
+            self.timeout = v
 
         def gettimeout(self):
             return self.timeout
 
+        def sendall(self, b):
+            _magic, cmd, _st, seq, _ln = struct.unpack("<IHHII", b[:16])
+            self.rbuf += struct.pack("<IHHII", HK_MAGIC, cmd, STATUS_OK, seq,
+                                     len(reply_payload)) + reply_payload
+
+        def recv(self, n):
+            out, self.rbuf = self.rbuf[:n], self.rbuf[n:]
+            return out
+
         def close(self):
             pass
 
-    class T(SocketTransport):
-        def __init__(self):
-            self._adb = ["true"]
-            self.serial = ""
-            self.port = 0
-            self.sukey = ""
-            self.auto_start = False
-            self._sock = Sock()
-            self._seq = 1
-            self._forwarded = True
-            self._replies = list(replies)
+    return Sock()
 
-        def _send_recv(self, cmd, payload=b""):
-            return self._replies.pop(0)
 
-    return T()
+def _scan_transport(seen, payload):
+    t = SocketTransport.__new__(SocketTransport)
+    t._adb, t.serial, t.port, t.sukey = ["true"], "", 0, ""
+    t.auto_start, t._seq, t._forwarded = False, 1, True
+    t._lock = threading.RLock()
+    t._sock = _fake_sock(seen, payload)
+    return t
 
 
 def _hdr(cmd, status, seq, payload=b""):
@@ -85,13 +93,28 @@ def _hdr(cmd, status, seq, payload=b""):
 
 def test_a_full_heap_scan_is_not_killed_by_the_15s_socket_default():
     """3410 MB readable at 37 MB/s is ~92 s. On the socket default every full scan died
-    at 15 s with ConnectionError, which reads as 'the daemon dropped' and as zero hits."""
+    at 15 s with ConnectionError, which reads as 'the daemon dropped' and as zero hits.
+    """
     seen = []
-    t = _scan_transport(seen, [(STATUS_OK, struct.pack("<Q", 0x1234))])
-    hits = t.mem_scan(1234, pattern=b"\x14\x00\x00\x14")
-    assert hits == [0x1234]
-    assert seen[0] is None, "a scan must not inherit the 15 s request deadline"
+    t = _scan_transport(seen, struct.pack("<Q", 0x1234))
+    assert t.mem_scan(1234, pattern=b"\x14\x00\x00\x14") == [0x1234]
+    assert None in seen, "a scan must not inherit the 15 s request deadline"
     assert t._sock.timeout == 15.0, "the caller's socket setting must be restored"
+
+
+def test_a_cold_socket_still_gets_the_request_timeout():
+    """connect() creates the socket and sets 15 s. A mem_scan issued FIRST used to set
+    its deadline on the None it saw BEFORE connecting, so the very first request of a
+    session kept 15 s -- the case the deadline exists for."""
+    seen = []
+    t = _scan_transport(seen, struct.pack("<Q", 0x1234))
+    t._sock = None
+    t.connect = lambda: (setattr(t, "_sock", _fake_sock(seen, struct.pack("<Q", 0x1234))),
+                         True)[1]
+
+    assert t.mem_scan(1234, pattern=b"\x14\x00\x00\x14") == [0x1234]
+    assert seen and seen[0] is None, (
+        "the scan's deadline was applied to the pre-connect None socket and lost")
 
 
 # ---------------------------------------------------------------- patch guard
@@ -182,3 +205,83 @@ def test_a_scan_of_nothing_is_refused_not_sent():
     mem = Memory(Dev()).bind(1)
     with pytest.raises(ValueError):
         mem.scan("")
+
+
+# ---------------------------------------------------------------- chase_check
+
+def test_chase_check_imports_predict_shot_at_module_level():
+    """`import predict_shot as P` used to sit inside the try: at the bottom, while
+    line 59 called P.renderer_tids -- so the check died with NameError before the
+    import line was ever reached."""
+    import ast, os
+    p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                     "checks", "chase_check.py")
+    tree = ast.parse(open(p).read())
+    module_imports = {(a.asname or a.name) for n in tree.body
+                      if isinstance(n, ast.Import) for a in n.names}
+    assert "P" in module_imports, "P must be imported at module level, not inside try:"
+
+
+def test_patch_guard_fails_closed_when_maps_cannot_be_read():
+    """A guard that defaults to permissive when its evidence is missing is the silent
+    failure this project keeps hitting. Unreadable maps, and an address in no mapping
+    at all, must both refuse."""
+    class Dev:
+        def __init__(self, maps):
+            self.maps = maps
+            self.writes = []
+
+        def sh(self, cmd, **k):
+            return self.maps
+
+        def read_mem(self, p, a, n):
+            return b"\xaa" * n
+
+        def write_mem(self, p, a, d):
+            self.writes.append(a)
+
+    for maps in ("", "1000-2000 rw-p 0000 00:00 0\n"):
+        dev = Dev(maps)
+        mem = Memory(dev).bind(1)
+        mem.protect = lambda *a, **k: 0
+        with pytest.raises(RuntimeError):
+            mem.patch_insn(0x7F00000010, 0xD503201F)
+        assert dev.writes == [], f"wrote with maps={maps!r}"
+
+
+def test_a_timeout_mid_request_closes_the_stream():
+    """Once a request has been written, a timeout leaves its reply still inbound, so the
+    socket's position in the stream is unknown. Keeping it open means the next request
+    reads the previous one's answer. The seq check only catches that when the numbers
+    differ, which is not a guarantee."""
+    from hooker.transport import SocketTransport, HK_MAGIC, CMD_SH, STATUS_OK
+
+    class Sock:
+        def __init__(self):
+            self.timeout = 15.0
+            self.closed = False
+            self.sent = 0
+
+        def settimeout(self, t):
+            self.timeout = t
+
+        def gettimeout(self):
+            return self.timeout
+
+        def sendall(self, b):
+            self.sent += 1
+
+        def recv(self, n):
+            raise TimeoutError("timed out")
+
+        def close(self):
+            self.closed = True
+
+    t = SocketTransport(adb_cmd=["true"], auto_start=False)
+    t._forwarded = True
+    sock = Sock()
+    t._sock = sock
+
+    with pytest.raises(TimeoutError):
+        t.sh("echo hi")
+    assert sock.closed is True, "a stream left in an unknown position must be dropped"

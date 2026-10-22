@@ -3573,7 +3573,7 @@ static long kf_perf_event_open_sys(struct kf_perf_attr *attr, int pid, int cpu,
 
 static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
 {
-    char resp[512];
+    char resp[2048];
     int control_locked = 0;
     int lock_expected = 0;
     k_memset(resp, 0, sizeof(resp));
@@ -3642,6 +3642,7 @@ static long kfrida_control0(const char *args, char *__user out_msg, int outlen)
         /* bit0 disabled = 0  ->  event is ENABLED on creation */
         attr.flags = KF_PERF_FLAG_EXCLUDE_KERNEL | KF_PERF_FLAG_EXCLUDE_HV;
 
+        evt = p_register_user_hw_bp(&attr, (void *)kf_bp_overflow, 0, task);
         if (!evt || kf_is_err(evt)) {
             char t[24];
             k_utoa_hex((uint64_t)(long)evt, t);

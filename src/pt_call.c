@@ -174,6 +174,7 @@ static int poll_for_gadget(pid_t pid, uint64_t gadget, uint64_t *out,
         if (waitpid(pid, &status, 0) < 0) return -2;
         if (WIFEXITED(status) || WIFSIGNALED(status)) return -3;
 
+        int fwd_sig = 0;
         if (WIFSTOPPED(status)) {
             int sig = WSTOPSIG(status);
             /* A signal stop is FORWARDED, not swallowed: PTRACE_CONT(pid, NULL, NULL) passes
@@ -181,17 +182,22 @@ static int poll_for_gadget(pid_t pid, uint64_t gadget, uint64_t *out,
              * runs. Measured on the live game, on the main thread: swallowing turned an
              * ordinary fault into a once-per-second SIGSEGV storm. Group-stops are the
              * exception (re-delivering those wedges the tracee), and SIGTRAP here is our own
-             * INTERRUPT, which must not be re-delivered or it loops. */
+             * INTERRUPT, which must not be re-delivered or it loops.
+             *
+             * The signal is CARRIED to the single CONT below rather than resumed here: a
+             * resume here left the thread running, and the tail's CONT then returned -1
+             * (ESRCH), which this function reports as "INTERRUPT/waitpid failed mid-call".
+             * A forwarded signal would have looked like a broken tracer. */
             if (sig != SIGTRAP && sig != SIGSTOP && sig != SIGTSTP
                 && sig != SIGTTIN && sig != SIGTTOU)
-                ptrace(PTRACE_CONT, pid, NULL, (void *)(long)sig);
+                fwd_sig = sig;
         }
 
         if (pt_get(pid, out) != 0) return -2;
         n++;
         if (out[REG_PC] == gadget) { *steps_used = n; return 0; }
         if (n > max_polls || now_s() - t0 > timeout) { *steps_used = n; return -1; }
-        if (ptrace(PTRACE_CONT, pid, NULL, NULL) == -1) return -2;
+        if (ptrace(PTRACE_CONT, pid, NULL, (void *)(long)fwd_sig) == -1) return -2;
     }
 }
 
@@ -388,17 +394,20 @@ int main(int argc, char **argv)
             g_rc = 0;
             return 4;
         }
-        if (rc == -2) {
-            printf("  RESULT: INTERRUPT/waitpid failed mid-call: %s\n", strerror(errno));
-            g_rc = 1;
-            return 1;
-        }
-        if (rc == -1) {
-            printf("  RESULT: did not reach the gadget in %" PRIu64 " polls / %.1fs "
-                   "(pc=%#" PRIx64 "). The function may not return.\n",
-                   steps, timeout, regs[REG_PC]);
-            g_rc = 0;
-            return 5;
+        if (rc < 0) {
+            if (rc == -2) {
+                printf("  RESULT: INTERRUPT/waitpid failed mid-call: %s\n", strerror(errno));
+            } else {
+                printf("  RESULT: did not reach the gadget in %" PRIu64 " polls / %.1fs "
+                       "(pc=%#" PRIx64 "). The function may not return.\n",
+                       steps, timeout, regs[REG_PC]);
+            }
+            /* Always unwind registers and detach on timeout/error so the tracee is not corrupted */
+            pt_set(pid, saved);
+            if (have_fp && !no_fp) fp_set(pid, fp_before, fp_len);
+            ptrace(PTRACE_DETACH, pid, NULL, NULL);
+            g_rc = (rc == -1) ? 0 : 1;
+            return (rc == -1) ? 5 : 1;
         }
         printf("  LANDED at the gadget after %" PRIu64 " polls (%.2fs)\n",
                steps, now_s() - t0);

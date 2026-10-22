@@ -54,6 +54,7 @@
 #define _GNU_SOURCE
 #include <elf.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <signal.h>
 #include <stdint.h>
@@ -118,12 +119,45 @@ static void report_exit(void) {
 
 /* ------------------------------------------------------------------ trap */
 
-/* Parks in a tight branch-to-self. Reached when the traced function RETURNS, because
- * x30 has been pointed here first. Raw assembly so it does not depend on what the
- * compiler does with the stack -- the return address we hijack is the callee's own,
- * and a compiler-chosen prologue would desynchronise it. */
-static __attribute__((naked)) void trampoline(void) {
-    __asm__ volatile("b .\n" ::: "memory");
+static uint64_t find_target_gadget(pid_t pid) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+    FILE *fp = fopen(path, "r");
+    if (!fp) return 0;
+    char line[512];
+    uint64_t found = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        char perms[16] = {0};
+        uint64_t lo = 0, hi = 0;
+        if (sscanf(line, "%" SCNx64 "-%" SCNx64 " %15s", &lo, &hi, perms) >= 2) {
+            if (perms[0] == 'r' && perms[2] == 'x') {
+                char mem_path[64];
+                snprintf(mem_path, sizeof(mem_path), "/proc/%d/mem", pid);
+                int fd = open(mem_path, O_RDONLY);
+                if (fd >= 0) {
+                    uint32_t buf[1024];
+                    uint64_t cur = lo;
+                    while (cur < hi && cur < lo + 4 * 1024 * 1024) {
+                        size_t want = (hi - cur > sizeof(buf)) ? sizeof(buf) : (hi - cur);
+                        ssize_t n = pread64(fd, buf, want, (off64_t)cur);
+                        if (n <= 0) break;
+                        for (size_t k = 0; k < (size_t)n / 4; k++) {
+                            if (buf[k] == 0x14000000) {
+                                found = cur + k * 4;
+                                break;
+                            }
+                        }
+                        if (found) break;
+                        cur += n;
+                    }
+                    close(fd);
+                }
+                if (found) break;
+            }
+        }
+    }
+    fclose(fp);
+    return found;
 }
 
 /* One PTRACE_SINGLESTEP + waitpid. -1 on failure. */
@@ -142,11 +176,15 @@ static int step1(pid_t pid) {
  * waitpid, and "waitpid: No such process" says nothing about the twenty thousand
  * stops that preceded it. */
 static int onleave_body(pid_t pid, uint64_t entry, uint64_t retval, int do_enter,
-                        int skip_syscalls) {
+                        int skip_syscalls, uint64_t gadget) {
     uint64_t regs[PT_REGS_WORDS];
     uint64_t lr = 0;
     uint64_t call_lr = 0;          /* where the CALL resumes; the leave address */
-    uint64_t tramp = (uint64_t)(uintptr_t)trampoline;
+    uint64_t tramp = gadget ? gadget : find_target_gadget(pid);
+    if (!tramp) {
+        fprintf(stderr, "no aligned `b .` gadget found in target: pass --gadget <hex>\n");
+        return 1;
+    }
     unsigned steps = 0;
     /* Accumulated across both walks (out of libc, then the callee's body) so the
      * closing line reports the whole cost rather than one phase of it. */
@@ -457,7 +495,7 @@ at_call_site:
 /* Wrapper: records the stage, so every exit path -- including the ones that are
  * already printing -- leaves one line naming where it stopped. */
 static int onleave_ptrace(pid_t pid, uint64_t entry, uint64_t retval, int do_enter,
-                          int skip_syscalls) {
+                          int skip_syscalls, uint64_t gadget) {
     int rc;
 
     /* The stage is set from INSIDE the body as each phase begins, so a failure names
@@ -465,7 +503,7 @@ static int onleave_ptrace(pid_t pid, uint64_t entry, uint64_t retval, int do_ent
      * only the pre-body default. */
     g_at = "before any stage was reached";
 
-    rc = onleave_body(pid, entry, retval, do_enter, skip_syscalls);
+    rc = onleave_body(pid, entry, retval, do_enter, skip_syscalls, gadget);
     g_rc = rc;
     if (rc == 0) {
         snprintf(g_why, sizeof(g_why), "the caller received the written value");
@@ -475,28 +513,24 @@ static int onleave_ptrace(pid_t pid, uint64_t entry, uint64_t retval, int do_ent
 
 int main(int argc, char **argv) {
     pid_t pid;
-    uint64_t entry, retval;
+    uint64_t entry, retval, gadget = 0;
     int do_enter = 0, skip_syscalls = 0, rc, i;
 
     if (argc < 4) {
         fprintf(stderr,
-                "usage: %s <pid> <entry_addr_hex> <retval_hex> [--enter]\n"
+                "usage: %s <pid> <entry_addr_hex> <retval_hex> [--enter] [--gadget <hex>]\n"
                 "  --enter   also rewrite x0 at entry, showing the onEnter half\n", argv[0]);
         return 2;
     }
-    /* Flags by name, in any order. The positional form this replaced read `--enter`
-     * in a max_hits slot with atoi(), which is 0 -- so asking for the onEnter half
-     * silently produced a probe that printed enter_write=0 and hooked nothing. An
-     * argument parser that ignores what it does not recognise is worse than one that
-     * rejects it. */
     for (i = 4; i < argc; i++) {
         if (strcmp(argv[i], "--enter") == 0) {
             do_enter = 1;
         } else if (strcmp(argv[i], "--skip-syscalls") == 0) {
             skip_syscalls = 1;
+        } else if (strcmp(argv[i], "--gadget") == 0 && i + 1 < argc) {
+            gadget = strtoull(argv[++i], NULL, 16);
         } else {
-            fprintf(stderr, "unknown option %s "
-                            "(only --enter and --skip-syscalls are accepted)\n", argv[i]);
+            fprintf(stderr, "unknown option %s\n", argv[i]);
             return 2;
         }
     }
@@ -504,24 +538,13 @@ int main(int argc, char **argv) {
     entry = strtoull(argv[2], NULL, 16);
     retval = strtoull(argv[3], NULL, 16);
 
-    /* Unbuffered. stdout is FULLY buffered when it is not a terminal, so a probe run
-     * under `timeout` (or backgrounded with nohup) buffers its whole narrative and
-     * loses all of it when killed. Observed: pt.out was 0 bytes after a run that had
-     * been visibly stepping, which reads as "it printed nothing" and is actually "it
-     * printed nothing YET". One line, and it is the difference between a diagnosable
-     * hang and a mystery. */
     setvbuf(stdout, NULL, _IONBF, 0);
-    /* Report every exit path. A probe that dies quietly under `timeout` or is killed
-     * with the target leaves no trace of WHY, and the next thing anyone reads is
-     * "the target ran unhooked" -- which looks like a hook that missed rather than a
-     * tracer that stopped. The exit status goes to stderr, which nohup keeps even
-     * when stdout is closed. */
     atexit(report_exit);
 
-    printf("pid=%d entry=%#lx retval=%#lx onEnter=%d skipSyscalls=%d\n",
+    printf("pid=%d entry=%#lx retval=%#lx onEnter=%d skipSyscalls=%d gadget=%#lx\n",
            (int)pid, (unsigned long)entry, (unsigned long)retval,
-           do_enter, skip_syscalls);
-    rc = onleave_ptrace(pid, entry, retval, do_enter, skip_syscalls);
+           do_enter, skip_syscalls, (unsigned long)gadget);
+    rc = onleave_ptrace(pid, entry, retval, do_enter, skip_syscalls, gadget);
     printf("%s\n", rc == 0 ? "OK: .text was never written" : "FAILED");
     return rc;
 }

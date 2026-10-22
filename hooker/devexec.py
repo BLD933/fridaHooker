@@ -28,7 +28,7 @@ import os
 import subprocess
 import tempfile
 
-DEV = "R9YRB07CKZH"
+DEV = os.environ.get("ADB_DEV") or os.environ.get("ANDROID_SERIAL") or "R9YRB07CKZH"
 SCRIPT = "/data/local/tmp/hooks_run.sh"
 
 

@@ -12,6 +12,7 @@ import re
 import socket
 import struct
 import subprocess
+import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -158,6 +159,7 @@ class SocketTransport(BaseTransport):
         self._sock = None
         self._seq = 1
         self._forwarded = False
+        self._lock = threading.RLock()
 
     def _ensure_forward(self) -> bool:
         if self._forwarded:
@@ -220,33 +222,59 @@ class SocketTransport(BaseTransport):
                 pass
             self._sock = None
 
-    def _send_recv(self, cmd: int, payload: bytes = b"") -> tuple[int, bytes]:
-        """Send a request and receive the response header + payload."""
-        if self._sock is None and not self.connect():
-            raise ConnectionError("not connected to hookerd")
+    def _send_recv(self, cmd: int, payload: bytes = b"",
+                   timeout: float | None = 15.0) -> tuple[int, bytes]:
+        """Send a request and receive the response header + payload.
 
-        seq = self._seq
-        self._seq += 1
-        hdr = struct.pack("<IHHII", HK_MAGIC, cmd, 0, seq, len(payload))
+        `timeout` is applied AFTER the connect, and that ordering is the whole point:
+        set from the caller it used to land on a socket that was still None, so the
+        first request of a session silently kept connect()'s 15 s -- which is exactly
+        the deadline a long mem_scan was being killed by. None means wait indefinitely.
+        """
+        with self._lock:
+            if self._sock is None and not self.connect():
+                raise ConnectionError("not connected to hookerd")
 
-        try:
-            self._sock.sendall(hdr + payload)
-            resp_hdr = self._recv_exact(16)
-            magic, r_cmd, status, r_seq, r_len = struct.unpack("<IHHII", resp_hdr)
-            if magic != HK_MAGIC:
-                raise ValueError(f"bad response magic: {magic:#x}")
-            # A reply to an EARLIER request must never be read as the answer to this
-            # one. The only way to get here is a timed-out request whose reply landed
-            # late; without this check the next call silently returns stale bytes.
-            if r_seq != seq:
-                self.close()   # the stream is out of step; reconnect on the next call
-                raise ConnectionError(
-                    f"response seq {r_seq} does not answer request {seq}")
-            r_payload = self._recv_exact(r_len) if r_len > 0 else b""
-            return status, r_payload
-        except (socket.error, OSError) as e:
-            self.close()
-            raise ConnectionError(f"hookerd connection lost: {e}") from e
+            seq = self._seq
+            self._seq += 1
+            hdr = struct.pack("<IHHII", HK_MAGIC, cmd, 0, seq, len(payload))
+
+            old = self._sock.gettimeout()
+            self._sock.settimeout(timeout)
+            try:
+                self._sock.sendall(hdr + payload)
+                resp_hdr = self._recv_exact(16)
+                magic, r_cmd, status, r_seq, r_len = struct.unpack("<IHHII", resp_hdr)
+                if magic != HK_MAGIC:
+                    raise ValueError(f"bad response magic: {magic:#x}")
+                # A reply to an EARLIER request must never be read as the answer to this
+                # one. The only way to get here is a timed-out request whose reply landed
+                # late; without this check the next call silently returns stale bytes.
+                if r_seq != seq:
+                    self.close()   # the stream is out of step; reconnect on the next call
+                    raise ConnectionError(
+                        f"response seq {r_seq} does not answer request {seq}")
+                r_payload = self._recv_exact(r_len) if r_len > 0 else b""
+                return status, r_payload
+            except (socket.timeout, TimeoutError) as e:
+                # CLOSE, do not keep the stream. A timed-out request has a reply that is
+                # still on its way, and the socket's position in that stream is now
+                # unknown: the next request would read the stale reply. The seq check
+                # catches that only when the sequence happens to differ, which is not a
+                # guarantee. Reconnecting is cheap; reading one request's answer as
+                # another's is not.
+                self.close()
+                raise TimeoutError(
+                    f"hookerd request {seq} timed out after the connection had been "
+                    f"written to; the stream is out of step, so it was closed: {e}") from e
+            except (socket.error, OSError) as e:
+                self.close()
+                raise ConnectionError(f"hookerd connection lost: {e}") from e
+            finally:
+                # Restore the connection's own deadline even on a failed request, so a
+                # caller's long or short timeout does not become the next caller's.
+                if self._sock is not None:
+                    self._sock.settimeout(old)
 
     def _recv_exact(self, count: int) -> bytes:
         buf = bytearray()
@@ -312,15 +340,8 @@ class SocketTransport(BaseTransport):
         # The caller's timeout must reach the SOCKET. Call.call() clamps a main-thread
         # call to 3.0 s to stay under the 3.5 s ANR watchdog; accepting the argument and
         # ignoring it left the socket on its 15 s default, so the one case the clamp
-        # exists for was the one case it did not apply to. Same shape as sh() above.
-        old = self._sock.gettimeout() if self._sock is not None else None
-        try:
-            if self._sock is not None:
-                self._sock.settimeout(timeout)
-            status, payload = self._send_recv(CMD_CALL, req)
-        finally:
-            if old is not None and self._sock is not None:
-                self._sock.settimeout(old)
+        # exists for was the one case it did not apply to. Same shape as sh() below.
+        status, payload = self._send_recv(CMD_CALL, req, timeout=timeout)
         if status != STATUS_OK or len(payload) < 16:
             raise RuntimeError("hookerd CMD_CALL failed")
         x0, d0 = struct.unpack("<Qd", payload[:16])
@@ -360,14 +381,7 @@ class SocketTransport(BaseTransport):
                 raise ValueError(
                     f"mask length ({len(raw_mask)}) must match pattern length ({len(raw_pat)})")
         req = struct.pack("<IQQII", int(pid), int(lo), int(hi), len(raw_pat), int(max_hits)) + raw_pat + raw_mask
-        old = self._sock.gettimeout() if self._sock is not None else None
-        try:
-            if self._sock is not None:
-                self._sock.settimeout(timeout)      # None = block until the reply lands
-            status, payload = self._send_recv(CMD_MEM_SCAN, req)
-        finally:
-            if self._sock is not None:
-                self._sock.settimeout(old)
+        status, payload = self._send_recv(CMD_MEM_SCAN, req, timeout=timeout)
         if status == STATUS_NOTFOUND:
             return []
         if status != STATUS_OK:
@@ -382,19 +396,17 @@ class SocketTransport(BaseTransport):
         # Honour the caller's timeout. The socket's own is 15 s, so before this a
         # `sh(..., timeout=60)` over hookerd gave up in 15 -- device commands that
         # legitimately take longer read as a dropped daemon.
-        old = self._sock.gettimeout() if self._sock is not None else None
         try:
-            if self._sock is not None:
-                self._sock.settimeout(timeout)
-            status, payload = self._send_recv(CMD_SH, req)
+            status, payload = self._send_recv(CMD_SH, req, timeout=timeout)
             return payload.decode(errors="replace").strip()
-        except ConnectionError:
-            raise          # connection loss keeps its type; see read_mem's docstring
+        except (ConnectionError, TimeoutError):
+            # Both keep their type. They mean different things and both are actionable:
+            # connection loss says reconnect, timeout says the command outran its
+            # deadline. Wrapping either in RuntimeError erases the distinction the
+            # callers above select on.
+            raise
         except Exception as e:
             raise RuntimeError(f"hookerd sh failed: {e}") from e
-        finally:
-            if old is not None and self._sock is not None:
-                self._sock.settimeout(old)
 
 
 class AdbTransport(BaseTransport):
