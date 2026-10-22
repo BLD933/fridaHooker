@@ -23,18 +23,26 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from hooker import Device
+from hooker import Device, SocketTransport, AdbTransport
 
 PKG = "com.miniclip.eightballpool"
 
 
 def main():
-    dev = Device()
+    # By default, Device uses transport_mode="auto": it attempts to connect to the
+    # high-speed `hookerd` daemon over an abstract Unix socket (@hooker_sock). If the
+    # daemon is unavailable, it falls back seamlessly to `AdbTransport`.
+    dev = Device(transport_mode="auto")
+    print(f"active transport: {type(dev.transport).__name__}")
+    if isinstance(dev.transport, SocketTransport):
+        print(f"  -> hookerd daemon connected on forwarded port {dev.transport.port}")
+    else:
+        print("  -> using legacy adb subprocess transport fallback")
 
     # --- shell -------------------------------------------------------------------
-    # `sh` runs as ROOT: `su -c CMD` with no stdin cannot authenticate over adb, because
-    # su prompts, gets EOF and fails with "Authentication failure". The key goes on
-    # stdin, which is why this is a method and not a subprocess call at each site.
+    # `sh` runs as ROOT: under SocketTransport, this executes through hookerd in
+    # milliseconds without spawning new adb/su subprocesses. Under AdbTransport,
+    # the root key is passed over stdin.
     print("uid as root:", dev.sh("id -u"))
 
     # --- the process -------------------------------------------------------------

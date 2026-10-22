@@ -68,7 +68,7 @@ class MockHookerdServer:
                         gadget_addr = 0x78910000
                         self._send_resp(client, cmd, STATUS_OK, seq, struct.pack("<Q", gadget_addr))
                     elif cmd == CMD_CALL:
-                        pid, tid, func, gadget, num_args = struct.unpack("<IIQQI", payload[:32])
+                        pid, tid, func, gadget, num_args = struct.unpack("<IIQQI", payload[:28])
                         # Return x0=42, d0=3.14159
                         resp_data = struct.pack("<Qd", 42, 3.14159)
                         self._send_resp(client, cmd, STATUS_OK, seq, resp_data)
@@ -199,3 +199,144 @@ def test_device_fallback_to_adb():
     sock_t._forwarded = True
     # The property transport should fallback to AdbTransport
     assert isinstance(dev.transport, AdbTransport)
+
+
+# ---------------------------------------------------------------- failure modes
+#
+# Every test below guards a way this transport could report a fact it does not have.
+# That is the failure this project has hit repeatedly: a probe that reports nothing,
+# read as "the engine does not do that".
+
+
+class _ScriptedServer(MockHookerdServer):
+    """A server whose reply to each command the test chooses."""
+
+    def __init__(self, behaviour):
+        self.behaviour = behaviour
+        super().__init__()
+
+
+class _RawSocket:
+    """A socket whose bytes the test decides, so framing can be tested exactly."""
+
+    def __init__(self, replies):
+        self._replies = list(replies)
+        self.sent = []
+        self.timeout = 15.0
+
+    def sendall(self, data):
+        self.sent.append(data)
+
+    def recv(self, n):
+        if not self._replies:
+            raise ConnectionResetError("scripted socket exhausted")
+        head = self._replies[0]
+        out, self._replies[0] = head[:n], head[n:]
+        if not self._replies[0]:
+            self._replies.pop(0)
+        return out
+
+    def settimeout(self, t):
+        self.timeout = t
+
+    def gettimeout(self):
+        return self.timeout
+
+    def close(self):
+        pass
+
+
+def _reply(cmd, status, seq, payload=b""):
+    return struct.pack("<IHHII", HK_MAGIC, cmd, status, seq, len(payload)) + payload
+
+
+def _transport_with(sock):
+    t = SocketTransport(adb_cmd=["true"], auto_start=False)
+    t._forwarded = True
+    t._sock = sock
+    return t
+
+
+def test_a_lost_connection_raises_rather_than_reading_as_unmapped():
+    """`except Exception: return None` made a dropped daemon look like an unmapped
+    address. A probe then reports zero hits and the run is taken as evidence of
+    absence -- the exact misreading this project fixed five times over."""
+    t = _transport_with(_RawSocket([]))          # closes on the first recv
+    try:
+        t.read_mem(1234, 0x1000, 8)
+        assert False, "a closed connection must not return None"
+    except (ConnectionError, ConnectionResetError):
+        pass
+
+
+def test_an_unmapped_read_is_none_and_a_refused_write_raises():
+    t = _transport_with(_RawSocket([
+        _reply(CMD_READ_MEM, STATUS_ERR, 1),
+        _reply(CMD_WRITE_MEM, STATUS_ERR, 2),
+    ]))
+    assert t.read_mem(1234, 0x10, 8) is None
+    try:
+        t.write_mem(1234, 0x10, b"ABCD")
+        assert False, "a refused write must not pass silently"
+    except RuntimeError:
+        pass
+
+
+def test_a_short_read_payload_is_an_error_not_a_short_answer():
+    """The daemon sends STATUS_ERR instead of a truncated body, so a length that does
+    not match the request is a protocol break -- silently returning fewer bytes would
+    shift every field after it in a caller that unpacks the reply."""
+    t = _transport_with(_RawSocket([_reply(CMD_READ_MEM, STATUS_OK, 1, b"1234")]))
+    try:
+        t.read_mem(1234, 0x1000, 64)
+        assert False, "a 4-byte answer to a 64-byte read must raise"
+    except RuntimeError:
+        pass
+
+
+def test_a_stale_reply_is_rejected_instead_of_answering_the_wrong_question():
+    """After a timeout the late reply stays in the stream. Without the seq check the
+    NEXT call returns it, so every later read is off by one -- and the numbers look
+    perfectly plausible."""
+    t = _transport_with(_RawSocket([_reply(CMD_SH, STATUS_OK, 99, b"stale")]))
+    try:
+        t.sh("echo hi")
+        assert False, "a reply with another seq must not be accepted"
+    except ConnectionError:
+        pass
+
+
+def test_scan_gadget_reports_not_found_as_none_and_cannot_as_an_exception():
+    """call.py falls back to its own host-side scan only when this raises. Returning
+    None from a transport that cannot scan made every gadget hunt report "no gadget"
+    on the adb path."""
+    t = _transport_with(_RawSocket([_reply(CMD_SCAN_GADGET, STATUS_NOTFOUND, 1)]))
+    assert t.scan_gadget(1234, 0x14000000, 0x1000, 0x2000) is None
+
+    from hooker.transport import BaseTransport
+
+    class _NoScan(BaseTransport):
+        def read_mem(self, *a):
+            return None
+
+        def write_mem(self, *a):
+            pass
+
+        def sh(self, *a, **k):
+            return ""
+
+    try:
+        _NoScan().scan_gadget(1234)
+        assert False, "a transport that cannot scan must raise, not answer None"
+    except NotImplementedError:
+        pass
+
+
+def test_sh_honours_the_callers_timeout():
+    """The socket's own timeout is 15 s. A caller asking for 60 used to get 15, so a
+    device command that legitimately takes longer read as a dropped daemon."""
+    sock = _RawSocket([_reply(CMD_SH, STATUS_OK, 1, b"ok")])
+    t = _transport_with(sock)
+    assert t.sh("sleep 20", timeout=60) == "ok"
+    assert sock.timeout == 15.0, "the caller's timeout must not leak into later calls"
+

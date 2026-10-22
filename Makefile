@@ -123,26 +123,26 @@ arm64_bins: src/test_target.c src/kfrida_cli.c hookerd_arm64
 hookerd_arm64: hookerd.c
 	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 hookerd: hookerd_arm64
-	cp $(BIN)/$@ /data/local/tmp/hookerd 2>/dev/null || true
+	cp $(BIN)/$< /data/local/tmp/hookerd 2>/dev/null || echo "[!] $@ not pushed: this host has no /data/local/tmp (fine unless you build on the device)" >&2
 
 # The /proc/<pid>/mem pair. These are separate targets because the shot predictor
 # drives them as a pair: read the rack, write an impulse, read it back, restore.
 procwrite_arm64: procwrite.c
 	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 procwrite: procwrite_arm64
-	cp $(BIN)/$@ /data/local/tmp/procwrite 2>/dev/null || true
+	cp $(BIN)/$< /data/local/tmp/procwrite 2>/dev/null || echo "[!] $@ not pushed: this host has no /data/local/tmp (fine unless you build on the device)" >&2
 
 procread_arm64: tools/procread.c
 	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 procread: procread_arm64
-	cp $(BIN)/$@ /data/local/tmp/procread 2>/dev/null || true
+	cp $(BIN)/$< /data/local/tmp/procread 2>/dev/null || echo "[!] $@ not pushed: this host has no /data/local/tmp (fine unless you build on the device)" >&2
 
 # The hardware-breakpoint probe. Kept in the build because it was missing from
 # it: out-of-tree rebuilds drifted and its 4th argument silently changed meaning.
 rdwatch_arm64: rdwatch.c
 	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 rdwatch: rdwatch_arm64
-	cp $(BIN)/$@ /data/local/tmp/rdwatch 2>/dev/null || true
+	cp $(BIN)/$< /data/local/tmp/rdwatch 2>/dev/null || echo "[!] $@ not pushed: this host has no /data/local/tmp (fine unless you build on the device)" >&2
 
 # These four were ALSO missing, which build_verify.sh is what made visible. Every one of
 # them is pushed to the device by a driver, and not one had a make target, so `make`
@@ -158,29 +158,29 @@ rdwatch: rdwatch_arm64
 rdbt_arm64: rdbt.c
 	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 rdbt: rdbt_arm64
-	cp $(BIN)/$@ /data/local/tmp/rdbt 2>/dev/null || true
+	cp $(BIN)/$< /data/local/tmp/rdbt 2>/dev/null || echo "[!] $@ not pushed: this host has no /data/local/tmp (fine unless you build on the device)" >&2
 
 rdwatchd_arm64: rdwatchd.c
 	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 rdwatchd: rdwatchd_arm64
-	cp $(BIN)/$@ /data/local/tmp/rdwatchd 2>/dev/null || true
+	cp $(BIN)/$< /data/local/tmp/rdwatchd 2>/dev/null || echo "[!] $@ not pushed: this host has no /data/local/tmp (fine unless you build on the device)" >&2
 
 rdmulti_arm64: rdmulti.c
 	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 rdmulti: rdmulti_arm64
-	cp $(BIN)/$@ /data/local/tmp/rdmulti 2>/dev/null || true
+	cp $(BIN)/$< /data/local/tmp/rdmulti 2>/dev/null || echo "[!] $@ not pushed: this host has no /data/local/tmp (fine unless you build on the device)" >&2
 
 rdsample_arm64: rdsample.c
 	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 rdsample: rdsample_arm64
-	cp $(BIN)/$@ /data/local/tmp/rdsample 2>/dev/null || true
+	cp $(BIN)/$< /data/local/tmp/rdsample 2>/dev/null || echo "[!] $@ not pushed: this host has no /data/local/tmp (fine unless you build on the device)" >&2
 
 # The thread scanner: one breakpoint per thread, counted in the kernel. Same reasoning
 # as rdwatch above -- these drift if they are not in the build.
 tidscan_arm64: tidscan.c
 	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 tidscan: tidscan_arm64
-	cp $(BIN)/$@ /data/local/tmp/tidscan 2>/dev/null || true
+	cp $(BIN)/$< /data/local/tmp/tidscan 2>/dev/null || echo "[!] $@ not pushed: this host has no /data/local/tmp (fine unless you build on the device)" >&2
 
 # The .text-free hook pair: onleave2 is the hook, pt_spin is the target it is verified
 # against. In the build for the same reason as rdwatch above -- a probe that is not built
@@ -195,14 +195,14 @@ tidscan: tidscan_arm64
 holdbyte_arm64: holdbyte.c
 	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 holdbyte: holdbyte_arm64
-	cp $(BIN)/$@ /data/local/tmp/holdbyte 2>/dev/null || true
+	cp $(BIN)/$< /data/local/tmp/holdbyte 2>/dev/null || echo "[!] $@ not pushed: this host has no /data/local/tmp (fine unless you build on the device)" >&2
 
 # The on-device heap walker: finds the object whose +0x4D0 is a shot object, reading
 # /proc/PID/mem at native speed instead of one adb round trip per megabyte.
 ctrlscan_arm64: ctrlscan.c
 	${ANDROID_CC} -O2 -Wall -o $(BIN)/$@ $<
 ctrlscan: ctrlscan_arm64
-	cp $(BIN)/$@ /data/local/tmp/ctrlscan 2>/dev/null || true
+	cp $(BIN)/$< /data/local/tmp/ctrlscan 2>/dev/null || echo "[!] $@ not pushed: this host has no /data/local/tmp (fine unless you build on the device)" >&2
 
 # ptrace_onleave is the older tracer behind hooker/ptraceleave.py, kept because it is what
 # the .text-free write was first proven with. build_verify.sh flagged it as MISSING, which
@@ -212,7 +212,7 @@ ctrlscan: ctrlscan_arm64
 ptrace_onleave_arm64: ptrace_onleave.c
 	${ANDROID_CC} -O1 -g -Wall -o $(BIN)/$@ $<
 ptrace_onleave: ptrace_onleave_arm64
-	cp $(BIN)/$@ /data/local/tmp/ptrace_onleave 2>/dev/null || true
+	cp $(BIN)/$< /data/local/tmp/ptrace_onleave 2>/dev/null || echo "[!] $@ not pushed: this host has no /data/local/tmp (fine unless you build on the device)" >&2
 
 onleave2: onleave2.c
 	${ANDROID_CC} -O1 -g -Wall -o $(BIN)/$@ $<
@@ -249,7 +249,7 @@ pt_target_call: pt_target_call.c
 btvia_arm64: btvia.c
 	${ANDROID_CC} -O1 -g -Wall -o $(BIN)/$@ $<
 btvia: btvia_arm64
-	cp $(BIN)/$@ /data/local/tmp/btvia 2>/dev/null || true
+	cp $(BIN)/$< /data/local/tmp/btvia 2>/dev/null || echo "[!] $@ not pushed: this host has no /data/local/tmp (fine unless you build on the device)" >&2
 
 btshape_arm64: btshape.c
 	${ANDROID_CC} -O1 -g -Wall -o $(BIN)/$@ $<

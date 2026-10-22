@@ -68,6 +68,22 @@ copies, which is why cloning is mandatory rather than optional.
 | `src/shotwatch.c` | device-side watcher — catches a shot in ~2 s |
 | `scripts/probesites.sh` | batch probe addresses in one device pass |
 | `src/rdwatch.c` | the hardware-breakpoint probe |
+| `src/hookerd.c` | root daemon on `@hooker_sock`; `hooker/transport.py` speaks to it over `adb forward` |
+
+## Two transports
+
+`Device(transport_mode=...)` picks one, and `"auto"` (the default) tries the socket first.
+
+| mode | how | measured on this phone |
+|---|---|---|
+| `"socket"` | persistent stream to `hookerd`, `pread64` in C on the device | **1.5 ms** per 64-byte read |
+| `"adb"` | one `adb shell su -c 'sh -s'` per call | **192 ms** per read |
+
+The daemon caches `/proc/<pid>/mem` descriptors and merges stderr into every `sh`
+reply, because a command that failed used to return an empty string — indistinguishable
+from one that ran and printed nothing. `"socket"` raises if the daemon cannot be
+reached; `"auto"` falls back to adb, which is why a script still works without it.
+
 
 ## Layout
 

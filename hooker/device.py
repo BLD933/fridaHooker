@@ -105,18 +105,26 @@ class Device:
     @property
     def transport(self):
         """Active transport for device I/O (SocketTransport or AdbTransport fallback)."""
-        if self._transport is None:
+        if getattr(self, "_transport", None) is None:
             from .transport import SocketTransport, AdbTransport
-            if self.transport_mode in ("socket", "auto"):
-                sock = SocketTransport(self._adb, serial=self.serial, sukey=self.sukey)
+            # "adb", not "auto": a Device built with __new__ never ran __init__, so it
+            # has no transport_mode at all -- and it is a test fixture that stubbed
+            # sh() on purpose. Guessing "auto" there dialled the real hookerd on an
+            # attached phone, and three write_mem tests failed against a live daemon.
+            mode = getattr(self, "transport_mode", "adb")
+            adb = getattr(self, "_adb", ["adb"])
+            serial = getattr(self, "serial", "")
+            sukey = getattr(self, "sukey", "")
+            if mode in ("socket", "auto"):
+                sock = SocketTransport(adb, serial=serial, sukey=sukey)
                 if sock.connect():
                     self._transport = sock
-                elif self.transport_mode == "socket":
+                elif mode == "socket":
                     raise ConnectionError("failed to connect to hookerd with transport_mode='socket'")
                 else:
-                    self._transport = AdbTransport(self._adb, sukey=self.sukey)
+                    self._transport = AdbTransport(adb, sukey=sukey, sh_func=self.__dict__.get("sh"))
             else:
-                self._transport = AdbTransport(self._adb, sukey=self.sukey)
+                self._transport = AdbTransport(adb, sukey=sukey, sh_func=self.__dict__.get("sh"))
         return self._transport
 
     # ---------------------------------------------------------------- shell

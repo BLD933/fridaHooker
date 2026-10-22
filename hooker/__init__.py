@@ -72,7 +72,7 @@ finding and a non-finding four times in this project.
   HOST-UNIT-TESTED ONLY -- never run against a phone
     SymbolTable, ModuleMap, RegionMap, mask_for, Violation, KpmError, capture_live,
     replay, replay_multi, save_capture, load_capture, save_recording, Resolver,
-    LibSymbols, resolver,
+    LibSymbols, resolver, BaseTransport, SocketTransport, AdbTransport,
     ParseError, MemoryReadError, ResolveError.
     The last four DID read a real mapped libc off the device (4168 symbols from the
     game's own symtab), but only the lookup path -- no hook was ever built from a symbol

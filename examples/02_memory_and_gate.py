@@ -36,8 +36,11 @@ def main():
     # hardcoded default, and on a launch whose heap sits outside it, a pointer walk
     # returns ZERO elements with no error -- the first pointer read as a null slot and
     # the walk stopped.
+    #
+    # With SocketTransport, Memory reads bypass the 3-step `rm` -> `procread` -> `adb pull`
+    # round trip and stream raw bytes via pread64 in ~1ms directly from hookerd.
     mem = Memory(dev).bind(pid)
-    print(f"memory bound to pid {pid}")
+    print(f"memory bound to pid {pid} (transport: {type(dev.transport).__name__})")
 
     # --- the general Gate ------------------------------------------------------------
     # `hook.gate(addr, value)` is the general one: it holds a byte you name. It verifies

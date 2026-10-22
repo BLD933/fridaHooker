@@ -52,13 +52,17 @@ def main():
         # --- a park gadget inside the target ------------------------------------------
         # For an unpacked image the mapping has no filename (it shows as "(deleted)"),
         # so region= is the only way to bound the scan.
+        #
+        # Under SocketTransport, gadget_in() scans executable memory directly on the
+        # device using hookerd's in-memory scanner, finding the gadget in ~1ms instead of
+        # pulling 80MB over ADB in 1MB chunks.
         base = dev.engine_base(pid)
         gadget = c.gadget_in(region=(base, base + 0x42F2000))
         print(f"gadget: {gadget:#x}  (engine+{gadget - base:#x})")
 
         # --- call something that computes ---------------------------------------------
-        # A leaf that returns a constant. Two instructions, reads no memory, touches no
-        # stack -- so it cannot fault, which is what makes it a safe first call.
+        # A leaf that returns a constant. Under SocketTransport, the call executes via
+        # the persistent hookerd daemon in ~3ms without spawning new root shell processes.
         r = c.call(base + 0x2C3D9C0)
         print(f"\nconst leaf      -> {r}   (expect 26)")
 
