@@ -500,9 +500,17 @@ class AdbTransport(BaseTransport):
             spans.append((lo, hi))
         else:
             maps = self.sh(f"cat /proc/{pid}/maps 2>/dev/null")
+            if not maps.strip():
+                raise RuntimeError(
+                    f"could not read /proc/{pid}/maps, so there is no list of ranges to "
+                    "scan. Reporting an empty result here would read as 'the pattern is "
+                    "not in memory', which is a different and much worse claim.")
             for line in maps.splitlines():
                 parts = line.split()
-                if len(parts) >= 2 and parts[1].startswith("r"):
+                # perms[3] == 's' is SWAP-BACKED. Reading those faults pages in from
+                # swap; a whole-process sweep of them is what drove this device into
+                # LMK and killed the game. No .text lives there. Mirrors hookerd.c.
+                if len(parts) >= 2 and parts[1].startswith("r") and parts[1][3] != "s":
                     try:
                         a, b = (int(x, 16) for x in parts[0].split("-"))
                         spans.append((a, b))

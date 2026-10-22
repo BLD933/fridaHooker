@@ -117,7 +117,50 @@ def test_a_cold_socket_still_gets_the_request_timeout():
         "the scan's deadline was applied to the pre-connect None socket and lost")
 
 
-# ---------------------------------------------------------------- patch guard
+# ---------------------------------------------------------------- swap-backed ranges
+
+def test_a_whole_process_scan_skips_swap_backed_ranges():
+    """pread64 on an "r--s"/"rw-s" mapping FAULTS EVERY PAGE IN FROM SWAP, so a
+    whole-process scan stops being a read and becomes a swap-in of hundreds of MB.
+    Measured live: systemui carries 806 MB of its 2191 MB readable space swap-backed,
+    and a full sweep of the game (3410 MB) pulled the phone into LMK -- ~25 processes
+    killed, the game among them.
+
+    No hookable code lives in a swapped-out page: .text is file-backed and resident.
+    """
+    from hooker.transport import AdbTransport
+
+    maps = """\
+1000-2000 r--p 00000000 00:00 0 /system/lib64/libc.so
+2000-3000 r-xp 00001000 00:00 0 /system/lib64/libc.so
+3000-4000 r--s 00000000 00:00 0 [anon:swap-thing]
+4000-5000 rw-s 00000000 00:00 0 /dev/ashmem/foo
+5000-6000 rw-p 00000000 00:00 0 [heap]
+"""
+    t = AdbTransport(adb_cmd=["true"], sh_func=lambda cmd, **k: maps)
+
+    seen = []
+    real_read = AdbTransport.read_mem
+
+    def spy(self, pid, addr, n):
+        seen.append(addr)
+        return b"\x00" * n
+    AdbTransport.read_mem = spy
+    try:
+        t.mem_scan(1234, pattern=b"\xaa\xbb", max_hits=1)
+    finally:
+        AdbTransport.read_mem = real_read
+
+    assert seen, "the scan read nothing at all"
+    for addr in seen:
+        assert not (0x3000 <= addr < 0x5000), (
+            f"scanned {addr:#x}, which is inside a swap-backed mapping")
+    assert any(0x1000 <= a < 0x3000 for a in seen), (
+        "the scan never touched the ordinary readable ranges")
+    assert any(0x5000 <= a < 0x6000 for a in seen), (
+        "the scan never touched the heap")
+
+
 
 class _MapsDevice:
     def __init__(self, maps):

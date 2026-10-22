@@ -430,7 +430,16 @@ static void handle_mem_scan(int client_fd, const struct hk_hdr *hdr, const uint8
                 char perms[16] = {0};
                 uint64_t a = 0, b = 0;
                 if (sscanf(line, "%" SCNx64 "-%" SCNx64 " %15s", &a, &b, perms) >= 2) {
-                    if (perms[0] == 'r') {
+                    /* SKIP SWAP-BACKED RANGES ("r--s", "rw-s", "r-xs").
+                     * pread64 on one faults every page in from swap, so a whole-process
+                     * scan stops being a read and becomes a swap-in of hundreds of MB.
+                     * Measured on this device: systemui alone has 806 MB of its 2191 MB
+                     * readable space swap-backed, and the phone sits at ~35 MB MemFree
+                     * with swap nearly exhausted -- a full sweep of the game's 3.4 GB
+                     * pulled the whole device into LMK and killed ~25 processes,
+                     * the game among them. No code to hook lives in a swapped-out
+                     * anonymous page: .text is file-backed and always resident. */
+                    if (perms[0] == 'r' && perms[3] != 's') {
                         scan_range(mem_fd, a, b, pat, mask, req->pat_len, hits, max_hits, &hit_count, chunk_buf, CHUNK_SZ);
                     }
                 }
