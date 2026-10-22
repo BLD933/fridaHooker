@@ -74,7 +74,8 @@ finding and a non-finding four times in this project.
     replay, replay_multi, save_capture, load_capture, save_recording, Resolver,
     LibSymbols, resolver, BaseTransport, SocketTransport, AdbTransport, FpsimdResult,
     demangle, ParseError, MemoryReadError, ResolveError, parse_aob, ThreadWatcher,
-    ThreadInfo, StructView, Struct, Field.
+    ThreadInfo, StructView, Struct, Field, MemoryScanner, dump_vtable, inspect_object,
+    VMethod, VTableInfo, FieldInfo, ObjectLayout.
     The last four DID read a real mapped libc off the device (4168 symbols from the
     game's own symtab), but only the lookup path -- no hook was ever built from a symbol
     they resolved. RegionMap and ModuleMap classification edges are fixtures.
@@ -129,6 +130,8 @@ from .so import SoFile, SoError
 from .transport import BaseTransport, SocketTransport, AdbTransport, FpsimdResult
 from .demangle import demangle
 from .types import StructView, Struct, Field
+from .scanner import MemoryScanner
+from .rtti import dump_vtable, inspect_object, VMethod, VTableInfo, FieldInfo, ObjectLayout
 
 __all__ = [
     "Hook", "Device", "Memory", "Watch", "WatchResult", "Gate", "mask_for",
@@ -142,4 +145,5 @@ __all__ = [
     "ParseError", "MemoryReadError",
     "BaseTransport", "SocketTransport", "AdbTransport", "FpsimdResult",
     "demangle", "parse_aob", "ThreadWatcher", "ThreadInfo", "StructView", "Struct", "Field",
+    "MemoryScanner", "dump_vtable", "inspect_object", "VMethod", "VTableInfo", "FieldInfo", "ObjectLayout",
 ]

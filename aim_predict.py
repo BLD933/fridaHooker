@@ -127,6 +127,15 @@ def run_sim(cue, vx, vy, target, out_path):
         print("the simulation failed (exit %d):" % sim.returncode)
         print((sim.stdout + sim.stderr)[-1200:])
         return sim.returncode
+    # RE-EMIT the sim's own report. sample_traj prints "target potted: yes|no" and the
+    # callers decide whether to fire from it -- play_game greps this process's stdout
+    # for exactly that line. Capturing the sim (needed to check its exit code) swallowed
+    # it, so every pot read as a miss and the loop fell through to a safety every round.
+    # A regression that looks like "the clone got worse at potting" and is really
+    # "the clone's verdict never reached the caller".
+    out = sim.stdout or ""
+    if out:
+        print(out.rstrip())
     subprocess.run([sys.executable, os.path.join(HERE, "probes", "draw_paths.py"),
                     out_path, "-o", out_path.replace(".json", ".png")])
     return 0

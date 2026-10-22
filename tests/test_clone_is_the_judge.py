@@ -90,10 +90,55 @@ def test_play_game_will_not_fire_on_a_no_shot():
         assert PG.clone_pots(13, "TR", 450.0) is None
 
 
+def test_aim_predict_re_emits_the_sims_verdict(capsys):
+    """The sim's report must reach this process's stdout.
+
+    run_sim captures sample_traj to read its exit code, and the capture swallowed the
+    "target potted: yes" line that play_game greps for. Every pot then read as a miss
+    and the loop played a safety every round -- which looks like the clone got worse at
+    potting, not like a verdict that never arrived.
+    """
+    sys.path.insert(0, ROOT)
+    import aim_predict as AP
+
+    def run(cmd, **kw):
+        if any("sample_traj" in str(x) for x in cmd):
+            return subprocess.CompletedProcess(cmd, 0, POTTED_TEXT, "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    cue = {"x": -63.5, "y": 0.0, "state": 1, "id": 0}
+    with mock.patch.object(AP.subprocess, "run", run):
+        AP.run_sim(cue, 449.8, -13.3, 13, "/tmp/_t.json")
+
+    assert "target potted: yes" in capsys.readouterr().out, (
+        "the sim's verdict did not reach stdout, so no caller can see it")
+
+
 def test_play_game_fires_on_a_genuine_pot():
     """The guard must not swallow real answers, or it just disables potting."""
     with mock.patch.object(PG.subprocess, "run", _fake_run(0, POTTED_TEXT)) as _:
         assert PG.clone_pots(13, "TR", 450.0) == (449.80, -13.30)
+
+
+def test_the_whole_chain_pots(tmp_path, capsys):
+    """aim_predict's verdict, as play_game sees it, end to end through both layers."""
+    sys.path.insert(0, ROOT)
+    import aim_predict as AP
+
+    def run(cmd, **kw):
+        if any("sample_traj" in str(x) for x in cmd):
+            return subprocess.CompletedProcess(cmd, 0, POTTED_TEXT, "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    cue = {"x": -63.5, "y": 0.0, "state": 1, "id": 0}
+    with mock.patch.object(AP.subprocess, "run", run):
+        AP.run_sim(cue, 449.8, -13.3, 13, str(tmp_path / "t.json"))
+    emitted = capsys.readouterr().out
+
+    with mock.patch.object(PG.subprocess, "run",
+                           _fake_run(0, emitted)):
+        assert PG.clone_pots(13, "TR", 450.0) == (449.80, -13.30), (
+            "the verdict reached stdout but play_game could not act on it")
 
 
 def test_aim_predict_draws_only_after_a_clean_simulation():

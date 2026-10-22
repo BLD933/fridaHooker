@@ -510,6 +510,24 @@ class Memory:
         pat = struct.pack(fmt, val)
         return self.scan(pat, region=region, max_hits=max_hits, pid=pid)
 
+    def scanner(self, data_type: str = "f32", region: str | tuple[int, int] = "anon", pid=None):
+        """Create a stateful multi-pass differential memory scanner bound to this process."""
+        from .scanner import MemoryScanner
+        p = self._pid(pid)
+        return MemoryScanner(self, pid=p, data_type=data_type, region=region)
+
+    def dump_vtable(self, addr: int, pid=None, max_methods: int = 64):
+        """Inspect and dump virtual method table and Itanium C++ RTTI metadata."""
+        from .rtti import dump_vtable
+        p = self._pid(pid)
+        return dump_vtable(self, addr, pid=p, max_methods=max_methods)
+
+    def inspect_object(self, addr: int, size: int = 0x80, class_name: str | None = None, pid=None):
+        """Classify and reconstruct member fields and vtable of an object instance in memory."""
+        from .rtti import inspect_object
+        p = self._pid(pid)
+        return inspect_object(self, addr, size=size, class_name=class_name, pid=p)
+
     # ---------------------------------------------------------------- protection & patching
 
     def protect(self, addr: int, size: int, prot: str | int = "rwx", pid=None,

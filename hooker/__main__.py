@@ -18,6 +18,8 @@ from .demangle import demangle
 from .device import Device
 from .hook import Hook
 from .memory import Memory
+from .rtti import dump_vtable, inspect_object
+from .scanner import MemoryScanner
 from .watch import Watch
 
 
@@ -47,7 +49,10 @@ def _build_banner(package: str, pid: str, dev: Device, hook: Hook, tid: int | No
         "    - mods     : ModuleMap (mods['libc.so'], mods.libc_so.base)",
         "    - watch    : Watch instance (trap, sample, read_fpsimd)",
         "    - call     : Call instance (call, load_so)",
+        "    - scanner  : MemoryScanner (scanner.first(), scanner.next('decreased'))",
         "    - demangle : Itanium C++ demangler: demangle('_ZN...')",
+        "    - dump_vtable : dump_vtable(vtable_addr) -> VTableInfo & RTTI",
+        "    - inspect_object : inspect_object(obj_addr) -> ObjectLayout & StructView",
         "=" * 64,
     ]
     return "\n".join(lines)
@@ -160,12 +165,16 @@ def main(argv=None):
         "mods": mods,
         "watch": watch,
         "call": call,
+        "scanner": hook.scanner(),
         "demangle": demangle,
+        "dump_vtable": lambda addr, **kw: dump_vtable(mem, addr, **kw),
+        "inspect_object": lambda addr, **kw: inspect_object(mem, addr, **kw),
         "Device": Device,
         "Hook": Hook,
         "Call": Call,
         "Watch": Watch,
         "Memory": Memory,
+        "MemoryScanner": MemoryScanner,
     }
 
     banner = _build_banner(args.package, str(pid), dev, hook, args.tid)

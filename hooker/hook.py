@@ -632,3 +632,20 @@ class Hook:
         """Hold any byte, for the duration of a block."""
         return Gate(self, addr, value, secs)
 
+    # ---------------------------------------------------------------- memory analysis & RTTI
+
+    def scanner(self, data_type: str = "f32", region: str | tuple[int, int] = "anon"):
+        """Create a stateful multi-pass differential memory scanner bound to this process."""
+        self._bind_memory(self.pid)
+        return self.memory.scanner(data_type=data_type, region=region)
+
+    def dump_vtable(self, addr: int, max_methods: int = 64):
+        """Inspect and dump virtual method table and Itanium C++ RTTI metadata."""
+        self._bind_memory(self.pid)
+        return self.memory.dump_vtable(addr, max_methods=max_methods)
+
+    def inspect_object(self, addr: int, size: int = 0x80, class_name: str | None = None):
+        """Classify and reconstruct member fields and vtable of an object instance in memory."""
+        self._bind_memory(self.pid)
+        return self.memory.inspect_object(addr, size=size, class_name=class_name)
+
