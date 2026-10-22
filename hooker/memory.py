@@ -219,6 +219,10 @@ class Memory:
 
     # ----------------------------------------------------------------- write
 
+    def write(self, addr: int, data: bytes, pid=None) -> None:
+        """Write raw bytes into the target process at addr."""
+        self.device.write_mem(self._pid(pid), addr, data)
+
     def write_int32(self, addr: int, val: int, pid=None) -> None:
         self.device.write_mem(self._pid(pid), addr, struct.pack("<i", val))
 
@@ -445,3 +449,222 @@ class Memory:
             if self.read(a, len(blob), pid) != blob:
                 bad.append(a)
         return bad
+
+    # ----------------------------------------------------------------- scanning
+
+    def scan(self, pattern: bytes | str, mask: bytes | str | None = None,
+             region: tuple[int, int] | None = None, max_hits: int = 64,
+             pid=None) -> list[int]:
+        """Scan process memory for a byte pattern natively on device.
+
+        `pattern` may be raw bytes (e.g. b"\x7fELF"), an IDA/CheatEngine AOB string
+        with wildcards (e.g. "48 89 ?? 24 ??"), or a hex string.
+        `region` is an optional (lo, hi) address tuple; if None, scans all readable mappings.
+        Returns a list of matching virtual addresses.
+        """
+        p = self._pid(pid)
+        if isinstance(pattern, str):
+            if mask is None:
+                pat_bytes, mask_bytes = parse_aob(pattern)
+            else:
+                # explicit mask: the pattern is literal ASCII, not hex
+                pat_bytes = pattern.encode("utf-8")
+                mask_bytes = bytes(mask) if isinstance(mask, (bytes, bytearray)) \
+                    else mask.encode("utf-8")
+            if len(mask_bytes) != len(pat_bytes):
+                raise ValueError(
+                    f"mask length ({len(mask_bytes)}) must match pattern length "
+                    f"({len(pat_bytes)})")
+        else:
+            pat_bytes = bytes(pattern)
+            if mask is None:
+                mask_bytes = b"\xff" * len(pat_bytes)
+            else:
+                mask_bytes = bytes(mask)
+        if not pat_bytes:
+            raise ValueError("empty pattern: a scan for nothing matches everything")
+
+        lo = region[0] if region else 0
+        hi = region[1] if region else 0
+        return self.device.mem_scan(p, pattern=pat_bytes, mask=mask_bytes, lo=lo, hi=hi, max_hits=max_hits)
+
+    def scan_float(self, val: float, region: tuple[int, int] | None = None,
+                   precision: str = "double", max_hits: int = 64, pid=None) -> list[int]:
+        """Scan memory for a float constant. precision is 'double' (8 bytes) or 'single' (4 bytes)."""
+        fmt = "<d" if precision.lower() in ("double", "f64", "64") else "<f"
+        pat = struct.pack(fmt, val)
+        return self.scan(pat, region=region, max_hits=max_hits, pid=pid)
+
+    def scan_int(self, val: int, width: int = 4, signed: bool = True,
+                 region: tuple[int, int] | None = None, max_hits: int = 64, pid=None) -> list[int]:
+        """Scan memory for an integer value (width=1, 2, 4, or 8)."""
+        fmts = {
+            (1, True): "<b", (1, False): "<B",
+            (2, True): "<h", (2, False): "<H",
+            (4, True): "<i", (4, False): "<I",
+            (8, True): "<q", (8, False): "<Q",
+        }
+        fmt = fmts.get((width, signed))
+        if not fmt:
+            raise ValueError(f"unsupported width={width}, signed={signed}")
+        pat = struct.pack(fmt, val)
+        return self.scan(pat, region=region, max_hits=max_hits, pid=pid)
+
+    # ---------------------------------------------------------------- protection & patching
+
+    def protect(self, addr: int, size: int, prot: str | int = "rwx", pid=None,
+                allow_main: bool = True) -> int:
+        """Change protection flags on a memory range in target via in-process mprotect().
+
+        Automatically page-aligns `addr` and `size` to 4096-byte boundaries.
+        `prot` can be string (e.g. 'r', 'rw', 'rx', 'rwx') or numeric PROT_* flags.
+        """
+        p = self._pid(pid)
+        flags = 0
+        if isinstance(prot, int):
+            flags = prot
+        else:
+            prot_str = str(prot).lower()
+            if "r" in prot_str: flags |= 1  # PROT_READ
+            if "w" in prot_str: flags |= 2  # PROT_WRITE
+            if "x" in prot_str: flags |= 4  # PROT_EXEC
+
+        PAGE_SIZE = 4096
+        page_base = addr & ~(PAGE_SIZE - 1)
+        page_end = (addr + size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+        page_len = max(PAGE_SIZE, page_end - page_base)
+
+        from .call import Call
+        with Call(self.device, p, allow_main=allow_main) as c:
+            c.gadget_in()
+            mprotect_addr = c._symbol_in("libc.so", "mprotect")
+            if not mprotect_addr:
+                raise RuntimeError("could not resolve mprotect in libc.so")
+            ret = c.call(mprotect_addr, [page_base, page_len, flags], allow_main=allow_main)
+            if ret != 0:
+                raise RuntimeError(
+                    f"mprotect({page_base:#x}, {page_len:#x}, {flags:#x}) failed with return code {ret}")
+            return ret
+
+    def patch_insn(self, addr: int, insn: int | bytes, pid=None, allow_main: bool = True,
+                   force_text: bool = False) -> bytes:
+        """Patch an instruction at `addr`, temporarily making the page writable.
+
+        Returns the previous instruction bytes at `addr`.
+
+        REFUSES FILE-BACKED EXECUTABLE PAGES unless force_text=True, and this is not
+        caution, it is measured. AppDome compares the on-disk bytes of an executable
+        file mapping against its in-memory copy; writing there produced a deliberate
+        process exit, no tombstone, no dmesg line, and the game printing "security
+        threat detected" (docs/APPDOME.md). Every route in this repo works precisely
+        because it never touches `.text`. So the default is to raise and say why,
+        rather than to let a one-line helper quietly close the one door that is still
+        open. Anonymous pages (a heap, an RWX page from load_so) are allowed: they have
+        no file behind them to compare against.
+        """
+        p = self._pid(pid)
+        if isinstance(insn, int):
+            raw = struct.pack("<I", insn)
+        else:
+            raw = bytes(insn)
+        old = self.read(addr, len(raw), pid=p)
+        if not force_text and self._file_backed_exec(p, addr):
+            raise RuntimeError(
+                f"{addr:#x} is in a file-backed executable mapping. Writing it is the "
+                f"route that makes AppDome kill the process with 'security threat "
+                f"detected'. Pass force_text=True only if that is what you want; the "
+                f"gate and the call primitive both work without it.")
+        self.protect(addr, len(raw), "rwx", pid=p, allow_main=allow_main)
+        self.device.write_mem(p, addr, raw)
+        self.protect(addr, len(raw), "rx", pid=p, allow_main=allow_main)
+        return old
+
+    def _file_backed_exec(self, p, addr: int) -> bool:
+        """True if addr maps a file AND that mapping is executable.
+
+        A line from /proc/<pid>/maps looks like
+          7f8d745000-7f8d746000 r-xp 00001000 fd:05 1234 /data/app/.../libengine.so
+        The field count is the tell: an anonymous mapping has no `fd:dev inode path`
+        tail, so 5 or fewer fields means nothing to compare against.
+        """
+        try:
+            maps = self.device.sh(f"cat /proc/{p}/maps 2>/dev/null")
+        except Exception:
+            maps = ""
+        for line in (maps or "").splitlines():
+            parts = line.split()
+            if not parts:
+                continue
+            try:
+                lo, hi = (int(x, 16) for x in parts[0].split("-"))
+            except ValueError:
+                continue
+            if not (lo <= addr < hi):
+                continue
+            perms = parts[1] if len(parts) > 1 else ""
+            return "x" in perms and len(parts) >= 6
+        return False
+
+
+def parse_aob(aob: str) -> tuple[bytes, bytes]:
+    """Parse an IDA-style AOB string into (pattern_bytes, mask_bytes).
+
+    Accepts '48 89 ?? 24 ??' and the spaceless '4889??2408' alike. Wildcards are '?',
+    '??' or 'x'/'xx'.
+
+    The spaceless form used to fail outright: the whole string became ONE token and
+    int(tok, 16) raised on the '?'. And a hex-looking string with no wildcards was
+    accepted by Memory.scan() as `bytes.fromhex` ONLY when that happened to succeed --
+    otherwise it fell through to utf-8, so "AAAA" searched for the four ASCII bytes
+    rather than the two bytes 0xAA 0xAA. Ambiguous input is now an error naming both
+    readings instead of a guess, because a scan for the wrong bytes reports zero hits,
+    which in this project always reads as "the thing is not there".
+    """
+    text = aob.strip()
+    if not text:
+        raise ValueError("empty AOB pattern")
+
+    if " " in text or "?" in text or "x" in text.lower():
+        tokens = text.replace("??", " ? ").replace("?", " ? ").split()
+        # "4889??2408" -> split the hex runs so the spanless form parses too
+        expanded = []
+        for tok in tokens:
+            if tok == "?":
+                expanded.append(tok)
+            elif len(tok) > 2 and len(tok) % 2 == 0:
+                expanded.extend(tok[i:i + 2] for i in range(0, len(tok), 2))
+            else:
+                expanded.append(tok)
+        tokens = []
+        for tok in expanded:
+            # a hex run may itself contain a wildcard pair
+            if len(tok) > 2 and ("?" in tok or "xx" in tok.lower()):
+                tokens.extend(tok.replace("xx", " ? ").replace("XX", " ? ")
+                              .replace("??", " ? ").replace("?", " ? ").split())
+            else:
+                tokens.append(tok)
+
+        pat = bytearray()
+        mask = bytearray()
+        for tok in tokens:
+            if tok == "?" or tok.lower() == "xx":
+                pat.append(0x00)
+                mask.append(0x00)
+                continue
+            if len(tok) != 2:
+                raise ValueError(
+                    f"AOB token {tok!r} is not one byte. Use '48 89 ??' or '4889??', "
+                    f"not a mixed form.")
+            try:
+                val = int(tok, 16)
+            except ValueError:
+                raise ValueError(f"AOB token {tok!r} is not hex") from None
+            pat.append(val)
+            mask.append(0xFF)
+        return bytes(pat), bytes(mask)
+
+    if len(text) % 2 != 0:
+        raise ValueError(
+            f"{text!r} is odd-length, so it is neither hex bytes nor an AOB with "
+            f"wildcards. Pass b'...' for raw bytes.")
+    return bytes.fromhex(text), b"\xff" * (len(text) // 2)

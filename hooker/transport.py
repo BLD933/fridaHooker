@@ -25,6 +25,7 @@ CMD_SCAN_GADGET = 0x0004
 CMD_CALL = 0x0005
 CMD_SH = 0x0006
 CMD_READ_FPSIMD = 0x0007
+CMD_MEM_SCAN = 0x0008
 
 STATUS_OK = 0x0000
 STATUS_ERR = 0x0001
@@ -136,6 +137,12 @@ class BaseTransport(ABC):
     def read_fpsimd(self, pid: int, tid: int = 0) -> FpsimdResult | None:
         """Read 528-byte ARM64 NT_PRFPREG state (d0..d31, s0..s31, fpsr, fpcr)."""
         raise NotImplementedError("read_fpsimd is not implemented on this transport")
+
+    def mem_scan(self, pid: int | str, lo: int = 0, hi: int = 0,
+                 pattern: bytes = b"", mask: bytes | None = None,
+                 max_hits: int = 64) -> list[int]:
+        """Scan target process memory for byte pattern. Returns matching virtual addresses."""
+        raise NotImplementedError("mem_scan is not implemented on this transport")
 
 
 class SocketTransport(BaseTransport):
@@ -328,6 +335,48 @@ class SocketTransport(BaseTransport):
             raise RuntimeError(f"hookerd read_fpsimd: status {status:#x}")
         return parse_fpsimd(payload)
 
+    def mem_scan(self, pid: int | str, lo: int = 0, hi: int = 0,
+                 pattern: bytes = b"", mask: bytes | None = None,
+                 max_hits: int = 64, timeout: float | None = None) -> list[int]:
+        """Scan target memory for a byte pattern, in C, on the device.
+
+        IT RUNS WITH NO DEADLINE BY DEFAULT, and that is deliberate. The socket's
+        per-request timeout is 15 s (the value connect() sets), and a scan of every
+        readable mapping is not 15 s of work: the live game has 3410 MB readable, and
+        measured throughput is 37 MB/s, so a full sweep is ~92 s. Left on the default,
+        every full-heap scan died at 15 s with a ConnectionError that reads as "the
+        daemon dropped" rather than "the scan was bigger than the deadline" -- and the
+        Measurement says zero hits were found. So the deadline is the caller's to
+        choose, and None means wait for the answer.
+        """
+        raw_pat = bytes(pattern)
+        if not raw_pat:
+            return []
+        if mask is None:
+            raw_mask = b"\xff" * len(raw_pat)
+        else:
+            raw_mask = bytes(mask)
+            if len(raw_mask) != len(raw_pat):
+                raise ValueError(
+                    f"mask length ({len(raw_mask)}) must match pattern length ({len(raw_pat)})")
+        req = struct.pack("<IQQII", int(pid), int(lo), int(hi), len(raw_pat), int(max_hits)) + raw_pat + raw_mask
+        old = self._sock.gettimeout() if self._sock is not None else None
+        try:
+            if self._sock is not None:
+                self._sock.settimeout(timeout)      # None = block until the reply lands
+            status, payload = self._send_recv(CMD_MEM_SCAN, req)
+        finally:
+            if self._sock is not None:
+                self._sock.settimeout(old)
+        if status == STATUS_NOTFOUND:
+            return []
+        if status != STATUS_OK:
+            raise RuntimeError(f"hookerd mem_scan: status {status:#x}")
+        if len(payload) % 8 != 0:
+            raise RuntimeError(f"hookerd mem_scan: payload length {len(payload)} not a multiple of 8")
+        count = len(payload) // 8
+        return list(struct.unpack(f"<{count}Q", payload))
+
     def sh(self, cmd: str, timeout: int = 60, tries: int = 3) -> str:
         req = cmd.encode()
         # Honour the caller's timeout. The socket's own is 15 s, so before this a
@@ -420,3 +469,60 @@ class AdbTransport(BaseTransport):
         if len(data) < 520:
             return None
         return parse_fpsimd(data)
+
+    def mem_scan(self, pid: int | str, lo: int = 0, hi: int = 0,
+                 pattern: bytes = b"", mask: bytes | None = None,
+                 max_hits: int = 64) -> list[int]:
+        raw_pat = bytes(pattern)
+        if not raw_pat:
+            return []
+        if mask is None:
+            raw_mask = b"\xff" * len(raw_pat)
+        else:
+            raw_mask = bytes(mask)
+            if len(raw_mask) != len(raw_pat):
+                raise ValueError(
+                    f"mask length ({len(raw_mask)}) must match pattern length ({len(raw_pat)})")
+        spans = []
+        if lo != 0 or hi != 0:
+            spans.append((lo, hi))
+        else:
+            maps = self.sh(f"cat /proc/{pid}/maps 2>/dev/null")
+            for line in maps.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].startswith("r"):
+                    try:
+                        a, b = (int(x, 16) for x in parts[0].split("-"))
+                        spans.append((a, b))
+                    except ValueError:
+                        pass
+        hits = []
+        chunk_sz = 64 * 1024
+        pat_len = len(raw_pat)
+        for a, b in spans:
+            cur = a
+            while cur < b and len(hits) < max_hits:
+                want = min(chunk_sz, b - cur)
+                chunk = self.read_mem(pid, cur, want)
+                if not chunk or len(chunk) < pat_len:
+                    cur = (cur + 4096) & ~0xFFF
+                    if cur <= a:
+                        cur += 4096
+                    continue
+                max_i = len(chunk) - pat_len
+                p0 = raw_pat[0] & raw_mask[0]
+                m0 = raw_mask[0]
+                for i in range(max_i + 1):
+                    if (chunk[i] & m0) != p0:
+                        continue
+                    match = True
+                    for k in range(1, pat_len):
+                        if (chunk[i + k] & raw_mask[k]) != (raw_pat[k] & raw_mask[k]):
+                            match = False
+                            break
+                    if match:
+                        hits.append(cur + i)
+                        if len(hits) >= max_hits:
+                            break
+                cur += (len(chunk) - (pat_len - 1))
+        return hits

@@ -73,7 +73,8 @@ finding and a non-finding four times in this project.
     SymbolTable, ModuleMap, RegionMap, mask_for, Violation, KpmError, capture_live,
     replay, replay_multi, save_capture, load_capture, save_recording, Resolver,
     LibSymbols, resolver, BaseTransport, SocketTransport, AdbTransport, FpsimdResult,
-    demangle, ParseError, MemoryReadError, ResolveError.
+    demangle, ParseError, MemoryReadError, ResolveError, parse_aob, ThreadWatcher,
+    ThreadInfo, StructView, Struct, Field.
     The last four DID read a real mapped libc off the device (4168 symbols from the
     game's own symtab), but only the lookup path -- no hook was ever built from a symbol
     they resolved. RegionMap and ModuleMap classification edges are fixtures.
@@ -109,12 +110,12 @@ from .gate import Gate
 from .hook import Hook, StaleAddressError
 from .hunter import HotRegion, HotRegionHunter
 from .symbol_resolve import SymbolResolver, ResolveError
-from .memory import Memory, MemoryReadError
+from .memory import Memory, MemoryReadError, parse_aob
 from . import profile
 from .method import Method, Observation, Violation
 from .parse import ParseError
 from .recorder import capture_live, replay, replay_multi, save as save_recording
-from .watch import Watch, WatchResult, mask_for, POOL_SIZE
+from .watch import Watch, WatchResult, mask_for, POOL_SIZE, ThreadWatcher, ThreadInfo
 from .symbols import SymbolTable
 from .modules import ModuleMap
 from .regions import RegionMap
@@ -127,6 +128,7 @@ from .call import Call, CallError
 from .so import SoFile, SoError
 from .transport import BaseTransport, SocketTransport, AdbTransport, FpsimdResult
 from .demangle import demangle
+from .types import StructView, Struct, Field
 
 __all__ = [
     "Hook", "Device", "Memory", "Watch", "WatchResult", "Gate", "mask_for",
@@ -139,5 +141,5 @@ __all__ = [
     "HotRegion", "HotRegionHunter", "SymbolResolver", "ResolveError",
     "ParseError", "MemoryReadError",
     "BaseTransport", "SocketTransport", "AdbTransport", "FpsimdResult",
-    "demangle",
+    "demangle", "parse_aob", "ThreadWatcher", "ThreadInfo", "StructView", "Struct", "Field",
 ]

@@ -33,6 +33,7 @@
 #define CMD_CALL        0x0005
 #define CMD_SH          0x0006
 #define CMD_READ_FPSIMD 0x0007
+#define CMD_MEM_SCAN    0x0008
 
 #define STATUS_OK       0x0000
 #define STATUS_ERR      0x0001
@@ -74,6 +75,18 @@ struct __attribute__((packed)) req_scan_gadget {
     uint32_t word;
     uint64_t lo;
     uint64_t hi;
+};
+
+struct __attribute__((packed)) req_mem_scan {
+    uint32_t pid;
+    uint64_t lo;
+    uint64_t hi;
+    uint32_t pat_len;
+    uint32_t max_hits;
+    /* followed by:
+     * pat_len bytes: pattern
+     * pat_len bytes: mask
+     */
 };
 
 struct __attribute__((packed)) req_call {
@@ -312,6 +325,123 @@ static void handle_scan_gadget(int client_fd, const struct hk_hdr *hdr, const ui
     }
 }
 
+static void scan_range(int mem_fd, uint64_t lo, uint64_t hi,
+                       const uint8_t *pat, const uint8_t *mask, uint32_t pat_len,
+                       uint64_t *hits, uint32_t max_hits, uint32_t *hit_count)
+{
+    if (lo >= hi || *hit_count >= max_hits || pat_len == 0) return;
+
+    const size_t CHUNK_SZ = 64 * 1024;
+    uint8_t *chunk = (uint8_t *)malloc(CHUNK_SZ);
+    if (!chunk) return;
+
+    uint64_t cur = lo;
+    while (cur < hi && *hit_count < max_hits) {
+        size_t want = (hi - cur > CHUNK_SZ) ? CHUNK_SZ : (size_t)(hi - cur);
+        ssize_t n = pread64(mem_fd, chunk, want, (off64_t)cur);
+        if (n < (ssize_t)pat_len) {
+            /* Unmapped or gap: skip forward to the next page boundary */
+            uint64_t next_page = (cur + 4096) & ~0xFFFULL;
+            if (next_page <= cur) next_page = cur + 4096;
+            cur = next_page;
+            continue;
+        }
+
+        size_t max_i = (size_t)n - pat_len;
+        uint8_t p0 = pat[0] & mask[0];
+        uint8_t m0 = mask[0];
+
+        for (size_t i = 0; i <= max_i; i++) {
+            if ((chunk[i] & m0) != p0) continue;
+            int match = 1;
+            for (uint32_t k = 1; k < pat_len; k++) {
+                if ((chunk[i + k] & mask[k]) != (pat[k] & mask[k])) {
+                    match = 0;
+                    break;
+                }
+            }
+            if (match) {
+                hits[(*hit_count)++] = cur + i;
+                if (*hit_count >= max_hits) break;
+            }
+        }
+
+        if (n >= (ssize_t)pat_len) {
+            cur += (n - (pat_len - 1));
+        } else {
+            cur += n;
+        }
+    }
+
+    free(chunk);
+}
+
+static void handle_mem_scan(int client_fd, const struct hk_hdr *hdr, const uint8_t *payload)
+{
+    if (hdr->len < sizeof(struct req_mem_scan)) {
+        send_resp(client_fd, hdr->cmd, STATUS_ERR, hdr->seq, NULL, 0);
+        return;
+    }
+    const struct req_mem_scan *req = (const struct req_mem_scan *)payload;
+    if (req->pat_len == 0 || req->pat_len > 1024) {
+        send_resp(client_fd, hdr->cmd, STATUS_ERR, hdr->seq, NULL, 0);
+        return;
+    }
+    if (hdr->len < sizeof(struct req_mem_scan) + 2 * req->pat_len) {
+        send_resp(client_fd, hdr->cmd, STATUS_ERR, hdr->seq, NULL, 0);
+        return;
+    }
+
+    int mem_fd = get_mem_fd(req->pid);
+    if (mem_fd < 0) {
+        send_resp(client_fd, hdr->cmd, STATUS_ERR, hdr->seq, NULL, 0);
+        return;
+    }
+
+    const uint8_t *pat = payload + sizeof(struct req_mem_scan);
+    const uint8_t *mask = pat + req->pat_len;
+
+    uint32_t max_hits = req->max_hits ? req->max_hits : 64;
+    if (max_hits > 2048) max_hits = 2048;
+
+    uint64_t *hits = (uint64_t *)malloc(max_hits * sizeof(uint64_t));
+    if (!hits) {
+        send_resp(client_fd, hdr->cmd, STATUS_ERR, hdr->seq, NULL, 0);
+        return;
+    }
+
+    uint32_t hit_count = 0;
+    if (req->lo == 0 && req->hi == 0) {
+        /* Scan all readable mapped ranges from /proc/<pid>/maps */
+        char map_path[64];
+        snprintf(map_path, sizeof(map_path), "/proc/%u/maps", req->pid);
+        FILE *fp = fopen(map_path, "r");
+        if (fp) {
+            char line[512];
+            while (fgets(line, sizeof(line), fp) && hit_count < max_hits) {
+                char perms[16] = {0};
+                uint64_t a = 0, b = 0;
+                if (sscanf(line, "%" SCNx64 "-%" SCNx64 " %15s", &a, &b, perms) >= 2) {
+                    if (perms[0] == 'r') {
+                        scan_range(mem_fd, a, b, pat, mask, req->pat_len, hits, max_hits, &hit_count);
+                    }
+                }
+            }
+            fclose(fp);
+        }
+    } else {
+        scan_range(mem_fd, req->lo, req->hi, pat, mask, req->pat_len, hits, max_hits, &hit_count);
+    }
+
+    if (hit_count > 0) {
+        send_resp(client_fd, hdr->cmd, STATUS_OK, hdr->seq, hits, (uint32_t)(hit_count * sizeof(uint64_t)));
+    } else {
+        send_resp(client_fd, hdr->cmd, STATUS_NOTFOUND, hdr->seq, NULL, 0);
+    }
+
+    free(hits);
+}
+
 static void handle_sh(int client_fd, const struct hk_hdr *hdr, const uint8_t *payload)
 {
     /* stderr is MERGED into the reply, deliberately. With plain popen() a command that
@@ -502,6 +632,9 @@ static void serve_client(int client_fd)
             break;
         case CMD_READ_FPSIMD:
             handle_read_fpsimd(client_fd, &hdr, payload);
+            break;
+        case CMD_MEM_SCAN:
+            handle_mem_scan(client_fd, &hdr, payload);
             break;
         default:
             send_resp(client_fd, hdr.cmd, STATUS_ERR, hdr.seq, NULL, 0);

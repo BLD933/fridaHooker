@@ -105,6 +105,19 @@ class Field:
             return None
         return _s.unpack_from(_FMT[self.type], buf, self.off)[0]
 
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return self
+        if hasattr(instance, "_get_field"):
+            return instance._get_field(self.name)
+        return self
+
+    def __set__(self, instance, value):
+        if hasattr(instance, "_set_field"):
+            instance._set_field(self.name, value)
+        else:
+            raise AttributeError(f"cannot set field {self.name!r} on {instance!r}")
+
     def __repr__(self):
         return f"Field({self.off:#x}, {self.type!r}, {self.name!r})"
 
@@ -161,8 +174,139 @@ class Struct:
                 return {"ok": False, "why": problem}
         return {"ok": True, "fields": got}
 
+    def at(self, mem, addr: int, pid=None) -> "StructView":
+        """Bind this struct schema to a memory address, returning an interactive StructView."""
+        return StructView(self, mem, addr, pid=pid)
+
     def __repr__(self):
         return f"<Struct {self.name} {self.size:#x} {len(self.fields)} fields>"
+
+
+def U8(off: int, name: str = None) -> Field: return Field(off, "u8", name)
+def U32(off: int, name: str = None) -> Field: return Field(off, "u32", name)
+def U64(off: int, name: str = None) -> Field: return Field(off, "u64", name)
+def I32(off: int, name: str = None) -> Field: return Field(off, "i32", name)
+def I64(off: int, name: str = None) -> Field: return Field(off, "i64", name)
+def F32(off: int, name: str = None) -> Field: return Field(off, "f32", name)
+def F64(off: int, name: str = None) -> Field: return Field(off, "f64", name)
+def Ptr(off: int, name: str = None) -> Field: return Field(off, "ptr", name)
+
+
+class StructView:
+    """Live interactive view of a struct bound to target process memory.
+
+    Provides high-performance batch-read decoding, attribute access, in-place writes
+    back to target memory, and pretty tabular inspection in the REPL.
+
+    Usage:
+        view = StructView(BALL, mem, addr)
+        # or:
+        view = BALL.at(mem, addr)
+        print(view.pos_x, view.pos_y)
+        view.pos_x = 250.0  # writes back to mem automatically
+        print(view)         # dumps formatted field table
+
+    Declarative subclass usage:
+        class Player(StructView):
+            id = U32(0x00)
+            pos_x = F64(0x18)
+            pos_y = F64(0x20)
+        p = Player.at(mem, addr)
+    """
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        fields = []
+        for k, v in list(cls.__dict__.items()):
+            if isinstance(v, Field):
+                if v.name == f"f{v.off:#x}":
+                    v.name = k
+                fields.append(v)
+        if fields:
+            size = getattr(cls, "size", max(f.off + f.width for f in fields))
+            cls._declared_struct = Struct(cls.__name__, size, fields)
+
+    @classmethod
+    def at(cls, mem, addr: int, pid=None) -> "StructView":
+        struct = getattr(cls, "_declared_struct", None)
+        if struct is None:
+            raise TypeError(f"{cls.__name__} has no declared fields")
+        return cls(struct, mem, addr, pid=pid)
+
+    def __init__(self, struct: Struct, mem, addr: int, pid=None):
+        self._struct = struct
+        self._mem = mem
+        self._addr = addr
+        self._pid = pid
+        self._fields_by_name = {f.name: f for f in struct.fields}
+        self._cache = {}
+        self._ok = False
+        self._why = ""
+        self.refresh()
+
+    @property
+    def addr(self) -> int:
+        return self._addr
+
+    @property
+    def struct(self) -> Struct:
+        return self._struct
+
+    def refresh(self) -> "StructView":
+        """Read the full struct span from memory in ONE single round-trip."""
+        buf = self._mem.read(self._addr, self._struct.size, pid=self._pid)
+        if buf is None:
+            self._cache = {}
+            self._ok = False
+            self._why = f"address {self._addr:#x} unmapped or unreadable"
+            return self
+        decoded = self._struct.decode(buf)
+        self._ok = decoded.get("ok", False)
+        self._why = decoded.get("why", "")
+        self._cache = decoded.get("fields", {})
+        return self
+
+    def _get_field(self, name: str):
+        if not self._ok:
+            raise AttributeError(f"StructView at {self._addr:#x} invalid: {self._why}")
+        return self._cache.get(name)
+
+    def _set_field(self, name: str, value):
+        f = self._fields_by_name[name]
+        raw = _s.pack(_FMT[f.type], value)
+        self._mem.write(self._addr + f.off, raw, pid=self._pid)
+        self._cache[name] = value
+
+    def __getattr__(self, name: str):
+        if name.startswith("_"):
+            return super().__getattribute__(name)
+        if name in self._fields_by_name:
+            return self._get_field(name)
+        return super().__getattribute__(name)
+
+    def __setattr__(self, name: str, value):
+        if name.startswith("_"):
+            super().__setattr__(name, value)
+            return
+        if hasattr(self, "_fields_by_name") and name in self._fields_by_name:
+            self._set_field(name, value)
+            return
+        super().__setattr__(name, value)
+
+    def __getitem__(self, item: str):
+        return getattr(self, item)
+
+    def __setitem__(self, item: str, value):
+        setattr(self, item, value)
+
+    def __repr__(self) -> str:
+        status = "VALID" if self._ok else f"INVALID ({self._why})"
+        lines = [f"<{self._struct.name} @ {self._addr:#x} [{status}]>"]
+        for f in sorted(self._struct.fields, key=lambda x: x.off):
+            val = self._cache.get(f.name)
+            val_str = f"{val:#x}" if isinstance(val, int) and f.type in ("u64", "ptr") else repr(val)
+            lines.append(f"  +{f.off:#04x} {f.name:<16} ({f.type}): {val_str}")
+        return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- the ball

@@ -166,6 +166,11 @@ class Device:
                             f"got {type(data).__name__}")
         self.transport.write_mem(pid, addr, data)
 
+    def mem_scan(self, pid, pattern: bytes, mask: bytes | None = None,
+                 lo: int = 0, hi: int = 0, max_hits: int = 64) -> list[int]:
+        """Scan memory of pid for pattern (with optional byte mask). Returns matching addrs."""
+        return self.transport.mem_scan(pid, lo=lo, hi=hi, pattern=pattern, mask=mask, max_hits=max_hits)
+
     # ---------------------------------------------------------------- layout
 
     def pid_of(self, package: str) -> str | None:
