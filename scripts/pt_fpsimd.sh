@@ -5,7 +5,7 @@
 # mechanism" note is false now that a ptrace backend exists. It is checkable in one run,
 # so it gets checked rather than argued.
 DEV=R9YRB07CKZH
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 BIN=/data/local/tmp/pt_spin
 PROBE=/data/local/tmp/pt_fpsimd
 

@@ -16,7 +16,7 @@
 # md5 the executable before and after, so "nothing was written to .text" is a
 # measurement rather than a claim.
 DEV=172.32.1.94:5555
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 BIN=/data/local/tmp/pt_target
 PROBE=/data/local/tmp/onleave2
 OUT=/data/local/tmp/pt2.out

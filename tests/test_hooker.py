@@ -4165,7 +4165,7 @@ def test_no_module_in_the_tree_references_fpsimd():
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     offenders = []
     for name in ("kfrida.c", "kfshade.c"):
-        path = os.path.join(here, name)
+        path = os.path.join(here, "src", name)
         if not os.path.exists(path):
             continue
         src = open(path).read()
@@ -4342,7 +4342,7 @@ def test_the_module_writes_brk_into_the_target():
     than against a comment about the source."""
     import os
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                        "kfrida.c")
+                        "src", "kfrida.c")
     src = open(path).read()
     # The plant writes the patch site with FOLL_WRITE|FOLL_FORCE.
     assert "KF_FOLL_FORCE" in src, "the BRK plant is expected to force a write"
@@ -4366,7 +4366,7 @@ def test_the_docs_do_not_claim_writes_avoid_text():
 def test_reading_and_writing_are_documented_as_different_mechanisms():
     import os
     md = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                        "ONLEAVE.md")).read()
+                        "docs", "ONLEAVE.md")).read()
     assert "writes the target" in md.lower(), "the table must carry the distinction"
     assert "perf" in md.lower()
     # And the two WRITE methods must each say they touch .text, by name. A reader who
@@ -4459,7 +4459,7 @@ def test_hw_arm_checks_for_an_existing_rule_before_scanning_for_a_free_slot():
     that already has a BRK, and the pool would drain invisibly."""
     import os
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                        "kfrida.c")
+                        "src", "kfrida.c")
     src = open(path).read()
 
     conflict = src.index("if (hw_arm_conflict(paddr, qaddr, &exact))")
@@ -4483,7 +4483,7 @@ def test_the_response_strings_match_hook_func_so_the_commands_cannot_drift():
     so three handlers cannot drift apart."""
     import os
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                        "kfrida.c")
+                        "src", "kfrida.c")
     src = open(path).read()
 
     i_wr = src.index('k_strncmp(args, "write_ret "')

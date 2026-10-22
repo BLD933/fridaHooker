@@ -24,7 +24,7 @@
 #
 # Fourteen, not the 16.89 million an unstripped bound had suggested.
 DEV=172.32.1.94:5555
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 BIN=/data/local/tmp/pt_target
 PROBE=/data/local/tmp/onleave2
 GATE=/data/local/tmp/pt_gate

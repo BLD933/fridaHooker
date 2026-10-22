@@ -2,7 +2,7 @@
 # Does single-stepping ever get back to the target's own code?
 # Decides whether the hook is reachable by stepping at all on this device.
 DEV=172.32.1.94:5555
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 BIN=/data/local/tmp/pt_target
 PROBE=/data/local/tmp/pt_reach
 GATE=/data/local/tmp/pt_gate

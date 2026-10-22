@@ -12,17 +12,17 @@ Session: 2026-10-13, Samsung SM-A037G (Android 13, APatch), com.miniclip.eightba
 >
 > 1. **§5, restore.** Restoring over a real ball struct is not a safe operation once a
 >    ball has pocketed — the block is freed and reused, and the write corrupts its new
->    occupant. Measured, with a crash log. See [`WHY-RESTORE-CRASHES.md`](../WHY-RESTORE-CRASHES.md).
+>    occupant. Measured, with a crash log. See [`WHY-RESTORE-CRASHES.md`](WHY-RESTORE-CRASHES.md).
 > 2. **§9, where the aim is.** The three converging zero-trap probes may survive as
 >    evidence about those code paths; the conclusion drawn from them — that the aim
->    computation is out-of-process — does not follow, and [`AIM-RESEARCH.md`](../AIM-RESEARCH.md) §3 refutes it.
+>    computation is out-of-process — does not follow, and [`AIM-RESEARCH.md`](AIM-RESEARCH.md) §3 refutes it.
 > 3. **§4, `IntegrateBall`.** `0x3A90FD8` is **not** the integrator on the current build
 >    (it decodes as a destructor epilogue). The pinned per-ball integrator is
 >    `engine+0x2C4856C`, read from the engine's own `blr` and confirmed by 144 traps on
->    three separate launches. See [`SIM-FUNCTION.md`](../SIM-FUNCTION.md).
+>    three separate launches. See [`SIM-FUNCTION.md`](SIM-FUNCTION.md).
 >
-> For the current state start with [`ASKING-WORKS.md`](../ASKING-WORKS.md), then
-> [`CONTROL-STATE.md`](../CONTROL-STATE.md).
+> For the current state start with [`ASKING-WORKS.md`](ASKING-WORKS.md), then
+> [`CONTROL-STATE.md`](CONTROL-STATE.md).
 > The retractions section at the end is still the most useful part of this file.
 
 ---
@@ -112,7 +112,7 @@ used to throw away an entire capture.
 |---|---|---|
 | `physics_step` | `0x3A94DD4` | entry gate on `x22+0` |
 | ball fetch | `0x3A94F50` | `ldr x26, [x8, x27, lsl #3]` |
-| `IntegrateBall` | `0x3A90FD8` | **SUPERSEDED — not the integrator on this build.** Real one: `engine+0x2C4856C`. See [`SIM-FUNCTION.md`](../SIM-FUNCTION.md) |
+| `IntegrateBall` | `0x3A90FD8` | **SUPERSEDED — not the integrator on this build.** Real one: `engine+0x2C4856C`. See [`SIM-FUNCTION.md`](SIM-FUNCTION.md) |
 | `RunShotSingleStep` | `0x3A9583C` | one step, `w2 = 1` |
 | `RunShotSingleStepZero` | `0x3A9579C` | one step, `w2 = 0` |
 
@@ -221,7 +221,7 @@ callers" from a wedged database is a lower bound, not absence.**
 ## 9. Where the aim is NOT
 
 > **Partly retracted.** The measurements below stand; the conclusion does not.
-> [`AIM-RESEARCH.md`](../AIM-RESEARCH.md) §3: the cheats reach the aim by nudging a float32 in memory with
+> [`AIM-RESEARCH.md`](AIM-RESEARCH.md) §3: the cheats reach the aim by nudging a float32 in memory with
 > `pwrite`, touching no engine code — which is compatible with the computation being
 > *inside* the engine and merely not called on the paths these probes covered.
 

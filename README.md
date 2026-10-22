@@ -17,7 +17,7 @@ plotted is recorded in `docs/CONSOLIDATED.md` §5.
 
 ## Read this first
 
-Start with **[`ASKING-WORKS.md`](ASKING-WORKS.md)** — a chosen ball, at a chosen position,
+Start with **[`ASKING-WORKS.md`](docs/ASKING-WORKS.md)** — a chosen ball, at a chosen position,
 was pocketed on demand by writing velocity and state through the gate. That is where the
 project currently stands.
 
@@ -54,7 +54,7 @@ was, the freed block is reused, and writing the previous occupant's 384 bytes ov
 corrupts whatever now lives there. The engine then dereferences a heap string as a pointer
 and the process dies on the physics thread. `predict_open.py` still restores and still works
 on an intact rack — but any route that pockets a ball and then restores is unsound. See
-[`WHY-RESTORE-CRASHES.md`](WHY-RESTORE-CRASHES.md). The safe form is to run the shot on
+[`WHY-RESTORE-CRASHES.md`](docs/WHY-RESTORE-CRASHES.md). The safe form is to run the shot on
 copies, which is why cloning is mandatory rather than optional.
 
 ## Tooling
@@ -64,10 +64,28 @@ copies, which is why cloning is mandatory rather than optional.
 | `predict_open.py` | the main event: hold gate, capture, inject, report, restore |
 | `capture_shots.py` | capture real shot outcomes into `captures/`, as a fitted dataset |
 | `predict_shot.py` | library + the `Gate` context manager |
-| `holdbyte.c` | device-side byte writer, SIGALRM-bounded |
-| `shotwatch.c` | device-side watcher — catches a shot in ~2 s |
-| `probesites.sh` | batch probe addresses in one device pass |
-| `rdwatch.c` | the hardware-breakpoint probe |
+| `src/holdbyte.c` | device-side byte writer, SIGALRM-bounded |
+| `src/shotwatch.c` | device-side watcher — catches a shot in ~2 s |
+| `scripts/probesites.sh` | batch probe addresses in one device pass |
+| `src/rdwatch.c` | the hardware-breakpoint probe |
+
+## Layout
+
+| dir | what is in it |
+|---|---|
+| *(repo root)* | the Python drivers and library, and the built probe binaries |
+| `src/` | every C source, including the KPMs |
+| `scripts/` | the shell drivers; `devenv.sh` is sourced by 19 of them |
+| `docs/` | the finding documents, `README-hooker.md` first |
+| `hooker/` | the Python device library imported by the drivers |
+| `archive/` | disproved one-off experiments, kept because the reasoning was wrong |
+| `tests/` | pytest |
+
+The Python stays in the root on purpose: it is one import cluster — 62 files do
+`import predict_shot` — so moving it means a real package rather than a move. The binaries
+stay in the root because every driver pushes a bare name (`/data/local/tmp/rdwatch`);
+`make` builds them from `src/` via `VPATH`.
+
 
 ## Two rules that matter
 
@@ -93,7 +111,7 @@ present as the same silent zero:
 5. **A uid-0 target.** The kernel declines to schedule it. Test harnesses must run as an
    ordinary user.
 
-`rdwatch.c` / `rdsample.c` / `rdbt.c` all set `sample_period = 1`, `PERF_SAMPLE_IP`, and
+`src/rdwatch.c` / `src/rdsample.c` / `src/rdbt.c` all set `sample_period = 1`, `PERF_SAMPLE_IP`, and
 a 9-page mapping, so they do not hit 1, 2 or 4. `kh/` resolves the tid itself.
 
 The full list, with the `perf_event_mmap_page` field offsets, is in
@@ -106,7 +124,7 @@ control that never executed, and the document asserting it has been replaced by
 
 **We can ask the engine a question, but we cannot search.** A chosen ball, at a chosen
 position, pockets on demand — write velocity at `+0x30` plus `state=2` at `+0xA4`, hold the
-gate, read `state=4`. See [`ASKING-WORKS.md`](ASKING-WORKS.md).
+gate, read `state=4`. See [`ASKING-WORKS.md`](docs/ASKING-WORKS.md).
 
 What is closed is *repeating* it cheaply. Every route that writes the real ball structs and
 restores them is unsound (above), so a search has to run on **copies** — and the two
@@ -118,7 +136,7 @@ code execution in the process.
 attach to the physics thread (`MCRenderer`) surviving — attach, run, hold stopped, detach,
 game alive afterwards — with no `.text` write anywhere in it. The earlier claim that this
 "requires writing `.text`" was wrong and is retracted there and in
-[`WHY-RESTORE-CRASHES.md`](WHY-RESTORE-CRASHES.md). What the next step needs is a
+[`WHY-RESTORE-CRASHES.md`](docs/WHY-RESTORE-CRASHES.md). What the next step needs is a
 `NativeFunction`-shaped register call, not a VM.
 
 Two things to know before trying it. The **main thread is watched**: freezing it alone for
@@ -126,7 +144,7 @@ Two things to know before trying it. The **main thread is watched**: freezing it
 thread. And the attach is still visible as `TracerPid`, which this build did not act on but
 which AWAKE records as one of Appdome's anti-debug signals.
 
-One lead is still open. [`AIM-RESEARCH.md`](AIM-RESEARCH.md) finds the existing cheats nudge
+One lead is still open. [`AIM-RESEARCH.md`](docs/AIM-RESEARCH.md) finds the existing cheats nudge
 a plain float32 (`2.475`, the aim line length) via `pwrite` — the same `/proc/pid/mem` route
 the gate uses, which survives. That suggests the aim is reachable without any trap, and
 refutes `docs/CONSOLIDATED.md` §9's conclusion that the computation must be out-of-process.

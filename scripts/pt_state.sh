@@ -3,7 +3,7 @@
 # The last run: probe printed its attach line, target printed WARMUP, gate never
 # opened. Three possibilities, and they are told apart here in one pass.
 DEV=172.32.1.94:5555
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 
 echo "=== processes ==="
 r "ps -A -o PID,USER,STAT,NAME | grep -E 'pt_target|ptrace_onleave'"

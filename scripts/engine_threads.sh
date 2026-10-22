@@ -18,7 +18,7 @@
 # Both failures are silence. Silence and "nothing is running" are the same absence, which
 # is the trap this whole investigation keeps falling into.
 DEV=R9YRB07CKZH
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 PKG=com.miniclip.eightballpool
 PID=$(a "pidof $PKG" | tr -d '\r' | awk '{print $1}')
 echo "pid=$PID  threads=$(r "ls /proc/$PID/task | wc -l")"

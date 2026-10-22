@@ -51,8 +51,8 @@ sys.path.insert(0, ROOT)
 
 from hooker.watch import Watch          # noqa: E402
 
-RDBT = os.path.join(ROOT, "rdbt.c")
-RDMULTI = os.path.join(ROOT, "rdmulti.c")
+RDBT = os.path.join(ROOT, "src", "rdbt.c")
+RDMULTI = os.path.join(ROOT, "src", "rdmulti.c")
 
 
 # A device with no hardware behind it: every parser here is a STATIC method or a pure

@@ -26,7 +26,7 @@
 # would be fast on an idle device and a flake on a loaded one, and a flaky pass is
 # worse than a slow honest failure.
 DEV=172.32.1.94:5555
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 BIN=/data/local/tmp/pt_target
 PROBE=/data/local/tmp/ptrace_onleave
 GATE=/data/local/tmp/pt_gate

@@ -22,7 +22,10 @@
 # Exit 0 = the control held; nonzero = do NOT trust pt_tolerate on the game.
 set -u
 DEV=${DEV:-R9YRB07CKZH}
-HERE=$(dirname "$0")
+# Absolute, because it names the device-side script next to this one; then move to the repo
+# root, where make put the binaries this pushes.
+HERE=$(cd "$(dirname "$0")" && pwd)
+cd "$HERE/.." || exit 2
 
 echo "=== pushing pt_tolerate, pt_spin, tolerance_device.sh ==="
 adb -s "$DEV" push pt_tolerate /data/local/tmp/pt_tolerate >/dev/null || exit 2

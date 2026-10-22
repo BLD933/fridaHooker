@@ -27,7 +27,7 @@
 #      cases -- it can only answer whether the attach is visible AT ALL, and that is what
 #      it reports.
 DEV=R9YRB07CKZH
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 
 # PUSH FIRST. This script's first version rebuilt nothing and pushed nothing, so it ran
 # whatever pt_fpsimd happened to be on the device -- which is how a freshly-added

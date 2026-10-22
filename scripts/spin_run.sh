@@ -26,7 +26,7 @@
 # `0x5f0853f000 + 0000000000001a70`, `printf "%d" 0x5716bca000` truncated to 32 bits, and
 # bash on the host rejects `0x5dc750b000 + 0000000000001980` without the 0x.
 DEV=R9YRB07CKZH
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 BIN=/data/local/tmp/pt_spin
 PROBE=/data/local/tmp/onleave2
 OUT=/data/local/tmp/pt2.out

@@ -26,7 +26,7 @@
 #
 # Nothing is armed, nothing is written, and TracerPid is printed as the control.
 DEV=R9YRB07CKZH
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 PKG=${1:-com.miniclip.eightballpool}
 
 PID=$(a "pidof $PKG" | tr -d '\r' | awk '{print $1}')

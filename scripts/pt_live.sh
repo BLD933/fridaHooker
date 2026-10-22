@@ -1,7 +1,7 @@
 #!/bin/sh
 # Is the walk advancing, or is pc stuck? Run while the probe is mid-walk.
 DEV=172.32.1.94:5555
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 BIN=/data/local/tmp/pt_target
 PROBE=/data/local/tmp/pt_live
 GATE=/data/local/tmp/pt_gate

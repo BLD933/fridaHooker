@@ -6,9 +6,11 @@
 # indistinguishable from a correct one." This makes that check runnable instead of a
 # comment, because the failure it prevents is silent.
 #
-# Usage: sh build_verify.sh     -- builds, then exits non-zero on any stale binary.
+# Usage: sh scripts/build_verify.sh     -- builds, then exits non-zero on any stale binary.
 set -e
-cd "$(dirname "$0")"
+# The scripts live in scripts/ now and the sources in src/; make and the binary/source
+# pairs below are both relative to the repo root.
+cd "$(dirname "$0")/.."
 
 make arm64_bins >/dev/null 2>&1 || { echo "[!] build failed"; make arm64_bins; exit 1; }
 
@@ -39,7 +41,21 @@ stale=0
 for pair in $PAIRS; do
     bin=${pair%%:*}
     src=${pair##*:}
-    [ -f "$src" ] || continue
+    # The sources live in src/; tools/procread.c is the one exception and stays in tools/.
+    # An earlier version of this line was `[ -f "$src" ] || continue`, which after the move
+    # silently skipped EVERY pair -- a check that runs and reports nothing is the exact
+    # failure this script exists to catch, so a source that cannot be found is now an error.
+    if [ ! -f "src/$src" ]; then
+        if [ -f "$src" ]; then
+            src="$src"
+        else
+            echo "NOSOURCE $bin ($src is in neither src/ nor the repo root)"
+            stale=$((stale + 1))
+            continue
+        fi
+    else
+        src="src/$src"
+    fi
     # The Makefile builds <name>_arm64. A bare <name> in the tree is a leftover from an
     # older layout and is NOT what a driver pushes -- devexec and the tool_check drivers
     # all reference the bare remote path, but it is populated by `make`'s `cp` step or by

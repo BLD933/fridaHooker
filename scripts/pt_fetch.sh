@@ -3,7 +3,7 @@
 # for a 195 MB process, so the fetch is being truncated rather than the process being
 # odd -- and a truncated fetch reads exactly like an absent one.
 DEV=R9YRB07CKZH
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 PID=$(a "pidof com.miniclip.eightballpool" | tr -d '\r' | awk '{print $1}')
 echo "pid=$PID"
 echo

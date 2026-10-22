@@ -1,7 +1,7 @@
 #!/bin/sh
 # Does ptrace let this device program the arm64 debug registers?
 DEV=172.32.1.94:5555
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 BIN=/data/local/tmp/pt_target
 PROBE=/data/local/tmp/pt_hwbreak
 GATE=/data/local/tmp/pt_gate

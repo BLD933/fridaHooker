@@ -18,7 +18,7 @@
 # The second is the control that makes the first interpretable. Without it, "no hits" is
 # what a broken probe looks like, and that is the trap this plan exists to avoid.
 DEV=R9YRB07CKZH
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 PKG=com.miniclip.eightballpool
 
 PID=$(a "pidof $PKG" | tr -d '\r' | awk '{print $1}')

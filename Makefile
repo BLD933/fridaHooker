@@ -2,6 +2,12 @@ ifndef KP_DIR
     KP_DIR = ../KernelPatch
 endif
 
+# The C sources live in src/ and the binaries they build stay in the repo root, because
+# every driver pushes a bare name (`/data/local/tmp/rdwatch`) and `build_verify.sh` looks
+# for the binary next to its source. VPATH lets the rules below keep naming the source
+# plainly (`rdwatch.c`) while make finds it in src/ and resolves `$<` to the real path.
+VPATH = src
+
 CROSS_COMPILE ?= aarch64-linux-gnu-
 KPM_CC = $(CROSS_COMPILE)gcc
 HOST_CC ?= gcc
@@ -104,9 +110,9 @@ kfrida_cli: kfrida_cli.c
 	${HOST_CC} -O2 -Wall -o $@ $<
 
 ifeq ($(HAVE_ANDROID_CC),1)
-arm64_bins: test_target.c kfrida_cli.c
-	${ANDROID_CC} -O2 -Wall -o test_target_arm64 test_target.c
-	${ANDROID_CC} -O2 -Wall -o kfrida_cli_arm64 kfrida_cli.c
+arm64_bins: src/test_target.c src/kfrida_cli.c
+	${ANDROID_CC} -O2 -Wall -o test_target_arm64 src/test_target.c
+	${ANDROID_CC} -O2 -Wall -o kfrida_cli_arm64 src/kfrida_cli.c
 	@echo "[+] arm64 userspace binaries built (NDK present)"
 
 # The /proc/<pid>/mem pair. These are separate targets because the shot predictor

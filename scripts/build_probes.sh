@@ -3,6 +3,9 @@
 # Sources are tracked, binaries are not -- a stale binary on a device is worse than
 # no binary, because the md5 in a result then describes code that is not the source.
 set -e
+# The sources live in src/; the binaries land in the repo root, which is where every
+# driver looks for them. Run from either directory.
+cd "$(dirname "$0")/.."
 NDK=${NDK:-/home/bld/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin}
 CC="$NDK/aarch64-linux-android33-clang"
 
@@ -10,7 +13,7 @@ CC="$NDK/aarch64-linux-android33-clang"
 
 rc=0
 for f in ptrace_onleave pt_target pt_diag pt_syscall pt_cross pt_hwbreak pt_slots; do
-  if ! "$CC" -O1 -g -Wall -o "$f" "$f.c"; then
+  if ! "$CC" -O1 -g -Wall -o "$f" "src/$f.c"; then
     echo "FAILED: $f"
     rc=1
   else

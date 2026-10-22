@@ -5,7 +5,7 @@
 # and waits for a stop gets its stop -- and a mode that cannot gets none, which is the
 # measurement.
 DEV=172.32.1.94:5555
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 BIN=/data/local/tmp/pt_target
 PROBE=/data/local/tmp/pt_resume
 GATE=/data/local/tmp/pt_gate

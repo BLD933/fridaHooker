@@ -18,7 +18,7 @@
 # the target in fourteen single-steps (pt_reach.c). So the target reports its own pid and
 # addresses, sleeps briefly, and then spins on calls until the hook lands.
 DEV=R9YRB07CKZH
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 BIN=/data/local/tmp/pt_spin
 PROBE=/data/local/tmp/onleave2
 OUT=/data/local/tmp/pt2.out

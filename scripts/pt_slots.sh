@@ -5,7 +5,7 @@
 # registers. If a full detach does not change the answer, they are the competitor and
 # the two mechanisms cannot both be resident.
 DEV=172.32.1.94:5555
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 BIN=/data/local/tmp/pt_target
 PROBE=/data/local/tmp/pt_slots
 GATE=/data/local/tmp/pt_gate

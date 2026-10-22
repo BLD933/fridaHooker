@@ -2,7 +2,7 @@
 # Can single-stepping cross a blocking syscall here? The gate is released 6s in,
 # from the background, so the answer does not depend on when it is asked.
 DEV=172.32.1.94:5555
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 BIN=/data/local/tmp/pt_target
 GATE=/data/local/tmp/pt_gate
 

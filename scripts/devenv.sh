@@ -1,6 +1,16 @@
 #!/bin/sh
 # Shared device helpers. Sourced, not executed.
+#
+# The scripts moved into scripts/ and the binaries they push stayed at the repo root, so a
+# caller that only did `. ./devenv.sh` used to work from the root and breaks from here.
+# Resolve this file from the CALLER's path ($0 is still the sourcing script) and move to
+# the root once, here, so every `adb push <bare-name>` below and every one in the scripts
+# that source this resolves the same way. Scripts should source it as
+#
+#     . "$(dirname "$0")/devenv.sh"
 DEV=R9YRB07CKZH
+
+cd "$(dirname "$0")/.." || exit 2
 
 # WHY su IS WRAPPED RATHER THAN CALLED INLINE. Three separate failures came from getting
 # one line of quoting wrong, so it lives in exactly one place:

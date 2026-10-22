@@ -7,7 +7,7 @@
 # was killing them at exit. That is the third self-inflicted ordering problem, and this
 # run removes the class of it rather than adjusting another sleep.
 DEV=172.32.1.94:5555
-. ./devenv.sh
+. "$(dirname "$0")/devenv.sh"
 BIN=/data/local/tmp/pt_target
 PROBE=/data/local/tmp/ptrace_onleave
 GATE=/data/local/tmp/pt_gate
