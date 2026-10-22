@@ -156,3 +156,50 @@ def test_aim_predict_draws_only_after_a_clean_simulation():
         assert AP.run_sim(cue, 449.8, -13.3, 13, "/tmp/_t.json") == 0
     drawn = [c for c in calls if any("draw_paths" in str(x) for x in c)]
     assert len(drawn) == 1, "a clean simulation should be drawn"
+
+
+def test_a_transient_no_shot_is_retried_and_recovers(capsys):
+    """One run in four loses the gate race and simulates nothing. That is a lost
+    race, not an answer about the shot, so it must be retried -- and the retry must
+    actually produce a usable verdict rather than a second no-shot."""
+    sys.path.insert(0, ROOT)
+    import aim_predict as AP
+
+    seen = {"n": 0}
+
+    def run(cmd, **kw):
+        if any("sample_traj" in str(x) for x in cmd):
+            seen["n"] += 1
+            if seen["n"] == 1:
+                return subprocess.CompletedProcess(cmd, 4, "", "")   # the lost race
+            return subprocess.CompletedProcess(cmd, 0, POTTED_TEXT, "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    cue = {"x": -63.5, "y": 0.0, "state": 1, "id": 0}
+    with mock.patch.object(AP.subprocess, "run", run):
+        rc = AP.run_sim(cue, 449.8, -13.3, 13, "/tmp/_t.json")
+
+    assert rc == 0, "a no-shot that recovers on retry must not be reported as failure"
+    assert seen["n"] == 2, "it should have retried exactly once"
+    assert "target potted: yes" in capsys.readouterr().out
+
+
+def test_a_persistent_no_shot_gives_up_instead_of_looping():
+    sys.path.insert(0, ROOT)
+    import aim_predict as AP
+
+    seen = {"n": 0}
+
+    def run(cmd, **kw):
+        if any("sample_traj" in str(x) for x in cmd):
+            seen["n"] += 1
+            return subprocess.CompletedProcess(cmd, 4, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    cue = {"x": -63.5, "y": 0.0, "state": 1, "id": 0}
+    with mock.patch.object(AP.subprocess, "run", run), \
+         mock.patch.object(AP.time, "sleep", lambda s: None):
+        rc = AP.run_sim(cue, 449.8, -13.3, 13, "/tmp/_t.json")
+
+    assert rc == 4
+    assert seen["n"] == 3, "attempts must be bounded, got %d" % seen["n"]

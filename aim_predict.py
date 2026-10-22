@@ -14,6 +14,7 @@ import os
 import struct
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -98,7 +99,7 @@ def line_clear(rack, x0, y0, x1, y1, skip):
     return True, None
 
 
-def run_sim(cue, vx, vy, target, out_path, spin=(0.0, 0.0)):
+def run_sim(cue, vx, vy, target, out_path, spin=(0.0, 0.0), attempts=3):
     """Simulate the shot on the clone and draw it. Returns the exit code.
 
     Split out of main() so the one thing that matters here -- whether sample_traj's
@@ -116,6 +117,13 @@ def run_sim(cue, vx, vy, target, out_path, spin=(0.0, 0.0)):
     `spin` is a real input and the game loop had no way to ask about it: +0x48 bends
     the path, +0x50 changes the distance (device-verified). A shot that a power sweep
     refuses is exactly the case where spin is worth trying.
+
+    RETRIED ON A NO SHOT. Measured at roughly one run in four under memory pressure:
+    the gate reads 1 but the engine never integrates the clones, and sample_traj exits
+    4. That is a lost race, not an answer about the shot, so retrying is correct --
+    and cheap, since the run that failed did no useful work. `attempts` exists so the
+    retry cannot become an unbounded loop: a persistent no-shot means something is
+    wrong with the table, not with the timing.
     """
     cmd = [sys.executable, os.path.join(HERE, "sample_traj.py"),
            "--shooter", "%.4f,%.4f" % (cue["x"], cue["y"]),
@@ -124,10 +132,19 @@ def run_sim(cue, vx, vy, target, out_path, spin=(0.0, 0.0)):
            "--timeout", "8", "--out", out_path]
     if tuple(spin) != (0.0, 0.0):
         cmd += ["--spin", "%.4f,%.4f" % (spin[0], spin[1])]
-    sim = subprocess.run(cmd, capture_output=True, text=True)
+
+    sim = None
+    for attempt in range(1, attempts + 1):
+        sim = subprocess.run(cmd, capture_output=True, text=True)
+        if sim.returncode != 4:
+            break
+        if attempt < attempts:
+            print("no shot (the engine did not step the clones) -- retry %d/%d"
+                  % (attempt, attempts - 1))
+            time.sleep(0.6)
     if sim.returncode == 4:
-        print("NO SHOT: the engine did not step the clones -- this is not a pot "
-              "answer. Re-run before firing.")
+        print("NO SHOT after %d attempt(s): the engine did not step the clones -- this "
+              "is not a pot answer. Re-run before firing." % attempts)
         return 4
     if sim.returncode != 0:
         print("the simulation failed (exit %d):" % sim.returncode)
