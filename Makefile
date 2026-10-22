@@ -114,19 +114,19 @@ arm64_bins: test_target.c kfrida_cli.c
 procwrite_arm64: procwrite.c
 	${ANDROID_CC} -O2 -Wall -o $@ $<
 procwrite: procwrite_arm64
-	cp $@ /data/local/tmp/procwrite 2>/dev/null || true
+	cp $< /data/local/tmp/procwrite 2>/dev/null || true
 
 procread_arm64: tools/procread.c
 	${ANDROID_CC} -O2 -Wall -o $@ $<
 procread: procread_arm64
-	cp $@ /data/local/tmp/procread 2>/dev/null || true
+	cp $< /data/local/tmp/procread 2>/dev/null || true
 
 # The hardware-breakpoint probe. Kept in the build because it was missing from
 # it: out-of-tree rebuilds drifted and its 4th argument silently changed meaning.
 rdwatch_arm64: rdwatch.c
 	${ANDROID_CC} -O2 -Wall -o $@ $<
 rdwatch: rdwatch_arm64
-	cp $@ /data/local/tmp/rdwatch 2>/dev/null || true
+	cp $< /data/local/tmp/rdwatch 2>/dev/null || true
 
 # These four were ALSO missing, which build_verify.sh is what made visible. Every one of
 # them is pushed to the device by a driver, and not one had a make target, so `make`
@@ -142,29 +142,29 @@ rdwatch: rdwatch_arm64
 rdbt_arm64: rdbt.c
 	${ANDROID_CC} -O2 -Wall -o $@ $<
 rdbt: rdbt_arm64
-	cp $@ /data/local/tmp/rdbt 2>/dev/null || true
+	cp $< /data/local/tmp/rdbt 2>/dev/null || true
 
 rdwatchd_arm64: rdwatchd.c
 	${ANDROID_CC} -O2 -Wall -o $@ $<
 rdwatchd: rdwatchd_arm64
-	cp $@ /data/local/tmp/rdwatchd 2>/dev/null || true
+	cp $< /data/local/tmp/rdwatchd 2>/dev/null || true
 
 rdmulti_arm64: rdmulti.c
 	${ANDROID_CC} -O2 -Wall -o $@ $<
 rdmulti: rdmulti_arm64
-	cp $@ /data/local/tmp/rdmulti 2>/dev/null || true
+	cp $< /data/local/tmp/rdmulti 2>/dev/null || true
 
 rdsample_arm64: rdsample.c
 	${ANDROID_CC} -O2 -Wall -o $@ $<
 rdsample: rdsample_arm64
-	cp $@ /data/local/tmp/rdsample 2>/dev/null || true
+	cp $< /data/local/tmp/rdsample 2>/dev/null || true
 
 # The thread scanner: one breakpoint per thread, counted in the kernel. Same reasoning
 # as rdwatch above -- these drift if they are not in the build.
 tidscan_arm64: tidscan.c
 	${ANDROID_CC} -O2 -Wall -o $@ $<
 tidscan: tidscan_arm64
-	cp $@ /data/local/tmp/tidscan 2>/dev/null || true
+	cp $< /data/local/tmp/tidscan 2>/dev/null || true
 
 # The .text-free hook pair: onleave2 is the hook, pt_spin is the target it is verified
 # against. In the build for the same reason as rdwatch above -- a probe that is not built
@@ -179,7 +179,14 @@ tidscan: tidscan_arm64
 holdbyte_arm64: holdbyte.c
 	${ANDROID_CC} -O2 -Wall -o $@ $<
 holdbyte: holdbyte_arm64
-	cp $@ /data/local/tmp/holdbyte 2>/dev/null || true
+	cp $< /data/local/tmp/holdbyte 2>/dev/null || true
+
+# The on-device heap walker: finds the object whose +0x4D0 is a shot object, reading
+# /proc/PID/mem at native speed instead of one adb round trip per megabyte.
+ctrlscan_arm64: ctrlscan.c
+	${ANDROID_CC} -O2 -Wall -o $@ $<
+ctrlscan: ctrlscan_arm64
+	cp $< /data/local/tmp/ctrlscan 2>/dev/null || true
 
 # ptrace_onleave is the older tracer behind hooker/ptraceleave.py, kept because it is what
 # the .text-free write was first proven with. build_verify.sh flagged it as MISSING, which
@@ -189,7 +196,7 @@ holdbyte: holdbyte_arm64
 ptrace_onleave_arm64: ptrace_onleave.c
 	${ANDROID_CC} -O1 -g -Wall -o $@ $<
 ptrace_onleave: ptrace_onleave_arm64
-	cp $@ /data/local/tmp/ptrace_onleave 2>/dev/null || true
+	cp $< /data/local/tmp/ptrace_onleave 2>/dev/null || true
 
 onleave2: onleave2.c
 	${ANDROID_CC} -O1 -g -Wall -o $@ $<
@@ -226,7 +233,7 @@ pt_target_call: pt_target_call.c
 btvia_arm64: btvia.c
 	${ANDROID_CC} -O1 -g -Wall -o $@ $<
 btvia: btvia_arm64
-	cp $@ /data/local/tmp/btvia 2>/dev/null || true
+	cp $< /data/local/tmp/btvia 2>/dev/null || true
 
 btshape_arm64: btshape.c
 	${ANDROID_CC} -O1 -g -Wall -o $@ $<
@@ -238,7 +245,8 @@ fixtures: btvia_arm64 btshape_arm64 btgated_arm64
 arm64_bins: procwrite_arm64 procread_arm64 rdwatch_arm64 rdwatchd_arm64 rdbt_arm64 \
             rdmulti_arm64 rdsample_arm64 tidscan_arm64 holdbyte_arm64 \
             ptrace_onleave_arm64 onleave2 pt_spin pt_text pt_tolerate \
-            pt_call pt_target_call btvia_arm64 btshape_arm64 btgated_arm64
+            pt_call pt_target_call btvia_arm64 btshape_arm64 btgated_arm64 \
+            ctrlscan_arm64
 else
 arm64_bins:
 	@echo "[!] NDK not found at $(NDK_BIN) — skipping arm64 userspace binaries"
@@ -246,7 +254,7 @@ arm64_bins:
 endif
 
 clean:
-	rm -f *.o *.kpm test_target kfrida_cli test_target_arm64 kfrida_cli_arm64 procwrite_arm64 procread_arm64 rdwatch_arm64 onleave2 pt_spin pt_text
+	rm -f *.o *.kpm *_arm64 ctrlscan onleave2 pt_spin pt_text
 
 .PHONY: all clean arm64_bins
 

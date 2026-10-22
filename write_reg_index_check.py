@@ -10,8 +10,9 @@ tests the real k_parse_num and not a model of it.
 import os
 import sys
 
-sys.path.insert(0, "/home/bld/fridaHooker/.claude/worktrees/backtrace")
-os.chdir("/home/bld/fridaHooker/.claude/worktrees/backtrace")
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+os.chdir(HERE)
 from hooker import Hook
 import re
 import subprocess

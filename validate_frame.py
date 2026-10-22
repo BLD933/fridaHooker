@@ -8,10 +8,11 @@ coordinates, project them with this transform, and they land on the real table.
 """
 import json
 import sys
+import os
 
 import numpy as np
 
-sys.path.insert(0, "/home/bld/fridaHooker/.claude/worktrees/engine-hunt")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import predict_shot as P
 from fit_screen import (apply_affine, ball_mask, blobs, dark_mask, felt_mask,
                         fit_affine)

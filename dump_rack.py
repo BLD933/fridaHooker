@@ -6,9 +6,10 @@ the physics uses and predictions can be drawn on the screen.
 """
 import struct
 import sys
+import os
 import time
 
-sys.path.insert(0, "/home/bld/fridaHooker/.claude/worktrees/engine-hunt")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import predict_shot as P
 
 N = 16

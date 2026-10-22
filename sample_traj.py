@@ -39,7 +39,8 @@ import time
 # resolves the serial the same way hooker.Device does -- the configured one if it is
 # attached, otherwise the one device that is -- so the environment is left alone
 # and the default is the USB serial that is actually there.
-sys.path.insert(0, "/home/bld/fridaHooker/.claude/worktrees/engine-hunt")
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 
 import hooker                        # noqa: E402
 import predict_shot as P             # noqa: E402

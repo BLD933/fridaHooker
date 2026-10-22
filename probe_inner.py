@@ -17,8 +17,9 @@ This prints the raw 8 bytes at +0x18 for every ball in the array, plus what
 """
 import struct
 import sys
+import os
 
-sys.path.insert(0, "/home/bld/fridaHooker/.claude/worktrees/engine-hunt")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import predict_shot as P  # noqa: E402
 
 PID = int(sys.argv[1]) if len(sys.argv) > 1 else 26879

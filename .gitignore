@@ -69,3 +69,13 @@ btvia_arm64
 pt_call
 pt_target_call
 pt_tolerate
+
+# The general rule, which the hand-written list above should have been from the start.
+# Every *_arm64 file in this tree is a cross-compiled build product of a tracked .c, and
+# every .o / .kpm is a KPM build product of a tracked .c. Listing them one at a time is
+# how 32 of them ended up committed while this file said they must not be.
+*_arm64
+*.o
+*.kpm
+# ctrlscan is the on-device heap walker; built by `make ctrlscan_arm64`.
+ctrlscan

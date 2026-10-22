@@ -14,7 +14,8 @@ exits 1 and prints nothing, and the caller is entitled to see that. Only a
 shell that never ran is an error.
 """
 import sys, types
-sys.path.insert(0, "/home/bld/fridaHooker/.claude/worktrees/engine-hunt")
+import os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from unittest import mock
 from hooker.device import Device
 

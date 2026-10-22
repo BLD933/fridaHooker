@@ -1760,7 +1760,7 @@ def test_a_capture_is_named_for_its_address_and_tid(tmp_path):
 import os
 import sys
 
-sys.path.insert(0, "/home/bld/fridaHooker/.claude/worktrees/backtrace")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hooker.modules import ModuleMap
 from hooker.resolver import Resolved, Resolver, LibSymbols, resolver
 from hooker.symbols import SymbolTable
