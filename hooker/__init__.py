@@ -75,7 +75,8 @@ finding and a non-finding four times in this project.
     LibSymbols, resolver, BaseTransport, SocketTransport, AdbTransport, FpsimdResult,
     demangle, ParseError, MemoryReadError, ResolveError, parse_aob, ThreadWatcher,
     ThreadInfo, StructView, Struct, Field, MemoryScanner, dump_vtable, inspect_object,
-    VMethod, VTableInfo, FieldInfo, ObjectLayout.
+    VMethod, VTableInfo, FieldInfo, ObjectLayout, PointerChain, PointerScanner,
+    SpeedHack, VirtualClock, StructWatcher, Mutation, FunctionTracer, CallTrace.
     The last four DID read a real mapped libc off the device (4168 symbols from the
     game's own symtab), but only the lookup path -- no hook was ever built from a symbol
     they resolved. RegionMap and ModuleMap classification edges are fixtures.
@@ -132,6 +133,10 @@ from .demangle import demangle
 from .types import StructView, Struct, Field
 from .scanner import MemoryScanner
 from .rtti import dump_vtable, inspect_object, VMethod, VTableInfo, FieldInfo, ObjectLayout
+from .pointer import PointerChain, PointerScanner
+from .speed import SpeedHack, VirtualClock
+from .diff import StructWatcher, Mutation
+from .tracer import FunctionTracer, CallTrace
 
 __all__ = [
     "Hook", "Device", "Memory", "Watch", "WatchResult", "Gate", "mask_for",
@@ -146,4 +151,6 @@ __all__ = [
     "BaseTransport", "SocketTransport", "AdbTransport", "FpsimdResult",
     "demangle", "parse_aob", "ThreadWatcher", "ThreadInfo", "StructView", "Struct", "Field",
     "MemoryScanner", "dump_vtable", "inspect_object", "VMethod", "VTableInfo", "FieldInfo", "ObjectLayout",
+    "PointerChain", "PointerScanner", "SpeedHack", "VirtualClock",
+    "StructWatcher", "Mutation", "FunctionTracer", "CallTrace",
 ]

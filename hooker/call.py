@@ -561,7 +561,8 @@ class Call:
         return None
 
     def call(self, func: int, args=(), fp: bool = False, timeout: float = CALL_TIMEOUT,
-             return_float: bool = False, allow_main: bool = None) -> int | float:
+             return_float: bool = False, allow_main: bool = None,
+             func_name: str = None) -> int | float:
         """Call `func` with `args` and return what it puts in x0 (or d0).
 
         `args` is at most 8 values. With `fp=True` the first two are passed as doubles in
@@ -573,6 +574,15 @@ class Call:
         """
         if self.pid is None:
             raise CallError("no pid")
+        # Refuse fork HERE as well as in pt_call, so the daemon fast path cannot skip
+        # it. A forked child of this process cannot run libc code AND this tracer does
+        # not adopt children -- measured twice, two dead games.
+        if func_name in ("fork", "vfork", "clone", "fork64"):
+            raise CallError(
+                "%s is not a callable function here: the child cannot run libc code "
+                "(ART resets SIGSEGV to SIG_DFL in it) and no tracer in this project "
+                "sets PTRACE_O_TRACEFORK, so the child's stop would wedge the traced "
+                "thread. Use Call.call(step, ...) instead." % func_name)
         if self.gadget is None:
             raise CallError("no gadget: call gadget_in() first. x30 must point into the "
                             "target, and there is no safe default.")
@@ -622,6 +632,11 @@ class Call:
             argv += ["--args", ",".join(str(a) for a in args)]
         if fp:
             argv += ["--fp"]
+        if func_name:
+            # The device-side probe refuses fork/vfork/clone BY NAME; without the name it
+            # has no way to tell (the address is per-launch). Cheap, and it is the only
+            # thing standing between a caller and a wedged physics thread.
+            argv += ["--func-name", str(func_name)]
 
         # One root shell, per devenv.sh's lesson: `su -c` over adb cannot authenticate
         # without the key on stdin, and splitting this across adb calls loses the race.

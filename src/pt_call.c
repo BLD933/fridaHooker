@@ -47,9 +47,11 @@
  * call, because a wedged tracer holding a stopped thread is a wedged target.
  *
  * usage:
- *   pt_call <pid> --gadget <hex> --func <hex> [--args a,b,c,...] [--fp] [--reach-steps N]
+ *   pt_call <pid> --gadget <hex> --func <hex> [--func-name SYM] [--args a,b,c,...] [--fp] [--reach-steps N]
  *           [--timeout SECS] [--no-fp] [--dry-run]
  *
+ *   --func-name  the SYMBOL the address was resolved from. Required for anything in libc:
+ *            fork/vfork/clone are refused by name (see call_is_fork).
  *   --args   up to 8 integers, decimal or 0x-hex. --fp passes the first two as doubles in
  *            d0/d1 (AAPCS: a double arg goes in a v-register, not an x-register).
  *   --dry-run  walk to the gadget and read the result register WITHOUT calling anything.
@@ -83,9 +85,21 @@
 #define REG_X30 30
 #define REG_PC 32
 
+static const char *g_func_name = NULL;
 static const char *g_at = "startup";
 static char g_why[220] = "did not finish";
 static int g_rc = 99;
+
+/* The caller passes the SYMBOL NAME it resolved (--func-name fork). Comparing the name
+ * is exact and costs nothing; resolving an address back to a symbol inside the target
+ * would mean parsing ELF dynsym on the device. A caller that omits --func-name gets no
+ * fork protection, which is why the usage line names it. */
+static int call_is_fork(uint64_t func)
+{
+    (void)func;
+    return g_func_name && (!strcmp(g_func_name, "fork") || !strcmp(g_func_name, "vfork") ||
+                           !strcmp(g_func_name, "clone") || !strcmp(g_func_name, "fork64"));
+}
 
 static void report_exit(void)
 {
@@ -232,6 +246,7 @@ int main(int argc, char **argv)
     for (i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--gadget") && i + 1 < argc)      gadget = parse_int(argv[++i]);
         else if (!strcmp(argv[i], "--func") && i + 1 < argc)   func = parse_int(argv[++i]);
+        else if (!strcmp(argv[i], "--func-name") && i + 1 < argc) g_func_name = argv[++i];
         else if (!strcmp(argv[i], "--reach-steps") && i + 1 < argc)
             reach_steps = strtoul(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--timeout") && i + 1 < argc) timeout = atof(argv[++i]);
@@ -268,6 +283,26 @@ int main(int argc, char **argv)
     }
     if (!func && !dry) {
         fprintf(stderr, "REFUSED: --func is required unless --dry-run.\n");
+        return 2;
+    }
+
+    /* FORK IS NOT A CALL.  This tracer SEIZEs with PTRACE_O_TRACEEXIT only, so it does
+     * NOT adopt children.  Injecting fork() then means the child stops for the parent
+     * as a tracee event this loop has never been taught to handle, the return address
+     * (the gadget) is never reached, and the waiting thread -- MCRenderer -- is left
+     * stopped.  Measured twice: the app died both times, once by signal 9 with the
+     * UI thread held and once by SIGSEGV inside the child ("Setting SIGSEGV to
+     * SIG_DFL", libsigchain, fault at 0).
+     *
+     * Refused by name rather than by address, because the address is per-launch and
+     * a caller recomputing it would only get the refusal by luck. */
+    if (call_is_fork(func)) {
+        fprintf(stderr,
+                "REFUSED: --func resolves to fork()/vfork()/clone(). A forked child of "
+                "this process cannot run libc code (ART's SIGSEGV chain is reset to "
+                "SIG_DFL in the child and it faults), and this tracer does not set "
+                "PTRACE_O_TRACEFORK, so the child's stop would wedge the traced thread. "
+                "Both were measured on this device.\n");
         return 2;
     }
 

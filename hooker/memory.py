@@ -528,6 +528,21 @@ class Memory:
         p = self._pid(pid)
         return inspect_object(self, addr, size=size, class_name=class_name, pid=p)
 
+    def find_pointer_chain(self, target_addr: int, max_depth: int = 3, max_offset: int = 0x1000,
+                           limit: int = 20, modules=None, pid=None):
+        """Find stable multi-hop pointer chains leading from static modules to target_addr."""
+        from .pointer import PointerScanner
+        p = self._pid(pid)
+        return PointerScanner(self, modules=modules).scan(
+            target_addr, max_depth=max_depth, max_offset=max_offset, limit=limit
+        )
+
+    def watch_struct(self, addr: int, size: int = 0x80, pid=None):
+        """Monitor an unknown struct at addr and detect typed field mutations."""
+        from .diff import StructWatcher
+        p = self._pid(pid)
+        return StructWatcher(self, addr, size=size, pid=p)
+
     # ---------------------------------------------------------------- protection & patching
 
     def protect(self, addr: int, size: int, prot: str | int = "rwx", pid=None,

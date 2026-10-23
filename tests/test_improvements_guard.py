@@ -328,3 +328,29 @@ def test_a_timeout_mid_request_closes_the_stream():
     with pytest.raises(TimeoutError):
         t.sh("echo hi")
     assert sock.closed is True, "a stream left in an unknown position must be dropped"
+
+
+def test_fork_cannot_be_injected_through_the_call_primitive():
+    """A forked child of this process cannot run libc code, and no tracer here sets
+    PTRACE_O_TRACEFORK. Both were measured: the child faulted at 0 with SIGSEGV reset
+    to SIG_DFL, and the traced MCRenderer thread was left wedged -- the app died twice.
+
+    The refusal must live in the Python layer so the daemon fast path cannot skip it.
+    """
+    import hooker
+
+    c = hooker.Call(pid=1, tid=2)
+    for name in ("fork", "vfork", "clone"):
+        try:
+            c.call(0xDEAD, [], func_name=name)
+        except hooker.CallError as e:
+            assert "PTRACE_O_TRACEFORK" in str(e), (
+                "the refusal must name the reason, not just decline")
+        else:
+            raise AssertionError("%s was allowed through" % name)
+
+    # and the device-side probe refuses independently (it is what the daemon path runs)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src = open(os.path.join(root, "src", "pt_call.c")).read()
+    assert "call_is_fork(func)" in src
+    assert '"--func-name"' in src

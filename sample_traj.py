@@ -292,6 +292,56 @@ def parse_readsnap(path, max_records=4000):
             out.append((t_us, balls))
     return out
 
+SWAPARR = "/data/local/tmp/pt_swaparr"
+
+
+def start_swaparr(tid, fetch, blk, secs):
+    """Start pt_swaparr and wait until it reports ARMED.  Returns the host-side handle.
+
+    pt_swaparr programs a hardware breakpoint on the base load through the KERNEL
+    (PTRACE_SETREGSET, NT_ARM_HW_BREAK) and, at each trap, sets x8 to the clone block
+    and skips to the engine's own fetch.  Nothing in the game's memory is written.
+
+    The liveness check is the probe's own "armed" line, not `pidof`: a probe that
+    started but never armed would look identical to one that is working, and the run
+    would then record a frozen table and report it as NO SHOT.
+    """
+    P.sh("pkill -9 -f pt_swaparr 2>/dev/null; true")
+    remote_log = "/data/local/tmp/pt_swaparr.log"
+    P.root("rm -f %s" % remote_log)
+    proc = subprocess.Popen(
+        P._adb() + ["shell", "su -c 'exec timeout %d %s %d %x %x %.1f' "
+                    "> %s 2>&1"
+                    % (int(secs) + 2, SWAPARR, int(tid), fetch, blk, secs,
+                       "/data/local/tmp/pt_swaparr.out")],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(40):
+        time.sleep(0.25)
+        out = P.sh("cat /data/local/tmp/pt_swaparr.out 2>/dev/null")
+        if "armed tid=" in out:
+            log("  pt_swaparr armed: %s" % out.strip().splitlines()[0])
+            return proc
+        if "SETREGSET" in out or "SEIZE" in out:
+            log("  pt_swaparr refused: %s" % out.strip()[:300])
+            return None
+    log("  pt_swaparr did not report armed within 10 s: %r"
+        % P.sh("cat /data/local/tmp/pt_swaparr.out 2>/dev/null")[:300])
+    return None
+
+
+def stop_swaparr(proc):
+    P.sh("pkill -TERM -f pt_swaparr 2>/dev/null; true")
+    try:
+        proc.wait(timeout=6)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    log("  pt_swaparr: %s"
+        % (P.sh("tail -1 /data/local/tmp/pt_swaparr.out 2>/dev/null").strip() or "no summary"))
+
+
 def start_readsnap(pid, blk, secs, interval_us, remote, errlog):
     """Start readsnap on the device, in the background.  True if it is running.
 
@@ -485,13 +535,14 @@ def run(args):
     array = None
     real_ptrs = []
     restored = {"done": False}
+    zero_write = {"on": bool(args.zero_write), "proc": None}
 
     def restore():
         if restored["done"]:
             return
         try:
             freeze()
-            if array and real_ptrs and alive():
+            if array and real_ptrs and alive() and not zero_write["on"]:
                 # ONE procwrite for the whole array.  One at a time this was sixteen
                 # round trips measured at 3.2 s, spent with the table frozen.
                 put_many([(array + i * 8, "<Q", p) for i, p in enumerate(real_ptrs)])
@@ -717,7 +768,13 @@ def run(args):
     start[cue_i] = [args.shooter[0], args.shooter[1]]
 
     # ---- redirect the array at the clones (still frozen), in one write ----
-    put_many([(array + i * 8, "<Q", copies[i]) for i in range(N)])
+    #
+    # NOT in --zero-write: there, the engine is made to index OUR block by setting x8 at
+    # the fetch, so the game's array is never touched at all.  That is the whole point of
+    # the mode -- the sixteen pointer writes are the only thing the normal path changes
+    # in game STATE (the clones and the velocity are in a block we malloc'd).
+    if not args.zero_write:
+        put_many([(array + i * 8, "<Q", copies[i]) for i in range(N)])
 
     # ---- fire: a velocity at +0x30, with the state left at 1 ----
     vel = ((args.power, 0.0) if args.vx is None and args.vy is None
@@ -809,9 +866,27 @@ def run(args):
     t_release = time.time()
     fired = False                # did the cue clone actually LEAVE its start position?
     try:
-        if not release():
-            raise SystemExit("release failed -- the gate byte never came back as 1")
-        log("  gate released (the byte reads 1)")
+        if args.zero_write:
+            # THE GATE MUST STILL BE RELEASED.  The step body -- including the fetch --
+            # sits behind the gate check at step+0x7c, so an armed breakpoint on a
+            # frozen table never fires.  Measured: first zero-write run came back
+            # traps=0 while the same address trapped 48 times live.  Releasing the gate
+            # does not point the engine at the clones (that is the trap's job); the
+            # array still holds the real balls.  It does mean the real balls are being
+            # stepped, so the check below is what makes that acceptable.
+            if not release():
+                raise SystemExit("release failed -- the gate byte never came back as 1")
+            log("  gate released (the engine is stepping the REAL array until the trap)")
+            zero_write["proc"] = start_swaparr(tid, fetch, blk, args.timeout + 3.0)
+            if zero_write["proc"] is None:
+                raise SystemExit("pt_swaparr did not start -- falling back is not "
+                                 "automatic: re-run without --zero-write")
+            log("  pt_swaparr: the loop is indexing the clone block, 0 bytes written")
+            time.sleep(0.6)
+        else:
+            if not release():
+                raise SystemExit("release failed -- the gate byte never came back as 1")
+            log("  gate released (the byte reads 1)")
         deadline = t_release + args.timeout
         rest_streak = 0
         # The engine can take a moment to start stepping after the gate opens.  A
@@ -892,6 +967,8 @@ def run(args):
             except OSError:
                 pass
     finally:
+        if zero_write["proc"] is not None:
+            stop_swaparr(zero_write["proc"])
         # restore the REAL pointers and release the gate, whatever happened
         restore()
 
@@ -1054,6 +1131,11 @@ def main():
     ap.add_argument("--spin", type=two_floats, default=(0.0, 0.0),
                     help="cue spin SX,SY written at ball+0x48 (default 0,0). Only two "
                          "components: +0x58 is dead on this build")
+    ap.add_argument("--zero-write", action="store_true",
+                    help="run the ball loop over the clone block by ptrace-injecting the "
+                         "array BASE at the fetch, instead of writing the game's ball "
+                         "array. Nothing in game memory is written -- not the array, not "
+                         "the gate byte. Slower (one ptrace stop per ball per step).")
     ap.add_argument("--quick", action="store_true",
                     help="coarse sampling (20 ms) for a yes/no pot decision; "
                          "the default is fine enough to draw")

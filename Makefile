@@ -256,6 +256,11 @@ pt_call: pt_call.c
 	${ANDROID_CC} -O1 -g -Wall -o $(BIN)/$@ $<
 pt_target_call: pt_target_call.c
 	${ANDROID_CC} -O1 -g -Wall -o $(BIN)/$@ $<
+# pt_swaparr runs the engine's ball loop over an array of ours by breaking on the base
+# load and setting x8, with NOTHING written to game memory -- no gate byte, no array,
+# no struct. The alternative to the freeze/write/release protocol.
+pt_swaparr: pt_swaparr.c
+	${ANDROID_CC} -O1 -g -Wall -o $(BIN)/$@ $<
 
 # The TEST FIXTURES.  btshape, btgated and btvia are the targets the parser and
 # trap checks run against, and they were MISSING from the build for the same reason
@@ -279,13 +284,16 @@ btshape_arm64: btshape.c
 btgated_arm64: btgated.c
 	${ANDROID_CC} -O1 -g -Wall -o $(BIN)/$@ $<
 
+speedhack_arm64.so: speedhack.c
+	${ANDROID_CC} -shared -fPIC -O2 -Wall -Wextra -o $(BIN)/$@ $<
+
 fixtures: btvia_arm64 btshape_arm64 btgated_arm64
 
 arm64_bins: procwrite_arm64 procread_arm64 rdwatch_arm64 rdwatchd_arm64 rdbt_arm64 \
             rdmulti_arm64 rdsample_arm64 tidscan_arm64 holdbyte_arm64 \
             ptrace_onleave_arm64 onleave2 pt_spin pt_text pt_tolerate \
-            pt_call pt_target_call btvia_arm64 btshape_arm64 btgated_arm64 \
-            ctrlscan_arm64
+            pt_call pt_target_call pt_swaparr btvia_arm64 btshape_arm64 btgated_arm64 \
+            ctrlscan_arm64 speedhack_arm64.so
 else
 arm64_bins:
 	@echo "[!] NDK not found at $(NDK_BIN) — skipping arm64 userspace binaries"

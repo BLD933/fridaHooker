@@ -649,3 +649,45 @@ class Hook:
         self._bind_memory(self.pid)
         return self.memory.inspect_object(addr, size=size, class_name=class_name)
 
+    def find_pointer_chain(self, target_addr: int, max_depth: int = 3, max_offset: int = 0x1000, limit: int = 20):
+        """Find stable multi-hop pointer chains leading from static modules to target_addr."""
+        self._bind_memory(self.pid)
+        return self.memory.find_pointer_chain(
+            target_addr, max_depth=max_depth, max_offset=max_offset, limit=limit, modules=self.modules
+        )
+
+    def watch_struct(self, addr: int, size: int = 0x80):
+        """Monitor an unknown struct at addr and detect typed field mutations."""
+        self._bind_memory(self.pid)
+        return self.memory.watch_struct(addr, size=size)
+
+    # ---------------------------------------------------------------- speedhack
+
+    def set_speed(self, factor: float) -> None:
+        """Set physics clock speed multiplier (e.g. 0.2 for slow-motion, 2.0 for fast-forward)."""
+        if not hasattr(self, "_speedhack") or self._speedhack is None:
+            from .speed import SpeedHack
+            self._speedhack = SpeedHack(self)
+        self._speedhack.set_speed(factor)
+
+    def get_speed(self) -> float:
+        """Get active physics clock speed multiplier."""
+        if not hasattr(self, "_speedhack") or self._speedhack is None:
+            from .speed import SpeedHack
+            self._speedhack = SpeedHack(self)
+        return self._speedhack.get_speed()
+
+    def speed(self, factor: float):
+        """Context manager temporarily applying a speed multiplier during a block."""
+        if not hasattr(self, "_speedhack") or self._speedhack is None:
+            from .speed import SpeedHack
+            self._speedhack = SpeedHack(self)
+        return self._speedhack.speed(factor)
+
+    # ---------------------------------------------------------------- telemetry
+
+    def trace_function(self, addr: int, max_hits: int = 5, secs: float = 10.0, capture_return: bool = False):
+        """Trace native ARM64 function invocations, AAPCS arguments, and return values."""
+        from .tracer import FunctionTracer
+        return FunctionTracer(self, addr, max_hits=max_hits, secs=secs, capture_return=capture_return)
+

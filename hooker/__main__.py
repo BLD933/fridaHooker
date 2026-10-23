@@ -53,6 +53,10 @@ def _build_banner(package: str, pid: str, dev: Device, hook: Hook, tid: int | No
         "    - demangle : Itanium C++ demangler: demangle('_ZN...')",
         "    - dump_vtable : dump_vtable(vtable_addr) -> VTableInfo & RTTI",
         "    - inspect_object : inspect_object(obj_addr) -> ObjectLayout & StructView",
+        "    - find_pointer_chain : hook.find_pointer_chain(target_addr, max_depth=3)",
+        "    - watch_struct : hook.watch_struct(addr, size=0x80) -> StructWatcher",
+        "    - trace_function : hook.trace_function(addr, max_hits=5) -> FunctionTracer",
+        "    - set_speed : hook.set_speed(factor) -> adjust physics clock scale",
         "=" * 64,
     ]
     return "\n".join(lines)
@@ -169,6 +173,12 @@ def main(argv=None):
         "demangle": demangle,
         "dump_vtable": lambda addr, **kw: dump_vtable(mem, addr, **kw),
         "inspect_object": lambda addr, **kw: inspect_object(mem, addr, **kw),
+        "find_pointer_chain": hook.find_pointer_chain,
+        "watch_struct": hook.watch_struct,
+        "trace_function": hook.trace_function,
+        "set_speed": hook.set_speed,
+        "get_speed": hook.get_speed,
+        "speed": hook.speed,
         "Device": Device,
         "Hook": Hook,
         "Call": Call,
