@@ -354,3 +354,34 @@ def test_fork_cannot_be_injected_through_the_call_primitive():
     src = open(os.path.join(root, "src", "pt_call.c")).read()
     assert "call_is_fork(func)" in src
     assert '"--func-name"' in src
+
+
+def test_call_step_probe_never_invents_engine_arguments():
+    """A zero page as step's x0 crashed the game on 2026-10-23 (fault addr 0x40).
+
+    step(engine, shot+0x18, flags) dereferences the engine immediately, so the probe
+    must read the engine's OWN arguments off a live gate-check trap -- never allocate
+    a "context" and pass it. This checks the source, because the alternative is
+    discovering it by losing another game.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src = open(os.path.join(root, "probes", "call_step.py")).read()
+
+    assert "live_step_args(" in src, "the probe must read the engine's own arguments"
+    assert "STEP_OFF" in src and "0x3a94dd4" in src
+    # a fabricated engine object is the exact bug: no calloc'd page may reach step
+    for bad in ("calloc(", "malloc(", "[ctx]"):
+        assert bad not in src, (
+            "%r would fabricate an argument; step needs the engine's own" % bad)
+    # it must refuse when the scanned step is not where the dump says
+    assert "REFUSING: the scanned step" in src
+    # and it must refuse a stale tid rather than SEIZE a dead one
+    assert "is no longer a MCRenderer thread" in src
+
+
+def test_live_step_args_reads_the_gate_check_not_the_entry():
+    """At the entry x20 has not been set yet (`mov x20, x0` is at +0x34); by the gate
+    check at +0x7c both x20 and x22 are live."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src = open(os.path.join(root, "probes", "call_step.py")).read()
+    assert "step + 0x7c" in src
