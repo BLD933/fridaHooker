@@ -306,6 +306,34 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    /* REFUSE A TID THAT IS ALREADY TRACED.
+     *
+     * SEIZE on a traced thread fails with ESRCH -- "No such process" -- which reads as
+     * "the tid is gone" when the truth is "somebody else (possibly a previous run of
+     * this same probe) still owns it". Acting on the wrong reading leads a caller to
+     * re-resolve the tid and retry, and the retry lands on a thread that is already
+     * stopped: that is the wedge. TracerPid is the direct evidence, so it is read
+     * before anything is armed. */
+    {
+        char path[64], line[256];
+        snprintf(path, sizeof path, "/proc/%d/status", (int)pid);
+        FILE *f = fopen(path, "r");
+        int traced_by = 0;
+        if (f) {
+            while (fgets(line, sizeof line, f)) {
+                if (sscanf(line, "TracerPid:\t%d", &traced_by) == 1) break;
+            }
+            fclose(f);
+        }
+        if (traced_by > 0) {
+            printf("REFUSED: tid %d is already traced by pid %d. A second tracer on the "
+                   "same thread is how a stopped physics thread gets wedged; wait for or "
+                   "kill the first one.\n", (int)pid, traced_by);
+            g_rc = 2;
+            return 2;
+        }
+    }
+
     /* ---- attach ---------------------------------------------------------------------- */
     g_at = "SEIZE";
     snprintf(g_why, sizeof g_why, "pid=%d", (int)pid);

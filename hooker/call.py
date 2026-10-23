@@ -611,18 +611,46 @@ class Call:
         # remembered rather than discarded, because the pt_call fallback below fails
         # for its own reasons and the report should name both.
         fast_err = None
+        fast_ok = False
+        # A device object with no transport is the "no fast path here" case, not a
+        # failure: the fixture devices in tests have none, and neither does a caller who
+        # only ever wanted the pushed probe. Resolve that BEFORE the try, so a missing
+        # attribute cannot be reported as a wedged-thread risk.
+        _transport = getattr(self.device, "transport", None)
         try:
-            x0, d0 = self.device.transport.call_func(
+            if _transport is None:
+                raise NotImplementedError("no transport on this device")
+            x0, d0 = _transport.call_func(
                 self.pid, self.tid or self.pid, func, self.gadget,
                 args=tuple(args), fp=fp, timeout=timeout
             )
-            if return_float or fp:
-                return d0
-            return x0
+            fast_ok = True
         except NotImplementedError:
             pass
         except Exception as e:
             fast_err = e
+
+        # DO NOT FALL BACK ONTO A THREAD THE FAST PATH MAY HAVE LEFT TRACED.
+        #
+        # The daemon runs pt_call itself, through popen(), and a popen'd process cannot
+        # be reclaimed safely when the socket times out: the daemon answers the client
+        # and the pt_call it started may still own the trace. The fallback below then
+        # SEIZEs the same tid, gets ESRCH ("No such process" -- which is what a ptrace
+        # error for an already-traced thread looks like here), and RETRIES nothing; the
+        # thread is left stopped and the app dies. Three games went that way before the
+        # shape was clear.
+        #
+        # A failed fast path is therefore reported, not papered over: the caller re-runs
+        # once the transport is healthy, and the physics thread is never double-traced.
+        if fast_err is not None:
+            raise CallError(
+                "the daemon's execute path failed, and falling back to a second tracer "
+                "on the same thread is how a stopped physics thread gets wedged: "
+                f"{fast_err!r}. Re-run with transport_mode='adb' to skip the daemon.")
+        if fast_ok:
+            if return_float or fp:
+                return d0
+            return x0
 
         self._push()
 

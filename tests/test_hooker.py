@@ -6197,3 +6197,31 @@ def test_the_two_new_exports_are_importable_from_the_package():
     assert callable(hooker.Call)
     assert issubclass(hooker.CallError, Exception)
     assert "Call" in hooker.__all__ and "CallError" in hooker.__all__
+
+
+def test_a_failed_fast_path_never_starts_a_second_tracer():
+    """Two tracers on one thread is how the physics thread gets wedged.
+
+    The daemon runs pt_call through popen(), and a socket timeout cannot reclaim it.
+    The fallback then SEIZEs a tid the daemon may still hold -- ESRCH here -- and the
+    thread is left stopped. That killed three games before the shape was clear, so the
+    failed fast path is now reported instead of retried.
+    """
+    import pytest
+    from hooker.call import Call, CallError
+
+    class _Dev:
+        class transport:
+            @staticmethod
+            def call_func(*a, **k):
+                raise TimeoutError("hookerd request 7 timed out")
+
+        @staticmethod
+        def sh(cmd, timeout=10):
+            raise AssertionError("the fallback must not run: %s" % cmd)
+
+    c = Call(_Dev(), pid=1, tid=2)
+    c.gadget = 0xDEAD
+    with pytest.raises(CallError) as e:
+        c.call(0x1000, [])
+    assert "wedged" in str(e.value)
