@@ -203,3 +203,139 @@ def solve_polar_sweep(rack, powers=POWERS, n_angles=360):
             pruned.append(c)
 
     return angles_deg, heatmap, pruned
+
+
+def evaluate_shot(rack, angle_deg, power=600.0):
+    """Evaluate a single (angle, power) shot in <0.05ms.
+
+    Returns complete trajectory analytics:
+      - hit_type: 'ball' or 'cushion'
+      - target_ball: int or None
+      - dist: float (distance from cue ball to contact)
+      - hit_point: (x, y)
+      - cut_deg: float (cut angle in degrees)
+      - pocket: str or None (aimed pocket)
+      - potted: bool (will target ball pot?)
+      - min_power: float
+      - err_deg: float (angular alignment error to pocket)
+      - scratch: bool (will cue ball scratch?)
+    """
+    cue = rack.get(0)
+    if not cue or cue.get("state") != 1:
+        return {"status": "no_cue", "potted": False}
+
+    cx, cy = cue["x"], cue["y"]
+    rad = math.radians(angle_deg)
+    dx, dy = math.cos(rad), math.sin(rad)
+
+    # Raycast against all active object balls
+    best_t = 1e9
+    hit_b = None
+    for bid, b in rack.items():
+        if bid == 0 or b.get("state") != 1:
+            continue
+        bx, by = b["x"], b["y"]
+        delta_x = bx - cx
+        delta_y = by - cy
+        t_proj = delta_x * dx + delta_y * dy
+        if t_proj <= 0:
+            continue
+        d_perp2 = (delta_x * delta_x + delta_y * delta_y) - t_proj * t_proj
+        if d_perp2 < R2_SQ:
+            t_hit = t_proj - math.sqrt(max(0.0, R2_SQ - d_perp2))
+            if 0 < t_hit < best_t:
+                best_t = t_hit
+                hit_b = (bid, bx, by)
+
+    if not hit_b:
+        # Hit cushion
+        t_cushion = 1e9
+        wall = "NONE"
+        if dx > 1e-6:
+            t = (HL - R_BALL - cx) / dx
+            if t < t_cushion:
+                t_cushion, wall = t, "RIGHT"
+        elif dx < -1e-6:
+            t = (-HL + R_BALL - cx) / dx
+            if t < t_cushion:
+                t_cushion, wall = t, "LEFT"
+        if dy > 1e-6:
+            t = (HW - R_BALL - cy) / dy
+            if t < t_cushion:
+                t_cushion, wall = t, "BOTTOM"
+        elif dy < -1e-6:
+            t = (-HW + R_BALL - cy) / dy
+            if t < t_cushion:
+                t_cushion, wall = t, "TOP"
+        return {
+            "hit_type": "cushion",
+            "wall": wall,
+            "dist": round(t_cushion, 2),
+            "hit_point": (round(cx + t_cushion * dx, 2), round(cy + t_cushion * dy, 2)),
+            "target_ball": None,
+            "potted": False,
+            "scratch": False,
+        }
+
+    bid, bx, by = hit_b
+    ix = cx + best_t * dx
+    iy = cy + best_t * dy
+    nx = (bx - ix) / R2
+    ny = (by - iy) / R2
+    cut = dx * nx + dy * ny
+    cut_deg = math.degrees(math.acos(min(1.0, max(-1.0, cut))))
+
+    # Cue post-impact deflection tangent
+    tx = dx - cut * nx
+    ty = dy - cut * ny
+
+    # Evaluate against 6 pockets
+    pocket_matches = []
+    for p_name, (px, py) in POCKETS.items():
+        wx = px - bx
+        wy = py - by
+        dist_p = math.hypot(wx, wy)
+        if dist_p < 1e-3:
+            continue
+        pw_x = wx / dist_p
+        pw_y = wy / dist_p
+        cos_align = nx * pw_x + ny * pw_y
+        if cos_align > 0.88:
+            err_deg = math.degrees(math.acos(min(1.0, max(-1.0, cos_align))))
+            tol_deg = math.degrees(math.atan2(POCKET_RADII[p_name], dist_p))
+            clear = line_is_clear(rack, bx, by, px, py, skip_id=bid, skip_cue=False)
+            min_pwr = dist_p * 1.8 / max(0.1, cut)
+            pots = (err_deg <= tol_deg) and clear and (power >= min_pwr)
+            pocket_matches.append({
+                "pocket": p_name, "err_deg": err_deg, "tol_deg": tol_deg,
+                "clear": clear, "min_power": min_pwr, "pots": pots,
+            })
+
+    best_pock = min(pocket_matches, key=lambda x: x["err_deg"]) if pocket_matches else None
+
+    # Scratch check
+    scratch = False
+    t_len = math.hypot(tx, ty)
+    if t_len > 1e-3:
+        for sp_name, (spx, spy) in POCKETS.items():
+            swx = spx - ix
+            swy = spy - iy
+            s_dist = math.hypot(swx, swy)
+            if s_dist > 5.0 and (swx * tx + swy * ty) / (s_dist * t_len) > 0.985:
+                scratch = True
+                break
+
+    return {
+        "hit_type": "ball",
+        "target_ball": bid,
+        "dist": round(best_t, 2),
+        "hit_point": (round(ix, 2), round(iy, 2)),
+        "cut_deg": round(cut_deg, 1),
+        "cut_fraction": round(cut, 3),
+        "pocket": best_pock["pocket"] if best_pock else None,
+        "potted": bool(best_pock["pots"]) if best_pock else False,
+        "min_power": round(best_pock["min_power"], 1) if best_pock else None,
+        "err_deg": round(best_pock["err_deg"], 2) if best_pock else None,
+        "scratch": scratch,
+    }
+

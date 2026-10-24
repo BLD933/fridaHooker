@@ -63,51 +63,61 @@ def scan():
         return {}
 
 
+from game.aim_solver import solve_polar_sweep
+
 def group_balls(rack, group):
     want = SOLIDS if group == "solids" else STRIPES
     return sorted(i for i, b in rack.items() if i in want and b["state"] == 1)
 
 
 def clear_pots(rack, group):
-    """The (ball, pocket) pairs with a clear line, in our group, from the scan."""
-    r = subprocess.run([sys.executable, os.path.join(HERE, "aim_predict.py"),
-                        "--target", "1", "--scan"],
-                       capture_output=True, text=True, timeout=300)
+    """The (ball, pocket, angle, power, score) candidates from the fast 360-deg solver."""
     want = SOLIDS if group == "solids" else STRIPES
+    _, _, candidates = solve_polar_sweep(rack)
     out = []
-    for line in r.stdout.splitlines():
-        m = re.match(r"\s+ball\s+(\d+) -> (\w+)\s", line)
-        if m and int(m.group(1)) in want:
-            out.append((int(m.group(1)), m.group(2)))
+    for c in candidates:
+        if c["ball"] in want and not c["scratch"] and c["score"] >= 0.35:
+            pwr = max(350.0, min(800.0, c["min_power"] * 1.3))
+            out.append((c["ball"], c["pocket"], c["angle"], pwr, c["score"]))
     return out
 
 
-def clone_pots(ball, pocket, power=450.0, zero_write=True):
-    """The velocity that pots `ball` into `pocket` per the clone, or None.
-
-    A NO SHOT IS NOT A MISS. aim_predict exits 4 when the engine never stepped the
-    clones; its output file is still well-formed and still says "target potted: yes"
-    for any ball that was ALREADY sitting on the pocket line, because a potted ball
-    keeps state 4 and its (x, 154.95) sentinel position in a table that never moved.
-    Grepping stdout for that string fired a shot that was never simulated -- measured
-    once, and it missed.
-    """
+def clone_pots(ball, pocket, power=450.0, zero_write=True, angle=None, rack=None):
+    """The velocity that pots `ball` into `pocket` per the clone, or None."""
     out = "/tmp/pg_%d_%s.json" % (ball, pocket)
-    cmd = [sys.executable, os.path.join(HERE, "aim_predict.py"),
-           "--target", str(ball), "--pocket", pocket,
-           "--power", str(power), "--out", out]
-    if zero_write:
-        cmd.append("--zero-write")
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=400)
-    txt = r.stdout + r.stderr
-    if r.returncode == 4:
-        log("    ball %d -> %s : NO SHOT (the engine did not step the clones) -- "
-            "not a pot answer" % (ball, pocket))
-        return None
-    m = re.search(r"velocity \((-?\d+\.\d+), (-?\d+\.\d+)\)", txt)
-    if "target potted: yes" not in txt or not m:
-        return None
-    return (float(m.group(1)), float(m.group(2)))
+    cue = rack[0] if rack and 0 in rack else None
+    shooter_arg = ["--shooter", "%.4f,%.4f" % (cue["x"], cue["y"])] if cue else []
+
+    # If angle is given, test exact angle plus fine micro-offsets for cut-throw compensation
+    angles_to_test = [angle, angle - 0.75, angle + 0.75] if angle is not None else [None]
+    for test_ang in angles_to_test:
+        if test_ang is not None:
+            rad = math.radians(test_ang)
+            vx = power * math.cos(rad)
+            vy = power * math.sin(rad)
+            cmd = [sys.executable, os.path.join(HERE, "sample_traj.py"),
+                   "--target", str(ball), "--quick",
+                   "--vx", "%.4f" % vx, "--vy", "%.4f" % vy,
+                   "--timeout", "5", "--out", out] + shooter_arg
+            if zero_write:
+                cmd.append("--zero-write")
+        else:
+            cmd = [sys.executable, os.path.join(HERE, "aim_predict.py"),
+                   "--target", str(ball), "--pocket", pocket,
+                   "--power", str(power), "--out", out]
+            if zero_write:
+                cmd.append("--zero-write")
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=400)
+        if r.returncode == 4:
+            continue
+        txt = r.stdout + r.stderr
+        if "target potted: yes" in txt:
+            if test_ang is not None:
+                return (vx, vy)
+            m = re.search(r"velocity \((-?\d+\.\d+), (-?\d+\.\d+)\)", txt)
+            if m:
+                return (float(m.group(1)), float(m.group(2)))
+    return None
 
 
 def fire(vx, vy, settle=10.0):
@@ -306,11 +316,12 @@ def main():
             mine = group_balls(rack, group)
 
         pots = clear_pots(rack, group)
-        log("  clear pots for %s: %s" % (seat, pots))
+        log("  clear pots for %s: %s" % (seat, [(p[0], p[1], round(p[2], 1), round(p[3], 0)) for p in pots]))
         shot = None
-        for ball, pocket in pots:
-            vel = clone_pots(ball, pocket, args.power)
-            log("    ball %d -> %s : %s" % (ball, pocket, "POTS" if vel else "misses"))
+        for pot_cand in pots:
+            ball, pocket, angle, pwr, score = pot_cand
+            vel = clone_pots(ball, pocket, angle=angle, power=pwr, rack=rack)
+            log("    ball %d -> %s (angle %.1f, pwr %.0f): %s" % (ball, pocket, angle, pwr, "POTS" if vel else "misses"))
             if vel:
                 shot = (ball, pocket, vel)
                 break
