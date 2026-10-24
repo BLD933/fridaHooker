@@ -320,6 +320,28 @@ python3 examples/14_automated_sigmaker.py
 
 ---
 
+## Zero-Write Ball Simulator & Live 360° Pool Radar
+
+A complete, production-grade zero-write physics simulator and real-time 360° polar radar for *8 Ball Pool* (`com.miniclip.eightballpool`):
+
+- **Full Documentation**: See [`ZERO_WRITE_SIMULATOR.md`](ZERO_WRITE_SIMULATOR.md).
+- **Zero Game Writes**: The engine's native `step()` function is called with the ball-pointer array base redirected at `step+0x14c` via an ARM64 hardware execute breakpoint (`NT_ARM_HW_BREAK`). Nothing in game memory is touched—no array rewrites, no struct changes, and no gate-byte writes.
+- **Sub-12ms 360° Polar Sweep**: `game/aim_solver.py` evaluates all 360 stick angles and 5 power levels in under 12 ms (>60 FPS).
+- **Interactive Terminal Radar**: `game/live_radar.py` renders a circular ASCII radar dial, pot candidate table, and on-demand ground-truth verification.
+
+```bash
+# Instant 360° polar radar sweep & pot candidate table
+python3 game/live_radar.py --sweep
+
+# Query specific angle with zero-write ground-truth verification
+python3 game/live_radar.py --angle 252.0 --power 450 --verify
+
+# Continuous live radar feed (updates as balls move)
+python3 game/live_radar.py --watch
+```
+
+---
+
 ## Three Golden Engineering Invariants
 
 Decades of dynamic instrumentation on hardened Android kernels have proven three rules:

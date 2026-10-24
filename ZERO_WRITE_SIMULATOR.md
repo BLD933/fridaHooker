@@ -1,0 +1,234 @@
+# Zero-Write Ball Simulator & Live 360° Pool Radar
+
+Complete guide for predicting shots and live aiming in *8 Ball Pool* (`com.miniclip.eightballpool`) using **zero-write hardware breakpoint redirection** and the **sub-12ms 360° analytical radar**.
+
+---
+
+## 1. Why Zero-Write?
+
+Existing cheats and previous simulator iterations modified the game's live heap memory:
+1. Overwriting the game's ball-pointer array with 16 pointer addresses pointing to clones.
+2. Holding the physics gate byte high via background memory pokes (`holdbyte`).
+3. Relying on fragile `atexit` / signal handlers to restore the real pointers.
+
+### The Failure Modes of In-Memory Restores:
+- If interrupted, killed by the system, or errored mid-shot, the game continues stepping the allocated clones.
+- When potted, balls transition to chute state (`state == 4`) and the engine frees their internal C++ objects (`ball + 0x18`). Restoring stale pointers over freed memory causes immediate `SIGSEGV` or crashes the physics thread.
+- Anti-cheat systems (AppDome) flag frequent `.text` or executable code modifications.
+
+### The Zero-Write Solution:
+Instead of modifying game heap or code:
+- Cloned ball structs, the 16-pointer array, and synthetic shot control blocks reside **entirely in our own allocated memory block**.
+- We call the game's own native `step()` function via `src/pt_call.c` on the `MCRenderer` physics thread.
+- At `step + 0x14c` (`0x3a94f4c`), the engine executes `ldur x8, [x29, #-0x58]` to load the ball array base pointer into register `x8`.
+- We program an ARM64 hardware execute breakpoint (`NT_ARM_HW_BREAK`, regset `0x402`, control `0x40000001`) at `step + 0x14c`.
+- When the trap fires, `pt_call` replaces register `x8` with the address of our clone block and advances `PC` to `step + 0x150`, skipping the load instruction.
+- **Result:** The engine integrates our clone balls using its exact native physics. **Zero game memory is written**—no array, no structs, no gate byte.
+
+---
+
+## 2. 2-Tier Architecture
+
+Evaluating all 360 stick angles across multiple power levels with ptrace would require 1,800 full physics simulations (taking 1 to 2 hours). We solve this with a 2-Tier design:
+
+```
+                            Live Rack State (/proc/$PID/mem)
+                                          │
+                                          ▼
+            ┌────────────────────────────────────────────────────────────┐
+            │ TIER 1: Analytical Fast Solver (game/aim_solver.py)        │
+            │  - Raycasts 360° stick directions vs 15 balls & cushions   │
+            │  - Computes ghost-ball impact normals & cut angles         │
+            │  - Matches pocket aperture tolerances & line-of-sight      │
+            │  - Execution latency: < 12 ms (60+ FPS)                    │
+            └────────────────────────────────────────────────────────────┘
+                            │                              │
+                (360° Polar Radar Sweep)                   │ (Selected Candidate)
+                            │                              ▼
+                            │             ┌────────────────────────────────────────┐
+                            │             │ TIER 2: Zero-Write ptrace Engine       │
+                            │             │  - Hardware breakpoint at step+0x14c   │
+                            │             │  - Multi-tick native loop in pt_call   │
+                            │             │  - Ground-truth cluster & bank check   │
+                            │             └────────────────────────────────────────┘
+                            │                              │
+                            ▼                              ▼
+            ┌────────────────────────────────────────────────────────────┐
+            │ TERMINAL DASHBOARD (game/live_radar.py)                    │
+            │  - 360° Polar ASCII Radar Band                             │
+            │  - Pot Candidate Windows (Ball, Pocket, Min Power, Cut)    │
+            │  - Scratch Hazard Warnings & Ground-Truth Verdict          │
+            └────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 3. Installation & Setup
+
+### Requirements:
+- Rooted Android ARM64 device running kernel 4.14+ (APatch / Magisk).
+- Target app: `com.miniclip.eightballpool` (ARM64).
+- Host workstation with Python 3.10+ and ADB.
+- Android NDK (e.g. NDK r27c or clang toolchain).
+
+### Step 1: Compile Native Binaries
+From the root repository directory:
+```bash
+make pt_call
+```
+
+### Step 2: Push Native Binaries to Device
+```bash
+adb push bin/pt_call /data/local/tmp/pt_call
+adb shell "su -c 'chmod 755 /data/local/tmp/pt_call'"
+```
+
+### Step 3: Run High-Speed Daemon (Optional, Recommended)
+`hookerd` accelerates memory reads and shell calls from ~190ms down to ~15ms:
+```bash
+adb push bin/hookerd_arm64 /data/local/tmp/hookerd
+adb shell "su -c 'chmod 755 /data/local/tmp/hookerd && nohup /data/local/tmp/hookerd >/dev/null 2>&1 &'"
+adb forward tcp:19842 localabstract:hooker_sock
+```
+
+---
+
+## 4. Usage Guide
+
+Ensure the game is open and currently at an active table (Practice Offline, 1-on-1, etc.).
+
+### Command 1: Instant 360° Polar Radar Sweep
+Scans the current table and outputs the 360° ASCII radar band and the ranked table of open pot windows:
+```bash
+python3 game/live_radar.py --sweep
+```
+
+#### Sample Output:
+```text
+==================== LIVE 360° POOL SIMULATOR RADAR ====================
+Target PID: 9553 | Physics TID: 10163
+Cue Position: (-63.50, 0.00) | Mode: Zero-Write Ground Truth
+
+[360° Polar Pot Heatmap (Computed in 12.03 ms)]
+
+  0°                   45°                  90°                 135°                 180°
+  ├─────────────────────┴────────────────────┼─────────────────────┴────────────────────┤
+  ·····*······································································
+
+180°                  225°                 270°                 315°                 360°
+  ├─────────────────────┴────────────────────┼─────────────────────┴────────────────────┤
+  ····················#······················································:
+
+  ┌──────┬────────┬──────────────┬─────────────┬───────────┬─────────┬──────────┐
+  │ Ball │ Pocket │ Stick Angle  │ Min Power   │ Cut Angle │ Score   │ Hazard   │
+  ├──────┼────────┼──────────────┼─────────────┼───────────┼─────────┼──────────┤
+  │   6  │   TL   │   252.0°     │   150 /1000 │   36.6°   │  0.65   │ Clean    │
+  │  15  │   BR   │     6.0°     │   173 /1000 │   28.4°   │  0.42   │ Clean    │
+  │   4  │   TM   │   353.0°     │   205 /1000 │   65.1°   │  0.24   │ Scratch! │
+  └──────┴────────┴──────────────┴─────────────┴───────────┴─────────┴──────────┘
+```
+
+---
+
+### Command 2: Query a Specific Stick Angle with Ground-Truth Verification
+When you aim at an angle on the phone, query that exact angle. Adding `--verify` invokes the native engine zero-write simulator in the background:
+```bash
+python3 game/live_radar.py --angle 252.0 --power 450 --verify
+```
+
+#### Output:
+```text
+Queried Angle: 252.0° at Power 450
+  Target: Ball 6 -> Pocket TL
+  Cut Angle: 36.6° | Score: 0.65 | Hazard: None
+  Triggering Tier 2 zero-write ptrace engine...
+  Ground-Truth Native Engine Verdict: POTTED
+```
+
+---
+
+### Command 3: Live Radar Stream (`--watch`)
+Refreshes the terminal radar in real time as balls move or settle:
+```bash
+python3 game/live_radar.py --watch
+```
+
+---
+
+### Command 4: Direct Simulated Shot via `sample_traj.py`
+Simulate a complete shot with arbitrary cue velocity `(vx, vy)` and spin:
+```bash
+python3 sample_traj.py --zero-write --vx 586.28 --vy 127.57 --shooter -75.58,-23.36 --out /tmp/shot.json
+```
+- Outputs trajectory samples to `/tmp/shot.json`.
+- Reports duration, potted balls, and confirms `real balls moved: 0/16`.
+
+---
+
+### Command 5: High-Level Query with `ask/ask_traj.py`
+Ask the engine where each ball goes for a given aim angle and power:
+```bash
+python3 ask/ask_traj.py --zero-write --aim 46.0 --power 600
+```
+
+---
+
+### Command 6: Autonomous Table Play via `game/play_game.py`
+Plays the active table automatically (reads whose turn it is, finds legal pot candidates, validates via zero-write simulator, and executes the best shot):
+```bash
+python3 game/play_game.py --rounds 10
+```
+
+---
+
+## 5. Interpreting the Radar & Table
+
+### Radar Dial Symbols
+The radar band splits $360^\circ$ into 72 bins (5° per character):
+| Symbol | Meaning |
+|---|---|
+| `.` | No legal line-of-sight to any ball |
+| `:` | Weak graze / thin cut ($> 70^\circ$) |
+| `-` / `=` / `+` | Low to moderate pot probability |
+| `*` / `#` | Strong, high-confidence direct pocket alignment |
+| `@` | Dead-center pot window ($< 1^\circ$ alignment error) |
+| `▲` | Active stick direction marker |
+
+### Table Columns
+- **Ball**: Target ball ID ($1..7$ solids, $8$ eight-ball, $9..15$ stripes).
+- **Pocket**: Destination pocket (`TL`: Top-Left, `TR`: Top-Right, `BL`: Bottom-Left, `BR`: Bottom-Right, `TM`: Top-Middle, `BM`: Bottom-Middle).
+- **Stick Angle**: Exact cue stick angle in degrees ($0^\circ..360^\circ$, counter-clockwise, $+x$ right, $+y$ down).
+- **Min Power**: Minimum impulse required ($0..1000$) to overcome cloth friction and reach the pocket mouth.
+- **Cut Angle**: Angle between cue trajectory and ball exit vector ($0^\circ$ = head-on full ball, $80^\circ$ = extreme thin cut).
+- **Hazard**: Flags `Scratch!` if the deflected cue ball path enters any pocket mouth.
+
+---
+
+## 6. Safety Guards & Invariants
+
+1. **Watchdog Guard**:
+   `pt_call` strictly refuses execution on thread ID equal to process ID (`tid == pid`). Halting the Android UI thread for $>3.5$ seconds triggers an unrecoverable ANR crash. Breakpoints are attached only to the `MCRenderer` worker thread.
+2. **Read-Only Table State**:
+   Game memory addresses are verified read-only during simulation. Real ball coordinates are validated with `fresh_read_many`:
+   ```text
+   real balls moved: 0/16
+   ```
+3. **No Hardware Trap Contention**:
+   Hardware breakpoints are armed via Linux `ptrace(PTRACE_SETREGSET, pid, NT_ARM_HW_BREAK, &iov)`. `pt_call` explicitly clears debug registers on exit, timeout, or signal (`SIGINT` / `SIGTERM`), preventing trapped thread leaks.
+4. **AppDome Compliance**:
+   No instructions in `.text` are modified. All code pages remain checksum-identical to the original APK.
+
+---
+
+## 7. File Map
+
+| Path | Purpose |
+|---|---|
+| `game/aim_solver.py` | Tier 1 vectorized analytical 360° solver (< 12 ms) |
+| `game/live_radar.py` | Terminal dashboard, ASCII polar dial, and live tracker |
+| `src/pt_call.c` | Native ARM64 ptrace call engine with hardware breakpoint array redirect |
+| `sample_traj.py` | Full shot trajectory recorder with `--zero-write` support |
+| `ask/ask_traj.py` | Query direction and pot outcome for a given aim/power |
+| `game/play_game.py` | Autonomous 2-player turn-based pool runner |
+| `game/fire_real.py` | Fires a physical shot on the real game table |
+| `tests/test_aim_solver.py` | Offline unit tests & execution latency benchmarks |
