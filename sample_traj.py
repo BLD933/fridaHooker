@@ -111,7 +111,9 @@ def fresh_read_many(pid, dev, addrs, n):
     files come back in one `adb pull` of a tar.  Returns a list aligned with
     `addrs`, each entry bytes or None.
     """
-    global _read_n
+    global _read_n, _scratch
+    if _scratch is None:
+        _scratch = tempfile.mkdtemp(prefix="traj_")
     _read_n += 1
     tag = "tm_%d_%d" % (pid, _read_n)
     remote_dir = "/data/local/tmp/%s" % tag

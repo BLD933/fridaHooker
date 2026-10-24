@@ -48,6 +48,14 @@ def load_live_rack(pid=None, dev=None):
 
     array = P.cached_array(pid, step)
     if not array:
+        try:
+            from probes.call_step import discover_array
+            array = discover_array(pid, tid, step, fetch)
+            if array:
+                P.cache_array(pid, step, array)
+        except Exception:
+            array = None
+    if not array:
         return None, None, None, None, None
 
     raw = P.read_mem(pid, array, 16 * 8)
