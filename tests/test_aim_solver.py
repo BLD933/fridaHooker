@@ -1,0 +1,81 @@
+"""Tests for Tier 1 analytical 360-degree polar solver (game/aim_solver.py)."""
+import math
+import os
+import sys
+import time
+import pytest
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+from game.aim_solver import solve_polar_sweep, line_is_clear, POCKETS, R_BALL, HL, HW
+
+
+def test_line_is_clear_empty():
+    rack = {
+        0: {"x": 0.0, "y": 0.0, "state": 1},
+        1: {"x": 50.0, "y": 0.0, "state": 1},
+    }
+    # Path from (0,0) to (40,0) is clear of ball 1
+    assert line_is_clear(rack, 0.0, 0.0, 40.0, 0.0, skip_id=1)
+
+
+def test_line_is_clear_blocked():
+    rack = {
+        0: {"x": 0.0, "y": 0.0, "state": 1},
+        1: {"x": 50.0, "y": 0.0, "state": 1},  # Blocking ball
+        2: {"x": 100.0, "y": 0.0, "state": 1},
+    }
+    # Path from (0,0) to (100,0) intersects ball 1 (x=50, y=0)
+    assert not line_is_clear(rack, 0.0, 0.0, 100.0, 0.0, skip_id=2, skip_cue=False)
+
+
+def test_polar_sweep_straight_pot():
+    # Place cue at (0, 0), ball 1 at (60, 0), and pocket TR at (123.2, -59.7)
+    # Aiming at ball 1 towards TR
+    px, py = POCKETS["TR"]
+    bx, by = 60.0, 0.0
+    ux, uy = px - bx, py - by
+    ul = math.hypot(ux, uy)
+    # Ghost ball center
+    gx = bx - 2 * R_BALL * ux / ul
+    gy = by - 2 * R_BALL * uy / ul
+    # Direction from cue (0, 0) to ghost ball
+    ghost_angle = math.degrees(math.atan2(gy, gx)) % 360
+
+    rack = {
+        0: {"x": 0.0, "y": 0.0, "state": 1},
+        1: {"x": bx, "y": by, "state": 1},
+    }
+
+    angles, heatmap, candidates = solve_polar_sweep(rack, n_angles=720)
+    assert len(angles) == 720
+    assert heatmap.shape == (720, 5)
+
+    # Should find ball 1 -> TR candidate near ghost_angle
+    match = next((c for c in candidates if c["ball"] == 1 and c["pocket"] == "TR"), None)
+    assert match is not None
+    assert abs((match["angle"] - ghost_angle + 180) % 360 - 180) < 1.5
+    assert match["score"] > 0.5
+
+
+def test_polar_sweep_benchmark_under_15ms():
+    rack = {
+        0: {"x": -75.58, "y": -23.36, "state": 1},
+        1: {"x": 36.48, "y": -4.46, "state": 1},
+        3: {"x": 96.59, "y": -51.41, "state": 1},
+        4: {"x": -20.98, "y": 34.38, "state": 1},
+        6: {"x": 49.41, "y": 36.25, "state": 1},
+        8: {"x": 50.52, "y": -37.51, "state": 1},
+        9: {"x": 119.79, "y": 19.02, "state": 1},
+        10: {"x": 103.52, "y": -11.65, "state": 1},
+        13: {"x": 4.69, "y": 6.28, "state": 1},
+        15: {"x": 114.59, "y": 58.93, "state": 1},
+    }
+    t0 = time.time()
+    iters = 50
+    for _ in range(iters):
+        solve_polar_sweep(rack, n_angles=360)
+    avg_ms = (time.time() - t0) / iters * 1000.0
+    assert avg_ms < 15.0, f"Polar sweep too slow: {avg_ms:.2f}ms (must be <15ms)"
