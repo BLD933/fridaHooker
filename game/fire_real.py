@@ -81,22 +81,22 @@ def main():
                % (pid, x22))
         time.sleep(1.2)
 
-    # The array probe needs the gate OPEN -- the fetch only traps when the body
-    # runs, so probing a frozen table spins out the whole retry budget and
-    # reports "no ball array" on a perfectly good table.  Hold it, probe, then
-    # shut it for the write.
-    P.root("nohup /data/local/tmp/holdbyte %s %X 01 900 >/dev/null 2>&1 &"
-           % (pid, x22))
-    time.sleep(1.2)
-    array = None
-    for _ in range(12):
-        o = P.sh("timeout 25 /data/local/tmp/rdwatch %d %x %x 12 1 2>&1"
-                 % (tid, fetch, 1 << 8))
-        a, _, _ = P.parse_probe(o)
-        if a:
-            array = a
-            break
-        time.sleep(0.8)
+    array = P.cached_array(pid, step)
+    if not array:
+        P.root("nohup /data/local/tmp/holdbyte %s %X 01 900 >/dev/null 2>&1 &"
+               % (pid, x22))
+        time.sleep(1.2)
+        for _ in range(12):
+            o = P.sh("timeout 25 /data/local/tmp/rdwatch %d %x %x 12 1 2>&1"
+                     % (tid, fetch, 1 << 8))
+            a, _, _ = P.parse_probe(o)
+            if a:
+                array = a
+                break
+            time.sleep(0.8)
+        if array:
+            P.cache_array(pid, step, array)
+        P.sh("pkill -9 -f holdbyte; true")
     if not array:
         raise SystemExit("no ball array")
 

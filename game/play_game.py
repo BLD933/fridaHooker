@@ -82,7 +82,7 @@ def clear_pots(rack, group):
     return out
 
 
-def clone_pots(ball, pocket, power=450.0):
+def clone_pots(ball, pocket, power=450.0, zero_write=True):
     """The velocity that pots `ball` into `pocket` per the clone, or None.
 
     A NO SHOT IS NOT A MISS. aim_predict exits 4 when the engine never stepped the
@@ -93,10 +93,12 @@ def clone_pots(ball, pocket, power=450.0):
     once, and it missed.
     """
     out = "/tmp/pg_%d_%s.json" % (ball, pocket)
-    r = subprocess.run([sys.executable, os.path.join(HERE, "aim_predict.py"),
-                        "--target", str(ball), "--pocket", pocket,
-                        "--power", str(power), "--out", out],
-                       capture_output=True, text=True, timeout=400)
+    cmd = [sys.executable, os.path.join(HERE, "aim_predict.py"),
+           "--target", str(ball), "--pocket", pocket,
+           "--power", str(power), "--out", out]
+    if zero_write:
+        cmd.append("--zero-write")
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=400)
     txt = r.stdout + r.stderr
     if r.returncode == 4:
         log("    ball %d -> %s : NO SHOT (the engine did not step the clones) -- "
@@ -263,6 +265,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rounds", type=int, default=40)
     ap.add_argument("--power", type=float, default=450.0)
+    ap.add_argument("--zero-write", action="store_true", default=True,
+                    help="use zero-write engine for all trajectory simulations (default True)")
     args = ap.parse_args()
 
     pid = int(P.sh("pidof %s" % P.PKG).split()[0])

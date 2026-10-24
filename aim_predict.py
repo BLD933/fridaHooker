@@ -99,7 +99,7 @@ def line_clear(rack, x0, y0, x1, y1, skip):
     return True, None
 
 
-def run_sim(cue, vx, vy, target, out_path, spin=(0.0, 0.0), attempts=3):
+def run_sim(cue, vx, vy, target, out_path, spin=(0.0, 0.0), attempts=3, zero_write=False):
     """Simulate the shot on the clone and draw it. Returns the exit code.
 
     Split out of main() so the one thing that matters here -- whether sample_traj's
@@ -132,6 +132,8 @@ def run_sim(cue, vx, vy, target, out_path, spin=(0.0, 0.0), attempts=3):
            "--timeout", "8", "--out", out_path]
     if tuple(spin) != (0.0, 0.0):
         cmd += ["--spin", "%.4f,%.4f" % (spin[0], spin[1])]
+    if zero_write:
+        cmd += ["--zero-write"]
 
     sim = None
     for attempt in range(1, attempts + 1):
@@ -180,6 +182,8 @@ def main():
                     help="with --scan, print the reason each pair was rejected")
     ap.add_argument("--rack-out", default=None,
                     help="with --scan, also write the rack as JSON")
+    ap.add_argument("--zero-write", action="store_true",
+                    help="use zero-write engine for trajectory simulation")
     args = ap.parse_args()
 
     # a dry rack read needs no gate: sample_traj's own snapshot is the expensive
@@ -200,13 +204,6 @@ def main():
     if not tid:
         raise SystemExit("no physics thread -- not at a table")
 
-    o = P.sh("timeout 20 /data/local/tmp/rdwatch %d %x %x 8 1 2>&1"
-             % (tid, step + 0x40, 1 << 22))
-    x22 = next((int(l.split("x22=")[1].split()[0], 16)
-                for l in o.splitlines() if "x22=" in l), None)
-    P.root("nohup /data/local/tmp/holdbyte %s %X 01 900 >/dev/null 2>&1 &" % (pid, x22))
-    import time
-    time.sleep(1.2)
     array = None
     cand = P.cached_array(pid, step)
     if cand:
@@ -218,6 +215,14 @@ def main():
                         for b in probe)):
                 array = cand
     if array is None:
+        o = P.sh("timeout 20 /data/local/tmp/rdwatch %d %x %x 8 1 2>&1"
+                 % (tid, step + 0x40, 1 << 22))
+        x22 = next((int(l.split("x22=")[1].split()[0], 16)
+                    for l in o.splitlines() if "x22=" in l), None)
+        if x22:
+            P.root("nohup /data/local/tmp/holdbyte %s %X 01 900 >/dev/null 2>&1 &" % (pid, x22))
+            import time
+            time.sleep(1.2)
         for _ in range(12):
             o = P.sh("timeout 25 /data/local/tmp/rdwatch %d %x %x 12 1 2>&1"
                      % (tid, fetch, 1 << 8))
@@ -228,7 +233,7 @@ def main():
             time.sleep(0.8)
         if array:
             P.cache_array(pid, step, array)
-    P.sh("pkill -9 -f holdbyte")
+        P.sh("pkill -9 -f holdbyte; true")
     if not array:
         raise SystemExit("no ball array")
 
@@ -341,7 +346,7 @@ def main():
         sx, sy = [float(p) for p in args.spin.replace(",", " ").split()]
     except ValueError:
         raise SystemExit("--spin wants two numbers, e.g. --spin 40,-15")
-    return run_sim(cue, vx, vy, args.target, args.out, spin=(sx, sy))
+    return run_sim(cue, vx, vy, args.target, args.out, spin=(sx, sy), zero_write=args.zero_write)
 
 
 if __name__ == "__main__":
