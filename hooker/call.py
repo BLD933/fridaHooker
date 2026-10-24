@@ -562,8 +562,19 @@ class Call:
 
     def call(self, func: int, args=(), fp: bool = False, timeout: float = CALL_TIMEOUT,
              return_float: bool = False, allow_main: bool = None,
-             func_name: str = None) -> int | float:
+             func_name: str = None, swap_fetch: int = None, swap_blk: int = None,
+             peek_at: int = None, swap_fetch2: int = None, swap_fetch3: int = None,
+             ticks: int = None, shot_blk: int = None, clones_blk: int = None,
+             snap_out: str = None) -> int | float:
         """Call `func` with `args` and return what it puts in x0 (or d0).
+
+        `swap_fetch`/`swap_blk` make the call index `swap_blk` instead of the engine's own
+        ball array: a hardware breakpoint on `swap_fetch - 4` (the base load) sets x8 and
+        skips that one instruction. Nothing in game memory changes. Both are required
+        together, and neither is honoured on the daemon fast path -- see below.
+
+        `peek_at` arms a breakpoint that only READS x8 and reports it as "PEEK  array=...".
+        That is how the real array is discovered without firing a shot.
 
         `args` is at most 8 values. With `fp=True` the first two are passed as doubles in
         d0/d1, which is where AAPCS puts a float argument -- an x-register would deliver
@@ -589,6 +600,23 @@ class Call:
         if len(args) > 8:
             raise CallError(f"{len(args)} arguments: only x0..x7 can carry a value, so at "
                             "most 8 are supported")
+        # The redirect is ONE mechanism with two numbers. Half of it is not a weaker
+        # redirect, it is a call that steps the REAL array while the caller believes it did
+        # not -- so both-or-neither is enforced here, and CallError rather than a warning.
+        if (swap_fetch is None) != (swap_blk is None):
+            raise CallError("swap_fetch and swap_blk must be given together: a fetch with no "
+                            "block would arm a breakpoint that rewrites x8 to nothing, and a "
+                            "block with no fetch would never arm at all")
+        if swap_fetch is not None:
+            if swap_fetch < 0x1008:
+                raise CallError(f"swap_fetch {swap_fetch:#x} is not a code address (the arm "
+                                "target is fetch-4; a bad one parks the thread)")
+            if swap_blk < 0x1000:
+                raise CallError(f"swap_blk {swap_blk:#x} is not an address; a null base "
+                                "faults the engine's indexed load")
+        if swap_fetch is not None and peek_at is not None:
+            raise CallError("swap_fetch and peek_at both target the base register: the peek "
+                            "would report the block the swap just installed")
 
         target_tid = self.tid or self.pid
         is_main = (int(target_tid) == int(self.pid))
@@ -620,6 +648,11 @@ class Call:
         try:
             if _transport is None:
                 raise NotImplementedError("no transport on this device")
+            if swap_fetch is not None or peek_at is not None:
+                # The daemon's execute path has no way to carry a breakpoint, and silently
+                # running the call WITHOUT the redirect would step the real array while
+                # reporting a clone result. Skip it rather than degrade it.
+                raise NotImplementedError("a breakpoint needs the pushed probe")
             x0, d0 = _transport.call_func(
                 self.pid, self.tid or self.pid, func, self.gadget,
                 args=tuple(args), fp=fp, timeout=timeout
@@ -665,6 +698,25 @@ class Call:
             # has no way to tell (the address is per-launch). Cheap, and it is the only
             # thing standing between a caller and a wedged physics thread.
             argv += ["--func-name", str(func_name)]
+        if swap_fetch is not None:
+            # --swap-at is the base LOAD (fetch-4). Deriving it here rather than in the
+            # probe keeps one definition of "the instruction before the fetch", and the
+            # probe skips exactly 4 bytes from it, which is that same instruction.
+            argv += ["--swap-at", hex(swap_fetch - 4), "--swap-blk", hex(swap_blk)]
+            if swap_fetch2 is not None:
+                argv += ["--swap-at2", hex(swap_fetch2 - 4)]
+            if swap_fetch3 is not None:
+                argv += ["--swap-at3", hex(swap_fetch3 - 4)]
+        if peek_at is not None:
+            argv += ["--peek-at", hex(peek_at)]
+        if ticks is not None and ticks > 1:
+            argv += ["--ticks", str(ticks)]
+        if shot_blk is not None:
+            argv += ["--shot-blk", hex(shot_blk)]
+        if clones_blk is not None:
+            argv += ["--clones-blk", hex(clones_blk)]
+        if snap_out is not None:
+            argv += ["--snap-out", str(snap_out)]
 
         # One root shell, per devenv.sh's lesson: `su -c` over adb cannot authenticate
         # without the key on stdin, and splitting this across adb calls loses the race.
@@ -682,6 +734,28 @@ class Call:
                 "and it names the stage that failed:\n" + out.strip()[-1200:]
                 + (f"\n\n(the daemon fast path had already failed too: {fast_err!r})"
                    if fast_err is not None else ""))
+        if peek_at is not None:
+            # Same reasoning as the swap: a completed call says nothing about whether the
+            # watched instruction ran. No PEEK line means the loop never reached the fetch,
+            # which is an answer of "no array", not an array of zero.
+            mp = re.search(r"PEEK  array=(0x[0-9a-f]+)", out)
+            if not mp:
+                raise CallError(
+                    "the call returned but the peek at %#x never fired, so the ball loop did "
+                    "not reach the fetch. Probe output:\n%s"
+                    % (peek_at, out.strip()[-1200:]))
+            return int(mp.group(1), 16)
+        if swap_fetch is not None:
+            # A completed call proves NOTHING about the redirect. The probe reports the swap
+            # count precisely because zero is indistinguishable from success here: the
+            # engine would have answered correctly, on the wrong array.
+            ms = re.search(r"redirect: (\d+) swap", out)
+            if not ms or int(ms.group(1)) == 0:
+                raise CallError(
+                    "the call returned but the array redirect never fired (%s). The engine "
+                    "stepped its OWN array, so any motion read afterwards is the real shot, "
+                    "not the simulation. Probe output:\n%s"
+                    % (ms.group(0) if ms else "no redirect line", out.strip()[-1200:]))
         if return_float or fp:
             mf = re.search(r"RETURN  d0=([0-9.eE+-]+)", out)
             if not mf:

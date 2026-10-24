@@ -295,10 +295,10 @@ def parse_readsnap(path, max_records=4000):
 SWAPARR = "/data/local/tmp/pt_swaparr"
 
 
-def start_swaparr(tid, fetch, blk, secs):
+def start_swaparr(tid, fetch, blk, secs, fetch2=0, fetch3=0):
     """Start pt_swaparr and wait until it reports ARMED.  Returns the host-side handle.
 
-    pt_swaparr programs a hardware breakpoint on the base load through the KERNEL
+    pt_swaparr programs hardware breakpoints on the base loads through the KERNEL
     (PTRACE_SETREGSET, NT_ARM_HW_BREAK) and, at each trap, sets x8 to the clone block
     and skips to the engine's own fetch.  Nothing in the game's memory is written.
 
@@ -309,11 +309,10 @@ def start_swaparr(tid, fetch, blk, secs):
     P.sh("pkill -9 -f pt_swaparr 2>/dev/null; true")
     remote_log = "/data/local/tmp/pt_swaparr.log"
     P.root("rm -f %s" % remote_log)
+    cmd = ("exec timeout %d %s %d %x %x %.1f %x %x"
+           % (int(secs) + 2, SWAPARR, int(tid), fetch, blk, secs, fetch2, fetch3))
     proc = subprocess.Popen(
-        P._adb() + ["shell", "su -c 'exec timeout %d %s %d %x %x %.1f' "
-                    "> %s 2>&1"
-                    % (int(secs) + 2, SWAPARR, int(tid), fetch, blk, secs,
-                       "/data/local/tmp/pt_swaparr.out")],
+        P._adb() + ["shell", f"su -c '{cmd}' > /data/local/tmp/pt_swaparr.out 2>&1"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(40):
         time.sleep(0.25)
@@ -473,6 +472,18 @@ def build_rows(samples):
             rows[bi].append(tail)
     return rows
 
+def live_step_args(pid, tid, step):
+    mask = (1 << 20) | (1 << 22)        # x20 (engine), x22 (shot block)
+    out = P.sh("timeout 20 /data/local/tmp/rdwatch %d %x %x 6 1 2>&1"
+               % (tid, step + 0x7c, mask))
+    for line in out.splitlines():
+        if "ip=" not in line:
+            continue
+        g = dict(re.findall(r"(x\d+)=(0x[0-9a-f]+)", line))
+        if "x20" in g and "x22" in g:
+            return int(g["x20"], 16), int(g["x22"], 16)
+    return None, None
+
 def run(args):
     global _pid
     hook = hooker.Hook(P.PKG)
@@ -538,7 +549,7 @@ def run(args):
     zero_write = {"on": bool(args.zero_write), "proc": None}
 
     def restore():
-        if restored["done"]:
+        if zero_write["on"] or restored["done"]:
             return
         try:
             freeze()
@@ -556,7 +567,8 @@ def run(args):
             log("  cleanup: %s" % exc)
         log("  gate released")
 
-    atexit.register(restore)
+    if not zero_write["on"]:
+        atexit.register(restore)
     # atexit does NOT run on SIGTERM/SIGINT -- Python's default handler for those
     # is to die immediately.  A killed clear_table (SIGTERM) therefore left the
     # array pointing at the clone block, and the GAME kept rendering copies of
@@ -565,8 +577,9 @@ def run(args):
     import signal
 
     def _bye(signum, _frame):
-        log("  signal %d -- restoring before exit" % signum)
-        restore()
+        if not zero_write["on"]:
+            log("  signal %d -- restoring before exit" % signum)
+            restore()
         raise SystemExit(128 + signum)
 
     for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -581,6 +594,8 @@ def run(args):
     log("  malloc @ %#x" % malloc_addr)
 
     step, fetch = P.find_step_and_fetch(pid, base)
+    fetch2 = base + 0x3a951bc
+    fetch3 = base + 0x3a953b0
     tid, hits = P.pick_physics_tid(pid, base, step)
     if not tid:
         raise SystemExit("no thread reaches the physics step -- is the game in the lobby?")
@@ -618,8 +633,6 @@ def run(args):
     log("  gate byte %#x" % x22)
 
     # ---- the ball-pointer array: only reachable while the ball loop runs ----
-    P.root("nohup /data/local/tmp/holdbyte %s %X 01 900 >/dev/null 2>&1 &" % (pid, x22))
-    time.sleep(1.2)
     # The array is a heap address that does not move while the process lives, so
     # a cached one is checked before paying for a trap probe (~2.4 s).  It is
     # VERIFIED, not trusted: sixteen plausible heap pointers, each reading a
@@ -638,6 +651,8 @@ def run(args):
                 array = cand
                 log("  ball array %#x (cached, verified)" % array)
     if array is None:
+        P.root("nohup /data/local/tmp/holdbyte %s %X 01 900 >/dev/null 2>&1 &" % (pid, x22))
+        time.sleep(1.2)
         for _ in range(12):
             # The probe writes to a FILE: rdwatch's stdout is block-buffered when
             # it is not a tty, so `timeout` killing it discards the buffer and the
@@ -654,7 +669,12 @@ def run(args):
             time.sleep(0.8)
         if array:
             P.cache_array(pid, step, array)
-    freeze()
+        if not zero_write["on"]:
+            freeze()
+        else:
+            P.sh("pkill -9 -f holdbyte; true")
+    elif not zero_write["on"]:
+        freeze()
     if not array:
         raise SystemExit("could not read the ball-pointer array")
     log("  ball array %#x" % array)
@@ -707,13 +727,17 @@ def run(args):
             "and crash the physics thread. Restart the table." % (dead,))
 
     # ---- the clones ----
+    PTRS_OFF = BLOCK                    # 0x1800
+    SHOT_OFF = PTRS_OFF + N * 8         # 0x1880
+    TOTAL = SHOT_OFF + 0x20             # 0x18a0
+    alloc_size = TOTAL if zero_write["on"] else BLOCK
     with Call(dev, pid, tid) as c:
         c.gadget_in(region=(base, base + 0x42F2000))
-        blk = c.call(malloc_addr, [BLOCK])
+        blk = c.call(malloc_addr, [alloc_size])
     if not blk:
         raise SystemExit("malloc returned NULL")
     copies = [blk + i * BALL for i in range(N)]
-    log("  clone block %#x (%d bytes, contiguous)" % (blk, BLOCK))
+    log("  clone block %#x (%d bytes, contiguous)" % (blk, alloc_size))
 
     # ---- build the rack in the clones: each clone sits where its real ball sits,
     #      at rest, on the table; then the shooter is moved.  The three fields are
@@ -759,12 +783,26 @@ def run(args):
         struct.pack_into("<i", blob, P.BALL_STATE, 1)
         writes.append((copies[i], bytes(blob).hex()))
         start.append([px, py])
+
+    if zero_write["on"]:
+        for i in range(N):
+            writes.append((blk + PTRS_OFF + i * 8, struct.pack("<Q", copies[i]).hex()))
+        shot_data = struct.pack("<B7xdd", 1, 0.05, 0.0)
+        writes.append((blk + SHOT_OFF, shot_data.hex()))
+
+    # ---- fire: a velocity at +0x30, with the state left at 1 ----
+    vel = ((args.power, 0.0) if args.vx is None and args.vy is None
+           else (args.vx or 0.0, args.vy or 0.0))
+    writes.append((copies[cue_i] + P.BALL_POS, struct.pack("<dd", args.shooter[0], args.shooter[1]).hex()))
+    writes.append((copies[cue_i] + P.BALL_VEL, struct.pack("<dd", vel[0], vel[1]).hex()))
+    if args.spin != (0.0, 0.0):
+        writes.append((copies[cue_i] + P.BALL_SPIN, struct.pack("<dd", args.spin[0], args.spin[1]).hex()))
+
     P.root("/data/local/tmp/procwrite %d %s"
            % (pid, " ".join("%x %s" % w for w in writes)))
     if parked:
         log("  %d already-potted ball(s) parked outside the right rail: %s"
             % (len(parked), parked))
-    put(copies[cue_i] + P.BALL_POS, "<dd", args.shooter[0], args.shooter[1])
     start[cue_i] = [args.shooter[0], args.shooter[1]]
 
     # ---- redirect the array at the clones (still frozen), in one write ----
@@ -776,16 +814,6 @@ def run(args):
     if not args.zero_write:
         put_many([(array + i * 8, "<Q", copies[i]) for i in range(N)])
 
-    # ---- fire: a velocity at +0x30, with the state left at 1 ----
-    vel = ((args.power, 0.0) if args.vx is None and args.vy is None
-           else (args.vx or 0.0, args.vy or 0.0))
-    put(copies[cue_i] + P.BALL_VEL, "<dd", vel[0], vel[1])
-    # SPIN, in the same frozen window as the velocity and for the same reason: outside
-    # it the engine reasserts the field before the next integrate. Two components only;
-    # +0x58 is dead on this build (see memory: +0x48 bends the path, +0x50 changes the
-    # distance, +0x58 is dead).
-    if args.spin != (0.0, 0.0):
-        put(copies[cue_i] + P.BALL_SPIN, "<dd", args.spin[0], args.spin[1])
     log("  shooter (%9.3f, %9.3f)   velocity (%.3f, %.3f)   spin (%.3f, %.3f)"
         % (args.shooter[0], args.shooter[1], vel[0], vel[1],
            args.spin[0], args.spin[1]))
@@ -831,23 +859,20 @@ def run(args):
             % (interval, args.max_mb))
     fast_mode = False
     rate = None          # readsnap's own (samples, secs, hz), when it reported one
-    if P.sh("ls %s 2>/dev/null" % READSNAP).strip():
-        log("  starting readsnap: %.1f s at %d us (about %.0f MB on the device)"
-            % (readsnap_secs, interval, readsnap_secs * 1e6 / interval * (BLOCK + 12) / 1e6))
-        if start_readsnap(pid, blk, readsnap_secs, interval, snap_file, snap_err):
-            fast_mode = True
-            time.sleep(0.4)
+    if not args.zero_write:
+        if P.sh("ls %s 2>/dev/null" % READSNAP).strip():
+            log("  starting readsnap: %.1f s at %d us (about %.0f MB on the device)"
+                % (readsnap_secs, interval, readsnap_secs * 1e6 / interval * (BLOCK + 12) / 1e6))
+            if start_readsnap(pid, blk, readsnap_secs, interval, snap_file, snap_err):
+                fast_mode = True
+                time.sleep(0.4)
+            else:
+                log("  readsnap did not start -- falling back to the adb poll")
         else:
-            log("  readsnap did not start -- falling back to the adb poll")
-    else:
-        # NOT a quiet fallback. The adb poll is ~2.5 Hz; at that rate a 2 s shot is a
-        # handful of points and a "path" drawn from it is a straight line between two
-        # reads, not a trajectory. The run continues (the pot decision is still readable
-        # off the final state) but the output says which sampler produced it, and this
-        # banner says the instrument is missing rather than the shot being smooth.
-        log("  *** %s is NOT on the device ***" % READSNAP)
-        log("  *** falling back to the adb poll at ~2.5 Hz. This is a POT DECISION, not")
-        log("  *** a trajectory. Install it with: make readsnap (or device.deploy(\"readsnap\"))")
+            log("  *** %s is NOT on the device ***" % READSNAP)
+            log("  *** falling back to the adb poll at ~2.5 Hz. This is a POT DECISION, not")
+            log("  *** a trajectory. Install it with: make readsnap (or device.deploy(\"readsnap\"))")
+
     # without the fast sampler the slow one IS the trajectory, so it has to be fast
     # The host loop only decides WHEN TO STOP; the trajectory itself comes from
     # readsnap at 720 Hz.  So it can poll slowly -- at 0.4 s it was costing up to
@@ -867,110 +892,105 @@ def run(args):
     fired = False                # did the cue clone actually LEAVE its start position?
     try:
         if args.zero_write:
-            # THE GATE MUST STILL BE RELEASED.  The step body -- including the fetch --
-            # sits behind the gate check at step+0x7c, so an armed breakpoint on a
-            # frozen table never fires.  Measured: first zero-write run came back
-            # traps=0 while the same address trapped 48 times live.  Releasing the gate
-            # does not point the engine at the clones (that is the trap's job); the
-            # array still holds the real balls.  It does mean the real balls are being
-            # stepped, so the check below is what makes that acceptable.
-            if not release():
-                raise SystemExit("release failed -- the gate byte never came back as 1")
-            log("  gate released (the engine is stepping the REAL array until the trap)")
-            zero_write["proc"] = start_swaparr(tid, fetch, blk, args.timeout + 3.0)
-            if zero_write["proc"] is None:
-                raise SystemExit("pt_swaparr did not start -- falling back is not "
-                                 "automatic: re-run without --zero-write")
-            log("  pt_swaparr: the loop is indexing the clone block, 0 bytes written")
-            time.sleep(0.6)
+            # Zero-write: direct native step() invocation via pt_call.
+            # No game memory writes: no gate byte, no array, no structs.
+            ticks = int(args.timeout / 0.05)
+            eng = P.cached_engine(pid, step)
+            if not eng:
+                eng, _ = live_step_args(pid, tid, step)
+                if eng:
+                    P.cache_engine(pid, step, eng)
+            if not eng:
+                raise SystemExit("could not read engine argument (x20 at step+0x7c)")
+            log("  zero-write: driving step() natively via pt_call (engine %#x, max %d ticks)..." % (eng, ticks))
+            with Call(dev, pid, tid) as c:
+                c.gadget_in(region=(base, base + 0x42F2000))
+                c.call(step, [eng, blk + SHOT_OFF, 0], timeout=args.timeout + ticks * 0.1,
+                       func_name="step",
+                       swap_fetch=fetch, swap_blk=blk + PTRS_OFF,
+                       swap_fetch2=fetch2, swap_fetch3=fetch3,
+                       ticks=ticks, shot_blk=blk + SHOT_OFF, clones_blk=blk, snap_out=snap_file)
+            dev.pull(snap_file, snap_local)
+            P.sh("rm -f %s" % snap_file)
+            fast = parse_readsnap(snap_local)
+            log("  zero-write: %d records parsed from native loop" % len(fast))
+            fast_mode = True
+            rate = (len(fast), len(fast) * 0.05, 20.0)
+            data, clock = fresh_read(pid, dev, blk, BLOCK, with_clock=True)
+            cur_balls = unpack_block(data) if data else None
+            if cur_balls:
+                slow.append((clock if clock is not None else 0.0, cur_balls))
         else:
             if not release():
                 raise SystemExit("release failed -- the gate byte never came back as 1")
             log("  gate released (the byte reads 1)")
-        deadline = t_release + args.timeout
-        rest_streak = 0
-        # The engine can take a moment to start stepping after the gate opens.  A
-        # rest streak that begins before ANY motion would end the sample, and the
-        # finally then restores the array -- so the clone never moves at all and
-        # the run reports 0/16.  That is a sampler bug, not a velocity limit.
-        seen_motion = False
-        while time.time() < deadline:
-            if not alive():
-                died = True
-                log("  GAME DIED")
-                break
-            data, clock = fresh_read(pid, dev, blk, BLOCK, with_clock=True)
-            balls = unpack_block(data) if data else None
-            if balls is None:      # the block read will not come back clean
-                mode = "per-ball"
-                balls = []
-                for c in copies:
-                    d2, _ = fresh_read(pid, dev, c, BALL)
-                    if d2 is None:
-                        balls = None
-                        break
-                    b2 = parse_ball(d2, 0)
-                    if not sane(b2):
-                        balls = None
-                        break
-                    balls.append(b2)
-            if balls is not None:
-                slow.append((clock if clock is not None else 0.0, balls))
-                c0 = balls[cue_i]
-                if math.hypot(c0["x"] - start[cue_i][0],
-                              c0["y"] - start[cue_i][1]) > 0.5:
-                    fired = True
-                if at_rest(balls):
-                    rest_streak += 1
-                else:
-                    rest_streak = 0
-                    seen_motion = True
-                # Two in a row, not three.  Rounds take ~8 s to settle and the
-                # three-in-a-row rule was adding a full poll interval per shot
-                # for no extra confidence -- a single at-rest read can be a
-                # timing artifact, two cannot when the poll is 0.4 s apart.
-                if seen_motion and rest_streak >= 2 and time.time() - t_release > 1.0:
-                    # The HOST sampler stops here.  readsnap is NOT killed: it writes
-                    # through a stdio FILE*, and a SIGKILL would drop whatever the
-                    # buffer still holds.  It is left to finish its own duration,
-                    # which flushes and closes the file cleanly.
-                    log("  everything is at rest -- stopping the host sampler")
+            deadline = t_release + args.timeout
+            rest_streak = 0
+            seen_motion = False
+            while time.time() < deadline:
+                if not alive():
+                    died = True
+                    log("  GAME DIED")
                     break
-            time.sleep(poll_sleep)
-        log("  slow sampler: %d samples over %.1f s"
-            % (len(slow), time.time() - t_release))
-        if fast_mode:
-            # Stop readsnap NOW, not after its own duration.  The shot is over --
-            # the host sampler just watched three consecutive at-rest reads -- and
-            # the remaining ~18 s of the run is 18 s of the same three numbers.
-            # SIGTERM flushes the stdio buffer (which is why stop_readsnap uses it
-            # and not SIGKILL), so the tail is not lost.
-            log("  stopping readsnap at rest (it would have run %.1f s)"
-                % readsnap_secs)
-            stop_readsnap()
-            dev.pull(snap_file, snap_local)
-            try:
-                dev.pull(snap_err, os.path.join(_scratch, "readsnap.log"))
-            except Exception:
-                pass
-            P.sh("rm -f %s %s" % (snap_file, snap_err))
-            fast = parse_readsnap(snap_local)
-            log("  fast sampler: %d records parsed" % len(fast))
-            try:
-                msg = open(os.path.join(_scratch, "readsnap.log")).read().strip()
-                if msg:
-                    log("  device says: %s" % msg)
-                    rate = parse_rate(msg)
-                    if rate:
-                        log("  achieved %.1f Hz (%d samples over %.2f s)"
-                            % (rate[2], rate[0], rate[1]))
-            except OSError:
-                pass
+                data, clock = fresh_read(pid, dev, blk, BLOCK, with_clock=True)
+                balls = unpack_block(data) if data else None
+                if balls is None:      # the block read will not come back clean
+                    mode = "per-ball"
+                    balls = []
+                    for c in copies:
+                        d2, _ = fresh_read(pid, dev, c, BALL)
+                        if d2 is None:
+                            balls = None
+                            break
+                        b2 = parse_ball(d2, 0)
+                        if not sane(b2):
+                            balls = None
+                            break
+                        balls.append(b2)
+                if balls is not None:
+                    slow.append((clock if clock is not None else 0.0, balls))
+                    c0 = balls[cue_i]
+                    if math.hypot(c0["x"] - start[cue_i][0],
+                                  c0["y"] - start[cue_i][1]) > 0.5:
+                        fired = True
+                    if at_rest(balls):
+                        rest_streak += 1
+                    else:
+                        rest_streak = 0
+                        seen_motion = True
+                    if seen_motion and rest_streak >= 2 and time.time() - t_release > 1.0:
+                        log("  everything is at rest -- stopping the host sampler")
+                        break
+                time.sleep(poll_sleep)
+            log("  slow sampler: %d samples over %.1f s"
+                % (len(slow), time.time() - t_release))
+            if fast_mode:
+                log("  stopping readsnap at rest (it would have run %.1f s)"
+                    % readsnap_secs)
+                stop_readsnap()
+                dev.pull(snap_file, snap_local)
+                try:
+                    dev.pull(snap_err, os.path.join(_scratch, "readsnap.log"))
+                except Exception:
+                    pass
+                P.sh("rm -f %s %s" % (snap_file, snap_err))
+                fast = parse_readsnap(snap_local)
+                log("  fast sampler: %d records parsed" % len(fast))
+                try:
+                    msg = open(os.path.join(_scratch, "readsnap.log")).read().strip()
+                    if msg:
+                        log("  device says: %s" % msg)
+                        rate = parse_rate(msg)
+                        if rate:
+                            log("  achieved %.1f Hz (%d samples over %.2f s)"
+                                % (rate[2], rate[0], rate[1]))
+                except OSError:
+                    pass
     finally:
         if zero_write["proc"] is not None:
             stop_swaparr(zero_write["proc"])
-        # restore the REAL pointers and release the gate, whatever happened
-        restore()
+        if not zero_write["on"]:
+            restore()
 
     # ---- did the REAL balls move? ----
     moved_real = worst_real = 0

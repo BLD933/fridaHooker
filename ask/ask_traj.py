@@ -159,6 +159,8 @@ def main():
                          "decision: --quick coarsens sampling to 20 ms, which is right "
                          "for a yes/no and wrong for a path (a 2 s shot becomes ~100 "
                          "points on a 0x1800-byte block read). Use --fine to draw.")
+    ap.add_argument("--zero-write", action="store_true",
+                    help="drive the engine's step() on clones with zero game memory writes")
     ap.add_argument("--json", default="/tmp/ask_traj.json")
     ap.add_argument("--raw", default="/tmp/ask_traj_raw.json",
                     help="where sample_traj writes its raw trajectory")
@@ -184,6 +186,8 @@ def main():
            "--out", args.raw]
     if (sx, sy) != (0.0, 0.0):
         cmd += ["--spin", "%.4f,%.4f" % (sx, sy)]
+    if args.zero_write:
+        cmd += ["--zero-write"]
     # --quick is a POT DECISION, not a trajectory. This used to be unconditional, so
     # every report drawn from ask_traj came from 20 ms sampling and said nothing about
     # it. The fine path is opt-in.

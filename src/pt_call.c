@@ -71,6 +71,10 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
+
+#include <linux/elf.h>
+#include <asm/ptrace.h>
 
 #ifndef NT_PRSTATUS
 #define NT_PRSTATUS 1
@@ -82,13 +86,46 @@
 #define REGS_BYTES 272          /* measured: GETREGSET(NT_PRSTATUS) returns this here */
 #define FPSIMD_BYTES (32 * 16 + 8)   /* user_fpsimd_state: vregs[32] then fpsr, fpcr */
 #define REG_X0 0
+#define REG_X8 8
 #define REG_X30 30
 #define REG_PC 32
+
+#ifndef NT_ARM_HW_BREAK
+#define NT_ARM_HW_BREAK 0x402
+#endif
+
+/* Optional array redirect, applied INSIDE the call.
+ *
+ * The ball loop loads its base with `ldur x8, [x29, #-0x58]` and then indexes it with
+ * `ldr x26, [x8, x27, lsl #3]`. The base is a register, not a global, so a breakpoint on
+ * the load plus an x8 write makes the loop index OUR block while nothing in the game's
+ * memory changes -- no array, no gate byte, no struct. That is the whole point: the
+ * restore-the-array dance is the fragile part of the existing simulator.
+ *
+ * It only makes sense together with a call (the loop only runs inside step), which is why
+ * it lives here rather than as a second trace. --swap-at is the base LOAD; the fetch is
+ * the instruction after it. */
 
 static const char *g_func_name = NULL;
 static const char *g_at = "startup";
 static char g_why[220] = "did not finish";
 static int g_rc = 99;
+
+/* Array-redirect state, off unless --swap-at is given. Zero means "no redirect", which
+ * is also the safe default: an unarmed swap must not silently write x8. */
+static uint64_t g_swap_at = 0, g_swap_at2 = 0, g_swap_at3 = 0, g_swap_blk = 0;
+static long g_swaps = 0;
+
+/* Peek: report x8 at an address and change NOTHING.
+ *
+ * This is how the real ball-pointer array is discovered without a gesture. The base the
+ * loop indexes is built by the engine into a STACK struct on every step, then loaded into
+ * x8 -- so it is readable from a call we make ourselves, no shot required. Before this,
+ * learning the array meant trapping the fetch during a real break (and the game rewrites
+ * the rack when that break lands). A peek reads the same register and leaves the table
+ * alone. */
+static uint64_t g_peek_at = 0;
+static long g_peeks = 0;
 
 /* The caller passes the SYMBOL NAME it resolved (--func-name fork). Comparing the name
  * is exact and costs nothing; resolving an address back to a symbol inside the target
@@ -154,6 +191,44 @@ static double now_s(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
+/* Program the execute breakpoints through the KERNEL (NT_ARM_HW_BREAK).
+ *
+ * Nothing here writes MDSCR_EL1/DBGBCR/DBGBVR: `msr mdscr_el1, 1` panicked this phone on
+ * 2026-10-03 and stays forbidden. The kernel owns those registers; this asks it to load
+ * them, which is the same path perf_event uses and is device-verified (pt_swaparr).
+ *
+ * ONE regset, one SETREGSET, up to two slots. Arming them separately would mean two
+ * arm/disarm cycles on a thread that is running; the array of slot structs is the unit
+ * the kernel takes. */
+static int hwbreak_arm(pid_t pid, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3)
+{
+    struct user_hwdebug_state hs;
+    memset(&hs, 0, sizeof(hs));
+    int n = 0;
+    uint64_t want[4] = { a0, a1, a2, a3 };
+    for (int i = 0; i < 4; i++) {
+        if (!want[i]) continue;
+        hs.dbg_regs[n].addr = want[i];
+        /* 0x1e5: len 4 bytes (0xf<<5), privilege EL0 (2<<1), execute (0<<3), enable (1) */
+        hs.dbg_regs[n].ctrl = (0xf << 5) | (2 << 1) | 1;
+        n++;
+    }
+    if (!n) return 0;
+    struct iovec iov;
+    iov.iov_base = &hs;
+    iov.iov_len = offsetof(struct user_hwdebug_state, dbg_regs) + n * sizeof(hs.dbg_regs[0]);
+    return ptrace(PTRACE_SETREGSET, pid, (void *)(long)NT_ARM_HW_BREAK, &iov) == -1 ? -1 : 0;
+}
+static void hwbreak_clear(pid_t pid)
+{
+    struct user_hwdebug_state hs;
+    memset(&hs, 0, sizeof(hs));
+    struct iovec iov;
+    iov.iov_base = &hs;
+    iov.iov_len = offsetof(struct user_hwdebug_state, dbg_regs) + 4 * sizeof(hs.dbg_regs[0]);
+    ptrace(PTRACE_SETREGSET, pid, (void *)(long)NT_ARM_HW_BREAK, &iov);
+}
+
 /* Poll for the gadget instead of waiting for an event.
  *
  * WHY NOT PTRACE_CONT + waitpid. A running thread that executes no syscalls generates no
@@ -183,9 +258,21 @@ static int poll_for_gadget(pid_t pid, uint64_t gadget, uint64_t *out,
     if (ptrace(PTRACE_CONT, pid, NULL, NULL) == -1) return -2;
 
     for (;;) {
-        nanosleep(&tick, NULL);
-        if (ptrace(PTRACE_INTERRUPT, pid, NULL, NULL) == -1) return -2;
-        if (waitpid(pid, &status, 0) < 0) return -2;
+        /* Spin briefly for immediate breakpoint traps before falling back to sleep/interrupt */
+        pid_t w = 0;
+        for (int spin = 0; spin < 100; spin++) {
+            w = waitpid(pid, &status, WNOHANG);
+            if (w != 0) break;
+        }
+        if (w == 0) {
+            nanosleep(&tick, NULL);
+            w = waitpid(pid, &status, WNOHANG);
+            if (w == 0) {
+                if (ptrace(PTRACE_INTERRUPT, pid, NULL, NULL) == -1) return -2;
+                w = waitpid(pid, &status, 0);
+            }
+        }
+        if (w < 0) return -2;
         if (WIFEXITED(status) || WIFSIGNALED(status)) return -3;
 
         int fwd_sig = 0;
@@ -196,7 +283,7 @@ static int poll_for_gadget(pid_t pid, uint64_t gadget, uint64_t *out,
              * runs. Measured on the live game, on the main thread: swallowing turned an
              * ordinary fault into a once-per-second SIGSEGV storm. Group-stops are the
              * exception (re-delivering those wedges the tracee), and SIGTRAP here is our own
-             * INTERRUPT, which must not be re-delivered or it loops.
+             * INTERRUPT or our own breakpoint, which must not be re-delivered or it loops.
              *
              * The signal is CARRIED to the single CONT below rather than resumed here: a
              * resume here left the thread running, and the tail's CONT then returned -1
@@ -210,6 +297,32 @@ static int poll_for_gadget(pid_t pid, uint64_t gadget, uint64_t *out,
         if (pt_get(pid, out) != 0) return -2;
         n++;
         if (out[REG_PC] == gadget) { *steps_used = n; return 0; }
+
+        /* THE REDIRECT. Resuming at swap_at+4 skips exactly the one instruction that would
+         * clobber x8 (`ldur x8, [x29, #-0x58]`), so the engine's own indexed load runs with
+         * OUR base. Every other instruction of the step still executes: this changes which
+         * ARRAY the loop indexes, nothing else. */
+        if (g_swap_at && out[REG_PC] == g_swap_at) {
+            out[REG_X8] = g_swap_blk;
+            out[REG_PC] = g_swap_at + 4;
+            if (pt_set(pid, out) == 0) g_swaps++;
+        } else if (g_swap_at2 && out[REG_PC] == g_swap_at2) {
+            out[REG_X8] = g_swap_blk;
+            out[REG_PC] = g_swap_at2 + 4;
+            if (pt_set(pid, out) == 0) g_swaps++;
+        } else if (g_swap_at3 && out[REG_PC] == g_swap_at3) {
+            out[REG_X8] = g_swap_blk;
+            out[REG_PC] = g_swap_at3 + 4;
+            if (pt_set(pid, out) == 0) g_swaps++;
+        } else if (g_peek_at && out[REG_PC] == g_peek_at && out[REG_X8] >= 0x7000000000ULL) {
+            /* The base load has already run (this address is the FETCH), so x8 is the array
+             * the loop is about to index. Print it and resume untouched -- no write, no
+             * signal, nothing changed. The sanity floor is a heap-pointer check: a value
+             * below it is not an array and reporting it would invent one. */
+            printf("  PEEK  array=%#" PRIx64 "\n", out[REG_X8]);
+            g_peeks++;
+        }
+
         if (n > max_polls || now_s() - t0 > timeout) { *steps_used = n; return -1; }
         if (ptrace(PTRACE_CONT, pid, NULL, (void *)(long)fwd_sig) == -1) return -2;
     }
@@ -228,6 +341,9 @@ int main(int argc, char **argv)
     size_t fp_len = 0;
     double fp_args[2] = {0, 0};
     const char *args_text = NULL;
+    int n_ticks = 1;
+    uint64_t shot_blk = 0, clones_blk = 0;
+    const char *snap_out = NULL;
     int i, status = 0, have_fp = 0, rc;
     double t0;
 
@@ -239,7 +355,8 @@ int main(int argc, char **argv)
     if (argc < 4) {
         fprintf(stderr,
             "usage: %s <pid> --gadget <hex> --func <hex> [--args a,b,...] [--fp] [--no-fp]\n"
-            "          [--reach-steps N] [--timeout SECS] [--dry-run]\n", argv[0]);
+            "          [--reach-steps N] [--timeout SECS] [--dry-run]\n"
+            "          [--swap-at <ld_hex> --swap-blk <block_hex>] [--peek-at <fetch_hex>]\n", argv[0]);
         return 2;
     }
     pid = (pid_t)atoi(argv[1]);
@@ -247,6 +364,15 @@ int main(int argc, char **argv)
         if (!strcmp(argv[i], "--gadget") && i + 1 < argc)      gadget = parse_int(argv[++i]);
         else if (!strcmp(argv[i], "--func") && i + 1 < argc)   func = parse_int(argv[++i]);
         else if (!strcmp(argv[i], "--func-name") && i + 1 < argc) g_func_name = argv[++i];
+        else if (!strcmp(argv[i], "--swap-at") && i + 1 < argc)  g_swap_at = parse_int(argv[++i]);
+        else if (!strcmp(argv[i], "--swap-at2") && i + 1 < argc) g_swap_at2 = parse_int(argv[++i]);
+        else if (!strcmp(argv[i], "--swap-at3") && i + 1 < argc) g_swap_at3 = parse_int(argv[++i]);
+        else if (!strcmp(argv[i], "--swap-blk") && i + 1 < argc) g_swap_blk = parse_int(argv[++i]);
+        else if (!strcmp(argv[i], "--peek-at") && i + 1 < argc)  g_peek_at = parse_int(argv[++i]);
+        else if (!strcmp(argv[i], "--ticks") && i + 1 < argc)    n_ticks = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--shot-blk") && i + 1 < argc) shot_blk = parse_int(argv[++i]);
+        else if (!strcmp(argv[i], "--clones-blk") && i + 1 < argc) clones_blk = parse_int(argv[++i]);
+        else if (!strcmp(argv[i], "--snap-out") && i + 1 < argc) snap_out = argv[++i];
         else if (!strcmp(argv[i], "--reach-steps") && i + 1 < argc)
             reach_steps = strtoul(argv[++i], NULL, 0);
         else if (!strcmp(argv[i], "--timeout") && i + 1 < argc) timeout = atof(argv[++i]);
@@ -379,6 +505,47 @@ int main(int argc, char **argv)
 
     /* ---- the call -------------------------------------------------------------------- */
     g_at = "arming";
+
+    /* ARM THE REDIRECT BEFORE THE CALL STARTS, and refuse rather than run unredirected.
+     * A swap that silently did not arm would make the engine step the REAL array -- the
+     * exact failure the mechanism exists to avoid -- and the run would still report a
+     * trajectory. So a requested-but-not-armed breakpoint is an error, not a warning.
+     * A block address of 0 is refused too: x8 = 0 would fault the fetch. */
+    if (g_swap_at && g_peek_at) {
+        printf("REFUSED: --swap-at and --peek-at write and observe the SAME base register; "
+               "running both makes the peek report the block it just installed.\n");
+        g_rc = 2;
+        ptrace(PTRACE_DETACH, pid, NULL, NULL);
+        return 2;
+    }
+    if (g_swap_at || g_peek_at) {
+        if (g_swap_at && g_swap_blk < 0x1000) {
+            printf("REFUSED: --swap-at was given but --swap-blk is %#" PRIx64
+                   " (a null base faults the indexed load)\n", g_swap_blk);
+            g_rc = 2;
+            ptrace(PTRACE_DETACH, pid, NULL, NULL);
+            return 2;
+        }
+        if (hwbreak_arm(pid, g_swap_at ? g_swap_at : 0,
+                        g_swap_at2 ? g_swap_at2 : (g_peek_at ? g_peek_at : 0),
+                        g_swap_at3 ? g_swap_at3 : 0, 0) != 0) {
+            printf("REFUSED: could not arm breakpoints: %s. Running the "
+                   "call anyway would step the REAL array.\n", strerror(errno));
+            g_rc = 1;
+            ptrace(PTRACE_DETACH, pid, NULL, NULL);
+            return 1;
+        }
+        if (g_swap_at) {
+            printf("  redirect armed at %#" PRIx64 " -> block %#" PRIx64 "\n",
+                   g_swap_at, g_swap_blk);
+            if (g_swap_at2)
+                printf("  redirect 2 armed at %#" PRIx64 "\n", g_swap_at2);
+            if (g_swap_at3)
+                printf("  redirect 3 armed at %#" PRIx64 "\n", g_swap_at3);
+        } else
+            printf("  peek armed at %#" PRIx64 " (reads x8, writes nothing)\n", g_peek_at);
+    }
+
     memcpy(setbuf, saved, sizeof setbuf);
     for (i = 0; i < nargs && i < 8; i++) setbuf[REG_X0 + i] = args[i];
     setbuf[REG_X30] = gadget;
@@ -433,6 +600,7 @@ int main(int argc, char **argv)
                ok ? "SETREGSET verified by read-back" : "WRITE PATH IS BROKEN");
         /* Put the originals back before reporting, so a failed dry-run leaves no trace. */
         pt_set(pid, saved);
+        if (g_swap_at || g_peek_at) hwbreak_clear(pid);
         g_at = "DETACH";
         ptrace(PTRACE_DETACH, pid, NULL, NULL);
         printf("RESULT: %s\n", ok ? "DRY-RUN OK" : "DRY-RUN FAILED");
@@ -451,7 +619,69 @@ int main(int argc, char **argv)
      * the stop lands with pc exactly at the gadget -- there is no window to miss. */
     {
         uint64_t steps = 0;
-        rc = poll_for_gadget(pid, gadget, regs, reach_steps, timeout, &steps);
+        int mem_fd = -1;
+        FILE *snap_fp = NULL;
+        if (snap_out) {
+            char mpath[64];
+            snprintf(mpath, sizeof mpath, "/proc/%d/mem", (int)pid);
+            mem_fd = open(mpath, O_RDWR);
+            snap_fp = fopen(snap_out, "wb");
+        }
+
+        uint8_t arm_byte = 1;
+        double dt_val = 0.05;
+
+        for (int t = 0; t < n_ticks; t++) {
+            if (t > 0) {
+                if (mem_fd >= 0 && shot_blk) {
+                    pwrite(mem_fd, &arm_byte, 1, shot_blk);
+                    pwrite(mem_fd, &dt_val, 8, shot_blk + 8);
+                }
+                setbuf[REG_PC] = func;
+                setbuf[REG_X30] = gadget;
+                for (i = 0; i < nargs && i < 8; i++) setbuf[REG_X0 + i] = args[i];
+                if (pt_set(pid, setbuf) != 0) { rc = -2; break; }
+            }
+
+            rc = poll_for_gadget(pid, gadget, regs, reach_steps, timeout, &steps);
+            if (rc < 0) break;
+
+            if (snap_fp && mem_fd >= 0 && clones_blk) {
+                uint64_t now_u = (uint64_t)(now_s() * 1e6);
+                uint32_t len = 0x1800;
+                uint8_t cbuf[0x1800];
+                if (pread(mem_fd, cbuf, len, clones_blk) == (ssize_t)len) {
+                    fwrite(&now_u, 1, sizeof now_u, snap_fp);
+                    fwrite(&len, 1, sizeof len, snap_fp);
+                    fwrite(cbuf, 1, len, snap_fp);
+
+                    /* Early exit when all balls have reached rest (state 4 = pocketed chute, skip) */
+                    if (t >= 4) {
+                        int at_rest = 1;
+                        for (int bi = 0; bi < 16; bi++) {
+                            int state = 0;
+                            memcpy(&state, cbuf + bi * 0x180 + 0xa4, 4);
+                            if (state == 4) continue;
+                            double vx = 0, vy = 0;
+                            memcpy(&vx, cbuf + bi * 0x180 + 0x30, 8);
+                            memcpy(&vy, cbuf + bi * 0x180 + 0x38, 8);
+                            if (vx > 0.5 || vx < -0.5 || vy > 0.5 || vy < -0.5) {
+                                at_rest = 0;
+                                break;
+                            }
+                        }
+                        if (at_rest) {
+                            n_ticks = t + 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (snap_fp) { fclose(snap_fp); }
+        if (mem_fd >= 0) { close(mem_fd); }
+
         if (rc == -3) {
             printf("  RESULT: the target EXITED during the call\n");
             g_rc = 0;
@@ -468,12 +698,17 @@ int main(int argc, char **argv)
             /* Always unwind registers and detach on timeout/error so the tracee is not corrupted */
             pt_set(pid, saved);
             if (have_fp && !no_fp) fp_set(pid, fp_before, fp_len);
+            if (g_swap_at || g_peek_at) hwbreak_clear(pid);
             ptrace(PTRACE_DETACH, pid, NULL, NULL);
             g_rc = (rc == -1) ? 0 : 1;
             return (rc == -1) ? 5 : 1;
         }
-        printf("  LANDED at the gadget after %" PRIu64 " polls (%.2fs)\n",
-               steps, now_s() - t0);
+        printf("  LANDED at the gadget after %" PRIu64 " polls (%.2fs, %d ticks)\n",
+               steps, now_s() - t0, n_ticks);
+        if (g_swap_at)
+            printf("  redirect: %ld swap(s)%s\n", g_swaps,
+                   g_swaps ? "" : " -- ZERO. The base load did not run, so the engine "
+                                  "never indexed the block.");
     }
 
     /* x0 is the integer result. The function has returned, so this is its return value. */
@@ -502,6 +737,7 @@ int main(int argc, char **argv)
         else
             printf("  fp: restored\n");
     }
+    if (g_swap_at || g_peek_at) hwbreak_clear(pid);
     g_at = "DETACH";
     if (ptrace(PTRACE_DETACH, pid, NULL, NULL) == -1) {
         printf("  stage=detach FAILED: %s\n", strerror(errno));

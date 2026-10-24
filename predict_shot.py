@@ -417,6 +417,7 @@ def renderer_tids(pid):
 _TID_CACHE = {}
 _TID_CACHE_FILE = "/tmp/physics_tid_cache.json"
 _ARRAY_CACHE_FILE = "/tmp/ball_array_cache.json"
+_ENGINE_CACHE_FILE = "/tmp/engine_ptr_cache.json"
 
 
 def cached_array(pid, step):
@@ -437,6 +438,28 @@ def cache_array(pid, step, array):
     d["%d:%x" % (pid, step)] = "%x" % array
     try:
         with open(_ARRAY_CACHE_FILE, "w") as f:
+            json.dump(d, f)
+    except OSError:
+        pass
+
+
+def cached_engine(pid, step):
+    try:
+        d = json.load(open(_ENGINE_CACHE_FILE))
+    except (OSError, ValueError):
+        return None
+    v = d.get("%d:%x" % (pid, step))
+    return int(v, 16) if v else None
+
+
+def cache_engine(pid, step, eng):
+    try:
+        d = json.load(open(_ENGINE_CACHE_FILE))
+    except (OSError, ValueError):
+        d = {}
+    d["%d:%x" % (pid, step)] = "%x" % eng
+    try:
+        with open(_ENGINE_CACHE_FILE, "w") as f:
             json.dump(d, f)
     except OSError:
         pass
