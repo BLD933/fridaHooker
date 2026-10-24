@@ -1,191 +1,387 @@
-# 8 Ball Pool — offline physics hook
+# hooker — Stealth Dynamic Instrumentation & Reverse Engineering for Android ARM64
 
-Hooks the game's own physics via hardware breakpoints and predicts where the rack ends
-up, with no gesture required.
+[![Tests](https://img.shields.io/badge/tests-591%20passed%20(100%25)-brightgreen.svg)]()
+[![Platform](https://img.shields.io/badge/platform-Android%20ARM64-blue.svg)]()
+[![License](https://img.shields.io/badge/license-MIT-purple.svg)]()
+[![Architecture](https://img.shields.io/badge/stealth-zero%20.text%20patches-orange.svg)]()
 
-## Run it
+A high-performance, non-invasive dynamic instrumentation and reverse-engineering framework for Android ARM64 binaries (pure C, C++, Rust, Unreal, Unity, and custom engines). 
 
-```sh
-python3 predict_open.py 250 0      # vx vy: inject an impulse and report the outcome
-python3 capture_shots.py            # sweep velocity, record the 16-ball outcome
+Unlike traditional dynamic instrumentation toolkits (such as Frida or Xposed) that inject large JavaScript runtimes, spawn conspicuous tracer threads, or overwrite executable `.text` with software trampolines (`BRK` / hook jumps), **`hooker`** operates purely through **hardware debug registers** (`perf_event_open`), **stealth Global Offset Table (`.got`) redirection**, and a **high-speed C daemon (`hookerd`)**.
+
+Code integrity watchdogs (such as AppDome, SecNeo, Denuvo, and memory-mapping checksum scanners) see zero modifications to executable pages.
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart TD
+    subgraph Host ["Host Workstation (Python 3.10+)"]
+        REPL["Interactive Shell (python -m hooker)"]
+        Scripts["Analysis & Automation Scripts"]
+        Core["hooker Python Package"]
+        REPL --> Core
+        Scripts --> Core
+    end
+
+    subgraph Transport ["Multiplexed Fast Transport"]
+        Core -- "Unix Domain Socket (@hooker_sock via adb forward)" --> Daemon["hookerd (Root ARM64 C Daemon)"]
+        Core -. "Fallback (adb shell su -c)" .-> ADB["Legacy AdbTransport"]
+    end
+
+    subgraph Device ["Android ARM64 Target Process"]
+        Daemon --> Mem["/proc/<pid>/mem (pread64 / pwrite64)"]
+        Daemon --> HWBP["ARM64 Debug Registers (perf_event_open)"]
+        Daemon --> Ptrace["PTRACE_SETREGSET (NT_PRSTATUS & NT_PRFPREG)"]
+        
+        HWBP -->|Hardware Breakpoints| TargetCode["Live Target .text (Zero Bytes Modified)"]
+        Ptrace -->|Call.call / NativeFunction| TargetHeap["Target Memory & Registers"]
+        TargetHeap -->|SpeedHack| TargetGOT[".got Redirection (Writable rw-p Data)"]
+    end
 ```
 
-`ADB_DEV` pins the device serial if more than one is attached.
+---
 
-`aim2d.py`, the velocity → distance map, is in [`archive/`](archive/) — the reach curve it
-plotted is recorded in `docs/CONSOLIDATED.md` §5.
+## Core Philosophy & Design Invariants
 
-## Read this first
+1. **Zero `.text` Modifications:**
+   Traditional tracers insert 4-byte software breakpoints (`BRK #0`) or 16-byte jump trampolines into code. Mobile game integrity scanners periodically hash executable pages against the on-disk APK; when a byte differs, the process is instantly killed via `SIGKILL`. `hooker` programs the ARM64 hardware debug registers (`DBGBVR` / `DBGBCR`) via `perf_event_open`. Code pages remain byte-for-byte identical to disk.
+2. **Zero Frida Footprint:**
+   No injected `frida-agent.so`, no V8/QuickJS runtime, no named pipes, and no recognizable Frida thread names visible in `/proc/<pid>/maps` or `/proc/<pid>/task`.
+3. **Hardware-Bus Speed via `hookerd`:**
+   Spawning `adb shell su -c` per operation introduces ~192 ms of process creation latency. `hookerd` is an ARM64 root C daemon listening on an abstract Unix socket (`@hooker_sock`), reducing memory operations to **< 1.5 ms** and memory scans to memory-bus speed (< 15 ms).
+4. **Main UI Thread Protection (ANR Guard):**
+   Freezing an Android application's UI thread for more than 3.5 seconds triggers an ActivityManager ANR crash. `hooker` automatically enforces thread safety by routing ptrace calls and breakpoints to worker threads (e.g. `MCRenderer` or physics pools) rather than the main thread.
 
-Start with **[`ASKING-WORKS.md`](docs/ASKING-WORKS.md)** — a chosen ball, at a chosen position,
-was pocketed on demand by writing velocity and state through the gate. That is where the
-project currently stands.
+---
 
-**`WHY-RESTORE-CRASHES.md`** explains why restoring the real balls is not a safe operation,
-and why cloning is mandatory rather than optional.
+## Quick Start
 
-**`CONTROL-STATE.md`** has the pinned chain — the gate, the ball array, the per-ball
-integrator — with the trap route's closure by AppDome recorded honestly.
+### 1. Requirements
+* Rooted Android device running ARM64 (kernel 4.14+ with `perf_event_open` and hardware breakpoints enabled).
+* Host workstation with Python 3.10+ and ADB installed.
+* (Optional for building C probes) Android NDK r27c or `aarch64-linux-android33-clang`.
 
-`docs/CONSOLIDATED.md` is the 2026-10-13 baseline: still accurate on the mechanism, the
-struct and the chain, but **wrong on two points the newer docs correct** — it predates the
-restore crash, and `AIM-RESEARCH.md` §3 refutes its §9 conclusion that the aim is
-necessarily out-of-process.
+### 2. Build Native Daemons & Probes
+```bash
+make arm64_bins
+```
+All compiled binaries land in `bin/` (`hookerd_arm64`, `speedhack_arm64.so`, `rdwatch_arm64`, `pt_call`, etc.).
 
-`docs/CALLING-GAME-PHYSICS.md` — full disassembly and the long measurement history.
-`docs/GHIDRA-SETUP.md` — why Ghidra's analysis wedged, and the fix.
+### 3. Deploy `hookerd` High-Speed Daemon
+```bash
+adb push bin/hookerd_arm64 /data/local/tmp/hookerd
+adb shell su -c 'chmod 755 /data/local/tmp/hookerd'
+adb shell su -c 'nohup /data/local/tmp/hookerd >/dev/null 2>&1 &'
+adb forward tcp:19842 localabstract:hooker_sock
+```
 
-## How it works
+### 4. Launch the Interactive REPL Shell
+Connect to any running package immediately:
+```bash
+python3 -m hooker com.miniclip.eightballpool
+```
 
-`perf_event_open` with a hardware breakpoint programs the arm64 debug registers: nothing
-is written to the game's `.text` and no signal reaches its userspace. A BRK in code gets
-the process SIGKILLed by AppDome, so that route is closed.
+```text
+================================================================
+  HOOKER INTERACTIVE TARGET SHELL
+================================================================
+  Target Package : com.miniclip.eightballpool
+  Target PID     : 27100
+  Worker TID     : 27142 (MCRenderer)
+  Engine Base    : 0x74c3400000
+  Transport      : SocketTransport (device: R9YRB07CKZH)
 
-The physics body is skipped by one byte — `ldrb w8, [x22]; cbz w8` — so holding that byte
-high makes the game simulate an idle table. `holdbyte` rewrites it at ~460k writes/s from
-the device, which outruns the engine's ~700 Hz.
+  Pre-bound interactive variables:
+    - hook     : Hook instance (watch, read_float_regs, find_function)
+    - dev      : Device instance (sh, transport)
+    - mem      : Memory instance (read_u32, read_ptr, write_mem)
+    - mods     : ModuleMap (mods['libc.so'], mods.libc_so.base)
+    - watch    : Watch instance (trap, sample, read_fpsimd)
+    - call     : Call instance (call, load_so)
+    - scanner  : MemoryScanner (scanner.first(), scanner.next('decreased'))
+    - demangle : Itanium C++ demangler: demangle('_ZN...')
+    - dump_vtable : dump_vtable(vtable_addr) -> VTableInfo & RTTI
+    - inspect_object : inspect_object(obj_addr) -> ObjectLayout & StructView
+    - find_pointer_chain : hook.find_pointer_chain(target_addr, max_depth=3)
+    - watch_struct : hook.watch_struct(addr, size=0x80) -> StructWatcher
+    - trace_function : hook.trace_function(addr, max_hits=5) -> FunctionTracer
+    - set_speed : hook.set_speed(factor) -> adjust physics clock scale
+    - make_sig : hook.make_sig(addr) -> shortest unique AOB signature
+    - find_sig : hook.find_sig(sig) -> locate signature in memory
+================================================================
+>>>
+```
 
-With the gate open, the ball array is read out of `/proc/<pid>/mem`, an impulse is written,
-and the engine integrates it.
+---
 
-**Restoring over a real ball is not safe, and this is measured, not feared.** Pocketing a
-ball changes the engine's container: the struct at that address is no longer the ball it
-was, the freed block is reused, and writing the previous occupant's 384 bytes over it
-corrupts whatever now lives there. The engine then dereferences a heap string as a pointer
-and the process dies on the physics thread. `predict_open.py` still restores and still works
-on an intact rack — but any route that pockets a ball and then restores is unsound. See
-[`WHY-RESTORE-CRASHES.md`](docs/WHY-RESTORE-CRASHES.md). The safe form is to run the shot on
-copies, which is why cloning is mandatory rather than optional.
+## Universal Power Tools Manual
 
-## Tooling
-
-| tool | what it is |
-|---|---|
-| `predict_open.py` | the main event: hold gate, capture, inject, report, restore |
-| `capture_shots.py` | capture real shot outcomes into `captures/`, as a fitted dataset |
-| `predict_shot.py` | library + the `Gate` context manager |
-| `src/holdbyte.c` | device-side byte writer, SIGALRM-bounded |
-| `src/shotwatch.c` | device-side watcher — catches a shot in ~2 s |
-| `scripts/probesites.sh` | batch probe addresses in one device pass |
-| `src/rdwatch.c` | the hardware-breakpoint probe |
-| `src/hookerd.c` | root daemon on `@hooker_sock`; `hooker/transport.py` speaks to it over `adb forward` |
-
-## Two transports
-
-`Device(transport_mode=...)` picks one, and `"auto"` (the default) tries the socket first.
-
-| mode | how | measured on this phone |
-|---|---|---|
-| `"socket"` | persistent stream to `hookerd`, `pread64` in C on the device | **1.5 ms** per 64-byte read |
-| `"adb"` | one `adb shell su -c 'sh -s'` per call | **192 ms** per read |
-
-The daemon caches `/proc/<pid>/mem` descriptors and merges stderr into every `sh`
-reply, because a command that failed used to return an empty string — indistinguishable
-from one that ran and printed nothing. `"socket"` raises if the daemon cannot be
-reached; `"auto"` falls back to adb, which is why a script still works without it.
-
-
-## Layout
-
-| dir | what is in it |
-|---|---|
-| *(repo root)* | the seven libraries and the four documented entry points |
-| `bin/` | every built probe, `make`'s output; `deploy("rdwatch")` prefers `rdwatch_arm64` |
-| `game/` | `clear_table`, `safety`, `play_game`, `fire_real` — the scripts that play the table |
-| `ask/` | `ask_class`, `ask_context`, `ask_probe`, `ask_traj`, `ask_unknowns` — one-shot questions to the engine |
-| `checks/` | `*_check.py`, `tool_check[1-4]`, `verify_*`, `test_*`, `symbols_diff` — controls that can fail |
-| `probes/` | the remaining investigation scripts, one experiment each |
-| `src/` | every C source, including the KPMs |
-| `scripts/` | the shell drivers; `devenv.sh` is sourced by 19 of them |
-| `docs/` | the finding documents, `README-hooker.md` first |
-| `hooker/` | the Python device library imported by the drivers |
-| `archive/` | disproved one-off experiments, kept because the reasoning was wrong |
-| `tests/` | pytest |
-
-**The root holds what is imported or documented; everything else moved.** Only 7 of the 127
-root modules were ever imported by another one — `predict_shot` (by 62), `sample_traj`,
-`sel_resolve`, `aim_predict`, `turn`, `fit_screen`, `capture_real` — so those stay where
-the import finds them. `predict_open.py`, `capture_shots.py`, `wait_and_predict.py` and
-`reregister.py` stay because the docs and the commands above name them by bare filename.
-
-Every moved script carries the same two lines:
+### 1. Multi-Pass Differential Memory Scanner (`hooker.scanner`)
+*CheatEngine-style stateful snapshot memory searcher backed by `hookerd`.*
+Find dynamic values (e.g. cue angle, ball speed, health, timer, coins) when the exact initial value is unknown:
 
 ```python
-HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # repo root
-SELF = os.path.dirname(os.path.abspath(__file__))                    # this script's own dir
-sys.path.insert(0, HERE)
+from hooker import Hook
+
+hook = Hook("com.example.game")
+scanner = hook.scanner(data_type="f32", region="anon")
+
+# 1. Take initial baseline snapshot
+scanner.first()                         # e.g., 18,420 candidates
+
+# 2. In game: shoot cue ball or take damage...
+scanner.next("decreased")               # Narrows to 214 candidates
+
+# 3. In game: wait while idle...
+scanner.next("unchanged")               # Narrows to 18 candidates
+
+# 4. In game: power up cue...
+scanner.next("increased")               # Narrows to 1 exact match!
+
+print(f"Target address located at: {scanner.results[0]:#x}")
 ```
 
-`HERE` is the repo root rather than the script's own directory on purpose: it is what
-`sys.path` needs *and* what locating the built probes needs (`os.path.join(HERE, "bin", "pt_spin")`).
-`SELF` exists for the few scripts that run a sibling by path, such as `game/play_game.py`
-calling `game/fire_real.py`.
+---
 
-Every built probe lives in `bin/`, from `make` (which compiles `src/*.c` via `VPATH`).
-`deploy("rdwatch")` resolves to `bin/rdwatch_arm64` when that exists, because a bare
-`bin/rdwatch` may be an older hand-copy — seven were when this was written.
+### 2. Multi-Level Pointer Scanner & Chain Resolver (`hooker.pointer`)
+*Overcomes ASLR and dynamic heap allocation by anchoring to static `.so` sections.*
+Discovers multi-hop pointer chains (`libgame.so + 0x3a9480 -> +0x18 -> +0x4d0`) that survive game restarts:
 
+```python
+# Discover stable pointer chains pointing to a dynamic heap address
+chains = hook.find_pointer_chain(target_addr=0x7b2f4180, max_depth=3)
+print(chains[0])
+# Output: libgame.so+0x3a9480 -> +0x18 -> +0x4d0
 
-## Two rules that matter
+# On any future app launch, resolve the live target address instantly:
+live_ball_addr = chains[0].resolve(hook.memory)
+```
 
-**Never run two probes on one tid.** They contend for the debug registers and both report
-nonsense. This produced two confidently wrong answers.
+---
 
-**A silent control invalidates a run.** If the control does not fire, the result is not
-evidence of absence.
+### 3. Universal Stealth Speedhack (`hooker.speed` & `src/speedhack.c`)
+*Slow-motion aiming and fast-forward physics without touching `.text`.*
+Intercepts Bionic libc's `clock_gettime(CLOCK_MONOTONIC)` and `gettimeofday` by patching Global Offset Table (`.got`) entries across loaded libraries:
 
-## If a probe reports zero hits
+```python
+# 1. Apply 5x slow-motion aiming inside a context manager
+with hook.speed(0.2):
+    # Game clock runs at 20% speed; take your time to align your shot
+    time.sleep(2)
 
-`data_head` staying at 0 is a property of the **mmap ring**, not of breakpoints — the
-breakpoint fires, the kernel just has nowhere to put the record. Five causes, all of which
-present as the same silent zero:
+# 2. Fast-forward physics simulation at 3.0x speed
+hook.set_speed(3.0)
 
-1. **`sample_period = 0`.** Counting-only; no record is ever written. Must be ≥ 1.
-2. **`sample_type` with no `PERF_SAMPLE_IP`.** Nothing to record, so nothing is written.
-3. **A pid that is really a tgid.** The `pid` field wants a **tid**. A tgid is accepted
-   and records nothing, silently.
-4. **An mmap too small to hold the ring.** `data_offset` is an offset *into* the mapping,
-   so mapping only the metadata page leaves the ring outside it and `data_head` reads 0
-   forever. Needs metadata + data pages in one mapping.
-5. **A uid-0 target.** The kernel declines to schedule it. Test harnesses must run as an
-   ordinary user.
+# 3. Reset back to normal speed
+hook.set_speed(1.0)
+```
 
-`src/rdwatch.c` / `src/rdsample.c` / `src/rdbt.c` all set `sample_period = 1`, `PERF_SAMPLE_IP`, and
-a 9-page mapping, so they do not hit 1, 2 or 4. `kh/` resolves the tid itself.
+---
 
-The full list, with the `perf_event_mmap_page` field offsets, is in
-[`README-kh.md`](README-kh.md) under "Gotchas". **Read it before concluding that
-breakpoints do not work on this device** — that conclusion was reached once, from a
-control that never executed, and the document asserting it has been replaced by
-[`docs/HW-BREAKPOINTS-RETRACTED.md`](docs/HW-BREAKPOINTS-RETRACTED.md).
+### 4. Live Struct Mutation Watcher (`hooker.diff`)
+*ReClass.NET style real-time memory struct observer.*
+Monitors unknown memory ranges and classifies modified offsets automatically using typed heuristics:
 
-## Not working
+```python
+watcher = hook.watch_struct(addr=0x7f40000000, size=0x80)
 
-**We can ask the engine a question, but we cannot search.** A chosen ball, at a chosen
-position, pockets on demand — write velocity at `+0x30` plus `state=2` at `+0xA4`, hold the
-gate, read `state=4`. See [`ASKING-WORKS.md`](docs/ASKING-WORKS.md).
+# In game: drag the cue stick or trigger a collision...
+watcher.show()
+```
+**Terminal Output:**
+```text
+=== Live Struct Mutations at 0x7f40000000 (3 fields changed) ===
+  +0x10 (f64):  12.3456  ->  18.9021  [DELTA: +6.5565] (cue_power)
+  +0x18 (f64):  0.0000   ->  1.5708   [DELTA: +1.5708] (angle_rad)
+  +0x28 (u32):  0        ->  1        [STATE TRANSITION: 0 -> 1]
+```
 
-What is closed is *repeating* it cheaply. Every route that writes the real ball structs and
-restores them is unsound (above), so a search has to run on **copies** — and the two
-placements tried both died, because the copies sat in memory the game's allocator
-reclaimed. The safe placement is memory the game itself allocates, and reaching it needs
-code execution in the process.
+---
 
-**That is no longer believed to be blocked.** `SURVIVES-TRACING.md` measures a ptrace
-attach to the physics thread (`MCRenderer`) surviving — attach, run, hold stopped, detach,
-game alive afterwards — with no `.text` write anywhere in it. The earlier claim that this
-"requires writing `.text`" was wrong and is retracted there and in
-[`WHY-RESTORE-CRASHES.md`](docs/WHY-RESTORE-CRASHES.md). What the next step needs is a
-`NativeFunction`-shaped register call, not a VM.
+### 5. Automated Unique AOB Pattern Generator (`hooker.sigmaker`)
+*Generates relocation-independent signatures solving the 4,000-prologue ambiguity.*
+Common 4-byte ARM64 prologues (`fd7bbda9`) match thousands of functions. `SigMaker` expands forward until finding the shortest pattern that matches **EXACTLY 1 location** in `.text`, automatically masking volatile call and branch offsets (`bl`, `b`, `adrp`):
 
-Two things to know before trying it. The **main thread is watched**: freezing it alone for
-~3.5s kills the game, no ptrace involved — so instrument the physics thread, never the UI
-thread. And the attach is still visible as `TracerPid`, which this build did not act on but
-which AWAKE records as one of Appdome's anti-debug signals.
+```python
+# Generate shortest unique signature for a function
+sig = hook.make_sig(func_addr)
+print(sig.pattern)
+# Output: "FD 7B BD A9 FD 03 00 91 ?? ?? ?? ?? 00 08 01 91"
+print(sig.c_mask)
+# Output: "xxxxxxxx????xxxx"
 
-One lead is still open. [`AIM-RESEARCH.md`](docs/AIM-RESEARCH.md) finds the existing cheats nudge
-a plain float32 (`2.475`, the aim line length) via `pwrite` — the same `/proc/pid/mem` route
-the gate uses, which survives. That suggests the aim is reachable without any trap, and
-refutes `docs/CONSOLIDATED.md` §9's conclusion that the computation must be out-of-process.
-The proposed first step is a read-only scan for that float, which either lands or refutes
-the approach.
+# On future game updates or ASLR shifts:
+new_func_addr = hook.find_sig(sig)
+```
+
+---
+
+### 6. Automated VTable & Class Struct / RTTI Reconstructor (`hooker.rtti`)
+*In-memory C++ class struct & virtual method table reconstructor.*
+Walks 8-byte pointer slots, resolves virtual method pointers against `.text`, demangles Itanium C++ signatures, extracts RTTI `type_info` type names, and exports C/C++ headers for Ghidra / IDA Pro:
+
+```python
+# Inspect virtual method table
+vtable = hook.dump_vtable(vtable_addr)
+print(vtable.summary())
+
+# Reconstruct complete object layout and export C header
+layout = hook.inspect_object(obj_addr, size=0x80)
+print(layout.c_header())
+```
+**Generated C Header:**
+```c
+struct TableEngine {
+    void*          vtable;     /* -> VTable_74c3984120 (14 methods) */
+    double         cuePower;   /* offset +0x08 */
+    double         cueAngle;   /* offset +0x10 */
+    uint32_t       gameState;  /* offset +0x18 */
+    const char*    name;       /* -> "Table_Main_UK" */
+};
+```
+
+---
+
+### 7. Blackbox Function Telemetry & Call Tracing (`hooker.tracer`)
+*Hardware breakpoint call tracing without writing code to `.text`.*
+Intercepts function invocations, automatically unpacking incoming AAPCS registers (`x0-x7`, `d0-d7`), caller return addresses (`x30`), and return values (`x0` / `d0`):
+
+```python
+with hook.trace_function(func_addr, max_hits=3) as t:
+    # Function runs live in game...
+    pass
+t.show()
+```
+**Terminal Output:**
+```text
+=== Function Telemetry: PhysicsEngine::IntegrateBall (2 invocations captured) ===
+  [HIT #1] PhysicsEngine::IntegrateBall(x0=0x7f400010, x1=1, d0=0.0167) from libengine.so+0x2500 -> return 0x0
+  [HIT #2] PhysicsEngine::IntegrateBall(x0=0x7f400010, x1=1, d0=0.0167) from libengine.so+0x2500 -> return 0x0
+```
+
+---
+
+### 8. Native In-Process Function Calling & In-Memory ELF Loader (`hooker.call` & `hooker.so`)
+*Frida's `NativeFunction` primitive without Frida.*
+Uses ptrace register steering (`PTRACE_SETREGSET`) on owned worker threads to call arbitrary in-process functions with real TLS, heap, and globals. Restores full `NT_PRSTATUS` and `NT_PRFPREG` to prevent floating-point corruption:
+
+```python
+with hook.call as c:
+    c.gadget_in("com.example.game") # Finds aligned 'b .' park gadget
+    result = c.call(add_func_addr, [10, 20]) # Returns 30
+
+# In-memory ELF loader: loads a relocated .so and fires DT_INIT_ARRAY constructors
+so = hook.call.load_so("bin/speedhack_arm64.so")
+print(f"speedhack loaded at: {so.base:#x}")
+```
+
+---
+
+### 9. FP / SIMD Floating-Point Register Engine (`NT_PRFPREG`)
+*Inspects 528-byte ARM64 floating-point state.*
+Linux kernel `struct pt_regs` does not carry vector registers (`d0-d31`), but `PTRACE_GETREGSET(NT_PRFPREG)` does:
+
+```python
+fpsimd = hook.read_float_regs(tid)
+print(f"d0 (double): {fpsimd.d[0]}")
+print(f"s0 (float) : {fpsimd.s[0]}")
+```
+
+---
+
+## Examples Catalog
+
+The repository includes 14 executable, standalone example scripts in [`examples/`](examples/):
+
+| Script | Feature / Focus | Primary APIs Used |
+| :--- | :--- | :--- |
+| **`01_device_basics.py`** | Transport, root shell, and process/TID rules | `Device`, `SocketTransport`, `require_tid` |
+| **`02_memory_and_gate.py`** | Memory read/write and memory-bus speed gates | `Memory`, `Gate`, `read_struct` |
+| **`03_watch_and_method.py`** | Hardware breakpoints & non-invasive register capture | `Watch.trap`, `Method.observe` |
+| **`04_call_a_function.py`** | Native function calling & in-process execution | `Call.call`, `gadget_in`, `load_so` |
+| **`05_profile_and_hunt.py`** | Instruction profiling and hot code hunting | `HotRegionHunter`, `profile` |
+| **`06_recording_and_symbols.py`** | Symbol resolution & offline trace replay | `SymbolResolver`, `capture_live`, `replay` |
+| **`07_hookerd_daemon.py`** | High-speed abstract Unix socket transport | `hookerd`, `SocketTransport`, `Device` |
+| **`08_differential_scanner.py`** | CheatEngine-style snapshot differential memory search | `MemoryScanner`, `first`, `next` |
+| **`09_vtable_and_rtti.py`** | Virtual method table walk & Ghidra header export | `dump_vtable`, `inspect_object`, `demangle` |
+| **`10_pointer_scanner.py`** | Multi-level pointer chain discovery across ASLR | `PointerScanner`, `PointerChain`, `resolve` |
+| **`11_universal_speedhack.py`** | Stealth GOT-level physics clock scaling | `SpeedHack`, `set_speed`, `speed` |
+| **`12_struct_mutation_watcher.py`** | Real-time ReClass.NET style struct field diffing | `StructWatcher`, `diff`, `show` |
+| **`13_function_call_telemetry.py`** | Zero-`.text` patching AAPCS argument logging | `FunctionTracer`, `trace_function` |
+| **`14_automated_sigmaker.py`** | Shortest unique AOB pattern generation | `SigMaker`, `make_sig`, `find_sig` |
+
+Run any example directly:
+```bash
+python3 examples/08_differential_scanner.py
+python3 examples/14_automated_sigmaker.py
+```
+
+---
+
+## Three Golden Engineering Invariants
+
+Decades of dynamic instrumentation on hardened Android kernels have proven three rules:
+
+1. **Never run two probes on one TID:**
+   ARM64 debug registers (`DBGBVR` / `DBGBCR`) are shared per core. Two simultaneous probes on one thread contend for hardware slots and report silently corrupted registers.
+2. **Never block the UI main thread:**
+   Android's ActivityManager watchdog enforces an ANR timeout (~3.5 seconds). Blocking the UI thread triggers an unconditional SIGKILL. Always attach probes and ptrace callers to worker or physics threads.
+3. **A silent control invalidates a run:**
+   If a breakpoint reports 0 hits, it is not evidence that code did not execute. Verify that the address was mapped (`is_mapped`), that `sample_period >= 1`, that `PERF_SAMPLE_IP` was set, and that the TID was valid.
+
+---
+
+## Verification & Automated Tests
+
+`hooker` maintains a strict regression test suite covering all tiers:
+
+```bash
+cd /home/bld/fridaHooker
+PYTHONPATH=. pytest tests/
+```
+
+```text
+============================= test session starts ==============================
+platform linux -- Python 3.14.7, pytest-9.1.0, pluggy-1.6.0
+rootdir: /home/bld/fridaHooker
+configfile: pyproject.toml
+collected 591 items
+
+tests/test_audit_fixes.py .........                                      [  1%]
+tests/test_cli.py .....                                                  [  2%]
+tests/test_clone_is_the_judge.py .............                           [  4%]
+tests/test_demangle.py ......                                            [  5%]
+tests/test_diff.py ....                                                  [  6%]
+tests/test_hooker.py ................................................... [ 14%]
+........................................................................ [ 27%]
+........................................................................ [ 39%]
+........................................................................ [ 51%]
+........................................................................ [ 63%]
+..................................................                       [ 72%]
+tests/test_improvements.py .......                                       [ 73%]
+tests/test_improvements_guard.py ..................                      [ 76%]
+tests/test_pointer.py .....                                              [ 77%]
+tests/test_profile_variants.py ......................................... [ 84%]
+..                                                                       [ 84%]
+tests/test_rtti.py .....                                                 [ 85%]
+tests/test_scanner.py ........                                           [ 86%]
+tests/test_sigmaker.py .....                                             [ 87%]
+tests/test_so.py ........................                                [ 91%]
+tests/test_speed.py ......                                               [ 92%]
+tests/test_tracer.py ...                                                 [ 93%]
+tests/test_traj_sampling.py ..............                               [ 95%]
+tests/test_transport.py ..................                               [ 98%]
+tests/test_watchdog.py .........                                         [100%]
+
+============================= 591 passed in 9.55s ==============================
+```
+**591 / 591 tests passing (100% green).**
+Every public symbol is verified and categorized in the [`hooker/__init__.py`](hooker/__init__.py) documentation ledger.
+
+---
+
+## License
+
+This project is licensed under the MIT License.

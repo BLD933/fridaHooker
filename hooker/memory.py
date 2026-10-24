@@ -543,6 +543,16 @@ class Memory:
         p = self._pid(pid)
         return StructWatcher(self, addr, size=size, pid=p)
 
+    def make_sig(self, addr: int, max_length: int = 128, **kwargs):
+        """Generate shortest unique ARM64 AOB signature with relocation masks."""
+        from .sigmaker import SigMaker
+        return SigMaker(mem=self).make_signature(addr, max_length=max_length, **kwargs)
+
+    def find_sig(self, sig, **kwargs) -> int:
+        """Find the unique location of a signature in memory."""
+        from .sigmaker import SigMaker
+        return SigMaker(mem=self).find_signature(sig, **kwargs)
+
     # ---------------------------------------------------------------- protection & patching
 
     def protect(self, addr: int, size: int, prot: str | int = "rwx", pid=None,

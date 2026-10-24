@@ -76,7 +76,8 @@ finding and a non-finding four times in this project.
     demangle, ParseError, MemoryReadError, ResolveError, parse_aob, ThreadWatcher,
     ThreadInfo, StructView, Struct, Field, MemoryScanner, dump_vtable, inspect_object,
     VMethod, VTableInfo, FieldInfo, ObjectLayout, PointerChain, PointerScanner,
-    SpeedHack, VirtualClock, StructWatcher, Mutation, FunctionTracer, CallTrace.
+    SpeedHack, VirtualClock, StructWatcher, Mutation, FunctionTracer, CallTrace,
+    Signature, SigMaker.
     The last four DID read a real mapped libc off the device (4168 symbols from the
     game's own symtab), but only the lookup path -- no hook was ever built from a symbol
     they resolved. RegionMap and ModuleMap classification edges are fixtures.
@@ -137,6 +138,7 @@ from .pointer import PointerChain, PointerScanner
 from .speed import SpeedHack, VirtualClock
 from .diff import StructWatcher, Mutation
 from .tracer import FunctionTracer, CallTrace
+from .sigmaker import Signature, SigMaker
 
 __all__ = [
     "Hook", "Device", "Memory", "Watch", "WatchResult", "Gate", "mask_for",
@@ -153,4 +155,5 @@ __all__ = [
     "MemoryScanner", "dump_vtable", "inspect_object", "VMethod", "VTableInfo", "FieldInfo", "ObjectLayout",
     "PointerChain", "PointerScanner", "SpeedHack", "VirtualClock",
     "StructWatcher", "Mutation", "FunctionTracer", "CallTrace",
+    "Signature", "SigMaker",
 ]

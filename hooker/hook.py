@@ -691,3 +691,19 @@ class Hook:
         from .tracer import FunctionTracer
         return FunctionTracer(self, addr, max_hits=max_hits, secs=secs, capture_return=capture_return)
 
+    # ---------------------------------------------------------------- sigmaker
+
+    def make_sig(self, addr: int, max_length: int = 128, **kwargs):
+        """Generate shortest unique ARM64 AOB signature for function at addr."""
+        from .sigmaker import SigMaker
+        return SigMaker(mem=self.memory, modules=self.modules, hook=self).make_signature(
+            addr, max_length=max_length, **kwargs
+        )
+
+    def find_sig(self, sig, **kwargs) -> int:
+        """Find the unique matching address of signature in target text."""
+        from .sigmaker import SigMaker
+        return SigMaker(mem=self.memory, modules=self.modules, hook=self).find_signature(
+            sig, **kwargs
+        )
+

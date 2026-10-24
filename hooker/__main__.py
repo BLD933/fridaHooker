@@ -57,6 +57,8 @@ def _build_banner(package: str, pid: str, dev: Device, hook: Hook, tid: int | No
         "    - watch_struct : hook.watch_struct(addr, size=0x80) -> StructWatcher",
         "    - trace_function : hook.trace_function(addr, max_hits=5) -> FunctionTracer",
         "    - set_speed : hook.set_speed(factor) -> adjust physics clock scale",
+        "    - make_sig : hook.make_sig(addr) -> shortest unique AOB signature",
+        "    - find_sig : hook.find_sig(sig) -> locate signature in memory",
         "=" * 64,
     ]
     return "\n".join(lines)
@@ -179,6 +181,8 @@ def main(argv=None):
         "set_speed": hook.set_speed,
         "get_speed": hook.get_speed,
         "speed": hook.speed,
+        "make_sig": hook.make_sig,
+        "find_sig": hook.find_sig,
         "Device": Device,
         "Hook": Hook,
         "Call": Call,

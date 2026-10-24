@@ -139,6 +139,8 @@ class ObjectLayout:
         lines.append("};")
         return "\n".join(lines) + "\n"
 
+    c_header = to_c_header
+
     def summary(self) -> str:
         lines = [
             f"=== Object Layout: {self.class_name} @ {self.addr:#x} (size: {self.size:#x}) ===",
