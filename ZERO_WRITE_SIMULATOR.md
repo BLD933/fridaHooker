@@ -1,10 +1,10 @@
-# Zero-Write Ball Simulator & Live 360° Pool Radar
+# Engine-Loop Ball Simulator & Live 360° Pool Radar
 
-Complete guide for predicting shots and live aiming in *8 Ball Pool* (`com.miniclip.eightballpool`) using **zero-write hardware breakpoint redirection** and the **sub-12ms 360° analytical radar**.
+Complete guide for predicting shots and live aiming in *8 Ball Pool* (`com.miniclip.eightballpool`) using a **forked copy-on-write engine loop** (with zero-write hardware-breakpoint redirection as the fallback) and the **sub-12ms 360° analytical radar**.
 
 ---
 
-## 1. Why Zero-Write?
+## 1. Why Not Just Write the Real Rack?
 
 Existing cheats and previous simulator iterations modified the game's live heap memory:
 1. Overwriting the game's ball-pointer array with 16 pointer addresses pointing to clones.
@@ -16,7 +16,26 @@ Existing cheats and previous simulator iterations modified the game's live heap 
 - When potted, balls transition to chute state (`state == 4`) and the engine frees their internal C++ objects (`ball + 0x18`). Restoring stale pointers over freed memory causes immediate `SIGSEGV` or crashes the physics thread.
 - Anti-cheat systems (AppDome) flag frequent `.text` or executable code modifications.
 
-### The Zero-Write Solution:
+### The Forked Engine Loop (default):
+The exact fast path runs the engine's own `step()` on the clones inside a child
+process created with `clone(SIGCHLD)` on the physics thread (`src/step_loop_payload.c`,
+`step_loop_forked`). The child's pages are copy-on-write, so:
+- the 16 pointer writes into the game's ball array happen **in the child and die with it**;
+- the pot's scene side effects (re-parenting `ball+0x18` to the Table, `setVertexZ:`,
+  removing the visual ball) happen **in the child and die with it** — the "ghost balls"
+  that a failed in-process restore used to leave behind cannot occur;
+- ball-ball collisions are the engine's own, because the child runs the real `step`,
+  not a model and not a per-tick register redirect.
+
+The child reports its final clones through an anonymous `MAP_SHARED` page; the parent
+copies them out and reads the pot verdict. A child that crashes or hangs is killed by
+the parent and cannot touch the live process. Measured: 133 ticks in 1.14 s, with the
+real ball array, all 16 ball structs and all 16 render nodes byte-identical afterwards.
+
+Build it automatically: `sample_traj.py --forked` compiles the payload when it is
+missing or older than its source.
+
+### The Zero-Write Fallback:
 Instead of modifying game heap or code:
 - Cloned ball structs, the 16-pointer array, and synthetic shot control blocks reside **entirely in our own allocated memory block**.
 - We call the game's own native `step()` function via `src/pt_call.c` on the `MCRenderer` physics thread.
@@ -24,6 +43,10 @@ Instead of modifying game heap or code:
 - We program an ARM64 hardware execute breakpoint (`NT_ARM_HW_BREAK`, regset `0x402`, control `0x40000001`) at `step + 0x14c`.
 - When the trap fires, `pt_call` replaces register `x8` with the address of our clone block and advances `PC` to `step + 0x150`, skipping the load instruction.
 - **Result:** The engine integrates our clone balls using its exact native physics. **Zero game memory is written**—no array, no structs, no gate byte.
+
+The fallback is kept for comparison and debugging. It is not the pot oracle any more:
+its per-tick redirect does not cover every collision path on this build, so the HUD and
+`play_game.py` ask the forked loop instead.
 
 ---
 
@@ -46,10 +69,11 @@ Evaluating all 360 stick angles across multiple power levels with ptrace would r
                 (360° Polar Radar Sweep)                   │ (Selected Candidate)
                             │                              ▼
                             │             ┌────────────────────────────────────────┐
-                            │             │ TIER 2: Zero-Write ptrace Engine       │
-                            │             │  - Hardware breakpoint at step+0x14c   │
-                            │             │  - Multi-tick native loop in pt_call   │
+                            │             │ TIER 2: Forked Engine Loop             │
+                            │             │  - clone(SIGCHLD) on physics thread    │
+                            │             │  - Real step() on clones, CoW-isolated │
                             │             │  - Ground-truth cluster & bank check   │
+                            │             │  - --zero-write ptrace fallback        │
                             │             └────────────────────────────────────────┘
                             │                              │
                             ▼                              ▼
@@ -107,7 +131,7 @@ python3 game/live_radar.py --sweep
 ```text
 ==================== LIVE 360° POOL SIMULATOR RADAR ====================
 Target PID: 9553 | Physics TID: 10163
-Cue Position: (-63.50, 0.00) | Mode: Zero-Write Ground Truth
+Cue Position: (-63.50, 0.00) | Mode: Forked Engine Ground Truth
 
 [360° Polar Pot Heatmap (Computed in 12.03 ms)]
 
@@ -165,14 +189,14 @@ python3 game/live_radar.py
   angle/power it compares against are latched from the last pulled engine
   sample, before release resets the pull.
 - Keys: `[←/→]` aim, `[↑/↓]` power (a 2.5 s test override), `[SPACE]` run the
-  zero-write ground-truth simulator (~8.6 s), `[Q]` quit.
+  forked engine-loop ground truth (~1–3 s for a typical shot), `[Q]` quit.
 - `[SPACE]` hands the verifier its live pid, tid, `step`/`fetch`, ball array and
   Table, so it never re-derives addresses or reuses a Table from a previous
   rack. The Table is validated against the engine's class chain: a new rack
   allocates a new Table and frees the old one. With `--verdict-only`, the run
-  skips snapshot capture, cross-check and trajectory transfer (8.0 s vs 10.1 s
-  full path) and prints `CONFIRMED POT`, `MISS`, or `NO SHOT` (exit 4 — the
-  engine never stepped the clones; retry).
+  reads the child's final clones instead of a trajectory and prints
+  `CONFIRMED POT`, `MISS`, or a failure. A child crash or timeout is reported as
+  a failure, never as a pot; the game is untouched either way.
 
 The engine's raw power is a normalised pull (0..1) and the solver uses its own
 100..1000 scale, so the HUD maps `100 + 900 × raw`. The geometry verdict does
@@ -182,12 +206,15 @@ is calibrated against real launch velocities.
 ---
 
 ### Command 4: Direct Simulated Shot via `sample_traj.py`
-Simulate a complete shot with arbitrary cue velocity `(vx, vy)` and spin:
+Simulate a complete shot with arbitrary cue velocity `(vx, vy)` and spin, in the
+forked child:
 ```bash
-python3 sample_traj.py --zero-write --vx 586.28 --vy 127.57 --shooter -75.58,-23.36 --out /tmp/shot.json
+python3 sample_traj.py --forked --vx 586.28 --vy 127.57 --shooter -75.58,-23.36 --out /tmp/shot.json
 ```
-- Outputs trajectory samples to `/tmp/shot.json`.
-- Reports duration, potted balls, and confirms `real balls moved: 0/16`.
+- Writes the final clone states to `/tmp/shot.json` (`source: fork-loop`); there is
+  no trajectory because the whole loop runs in ~1 s inside the child.
+- Reports the pot verdict and `real balls moved: 0/16`.
+- `--zero-write` still exists as the slower ptrace fallback.
 
 ---
 
@@ -200,7 +227,7 @@ python3 ask/ask_traj.py --zero-write --aim 46.0 --power 600
 ---
 
 ### Command 6: Autonomous Table Play via `game/play_game.py`
-Plays the active table automatically (reads whose turn it is, finds legal pot candidates, validates via zero-write simulator, and executes the best shot):
+Plays the active table automatically (reads whose turn it is, finds legal pot candidates, validates each with the forked engine loop, and executes the best shot):
 ```bash
 python3 game/play_game.py --rounds 10
 ```
@@ -253,7 +280,7 @@ The radar band splits $360^\circ$ into 72 bins (5° per character):
 | `game/aim_solver.py` | Tier 1 vectorized analytical 360° solver (< 12 ms) |
 | `game/live_radar.py` | Terminal dashboard, ASCII polar dial, and live tracker |
 | `src/pt_call.c` | Native ARM64 ptrace call engine with hardware breakpoint array redirect |
-| `sample_traj.py` | Full shot trajectory recorder with `--zero-write` support |
+| `sample_traj.py` | Full shot trajectory recorder; `--forked` exact verdict, `--zero-write` fallback |
 | `ask/ask_traj.py` | Query direction and pot outcome for a given aim/power |
 | `game/play_game.py` | Autonomous 2-player turn-based pool runner |
 | `game/fire_real.py` | Fires a physical shot on the real game table |

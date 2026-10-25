@@ -320,14 +320,14 @@ python3 examples/14_automated_sigmaker.py
 
 ---
 
-## Zero-Write Ball Simulator & Live 360° Pool Radar
+## Engine-Loop Ball Simulator & Live 360° Pool Radar
 
-A complete, production-grade zero-write physics simulator and real-time 360° polar radar for *8 Ball Pool* (`com.miniclip.eightballpool`):
+A complete, production-grade engine-loop physics simulator and real-time 360° polar radar for *8 Ball Pool* (`com.miniclip.eightballpool`):
 
 - **Full Documentation**: See [`ZERO_WRITE_SIMULATOR.md`](ZERO_WRITE_SIMULATOR.md).
-- **Zero Game Writes**: The engine's native `step()` function is called with the ball-pointer array base redirected at `step+0x14c` via an ARM64 hardware execute breakpoint (`NT_ARM_HW_BREAK`). Nothing in game memory is touched—no array rewrites, no struct changes, and no gate-byte writes.
+- **Forked Engine Loop (exact, ~1 s)**: the engine's own `step()` runs on the clone rack inside a `clone(SIGCHLD)` child on the physics thread. Copy-on-write means the array swap and every scene side effect (node re-parenting, `setVertexZ:`, potted-ball removal) happen in the child and die with it. The parent's ball array, ball structs and render nodes are never touched. `--zero-write` (hardware-breakpoint redirection at `step+0x14c`) remains as the slower ptrace fallback.
 - **Per-Rack Table Safety**: `step()`'s first argument is the per-rack Table, not the GameManager. A new rack allocates a new Table and frees the old one, so the verifier validates any supplied or cached Table against the engine's class chain and keys its cache by the ball array (300 s TTL). A Table from a previous rack is never called; see [`docs/CRASH-LOCATED.md`](docs/CRASH-LOCATED.md#2026-10-25-a-different-mcrenderer-crash--the-stale-table-at-tick-0).
-- **~8 s Ground-Truth Verification**: `[SPACE]` in the HUD passes its live pid, tid, `step`/`fetch`, ball array, and Table straight to `aim_predict.py --zero-write --verdict-only`, returning `CONFIRMED POT` / `MISS` / `NO SHOT` without snapshot capture, cross-check, or trajectory transfer. Measured **8.0 s** verdict-only, **10.1 s** full path, **8.6 s** from the HUD trigger (was 22.8 s), with identical verdicts.
+- **Ground-Truth Verification**: `[SPACE]` in the HUD passes its live pid, tid, `step`/`fetch`, ball array, and Table straight to `aim_predict.py --forked --verdict-only`, returning `CONFIRMED POT` / `MISS` / a failure without snapshot capture, cross-check, or trajectory transfer. Measured 133 ticks in **1.14 s** of simulation, with the real rack provably untouched.
 - **Sub-12ms 360° Polar Sweep**: `game/aim_solver.py` evaluates all 360 stick angles and 5 power levels in under 12 ms (>60 FPS).
 - **Engine-Truth Aim & Power**: `game/shot_state.py` reads the game's own shot object (`GameManager → VisualCue`) over read-only `/proc` reads — the real stick angle in radians and the pulled power — at ~4 ms per sample. No touch-coordinate guessing, no breakpoints on the physics thread.
 - **Live POT / NO POT Verdict**: while you aim and pull, the HUD answers directly — `★ POT: BALL 9 → BR`, `● ON TARGET … pull to shoot`, or `✖ NO POT` with the first blocking reason and the nearest open pot window.

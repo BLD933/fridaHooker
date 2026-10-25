@@ -101,8 +101,8 @@ def line_clear(rack, x0, y0, x1, y1, skip):
 
 
 def run_sim(cue, vx, vy, target, out_path, spin=(0.0, 0.0), attempts=3, zero_write=False,
-            array=None, pid=None, tid=None, step=None, fetch=None, engine=None,
-            verdict_only=False, no_draw=False):
+            forked=False, array=None, pid=None, tid=None, step=None, fetch=None,
+            engine=None, verdict_only=False, no_draw=False):
     """Simulate the shot on the clone and draw it. Returns the exit code.
 
     Split out of main() so the one thing that matters here -- whether sample_traj's
@@ -143,6 +143,8 @@ def run_sim(cue, vx, vy, target, out_path, spin=(0.0, 0.0), attempts=3, zero_wri
         cmd += ["--spin", "%.4f,%.4f" % (spin[0], spin[1])]
     if zero_write:
         cmd += ["--zero-write"]
+    elif forked:
+        cmd += ["--forked"]
     # Known addresses skip the verifier's pidof, disassembly, thread scan and
     # gate/array probes. They are re-verified there, so a stale one is a fallback,
     # not a wrong answer.
@@ -187,7 +189,9 @@ def run_sim(cue, vx, vy, target, out_path, spin=(0.0, 0.0), attempts=3, zero_wri
     out = sim.stdout or ""
     if out:
         print(out.rstrip())
-    if not (verdict_only or no_draw):
+    if not (verdict_only or no_draw or forked):
+        # The fork loop reports final states, not a path; a PNG of one sample
+        # would look like a trajectory without being one.
         subprocess.run([sys.executable, os.path.join(HERE, "probes", "draw_paths.py"),
                         out_path, "-o", out_path.replace(".json", ".png")])
     return 0
@@ -209,8 +213,11 @@ def main():
                     help="with --scan, print the reason each pair was rejected")
     ap.add_argument("--rack-out", default=None,
                     help="with --scan, also write the rack as JSON")
+    ap.add_argument("--forked", action="store_true",
+                    help="run the engine's step() loop on clones in a forked "
+                         "copy-on-write child (exact, ~1 s per shot)")
     ap.add_argument("--zero-write", action="store_true",
-                    help="use zero-write engine for trajectory simulation")
+                    help="fallback: use the zero-write ptrace loop")
     ap.add_argument("--array", type=lambda s: int(s, 0), default=None,
                     help="known ball-pointer array; verified, then passed to the "
                          "verifier so it skips the gate probe and discovery")
@@ -229,7 +236,7 @@ def main():
                     help="do not render the trajectory PNG")
     ap.add_argument("--verdict-only", action="store_true",
                     help="pot verdict only: skip the PNG, the cross-check and the "
-                         "snapshot transfer (with --zero-write)")
+                         "snapshot transfer (with --forked/--zero-write)")
     args = ap.parse_args()
 
     # a dry rack read needs no gate: sample_traj's own snapshot is the expensive
@@ -409,8 +416,8 @@ def main():
     except ValueError:
         raise SystemExit("--spin wants two numbers, e.g. --spin 40,-15")
     return run_sim(cue, vx, vy, args.target, args.out, spin=(sx, sy),
-                   zero_write=args.zero_write, array=array, pid=pid, tid=tid,
-                   step=step, fetch=fetch, engine=args.engine,
+                   zero_write=args.zero_write, forked=args.forked, array=array,
+                   pid=pid, tid=tid, step=step, fetch=fetch, engine=args.engine,
                    verdict_only=args.verdict_only, no_draw=args.no_draw)
 
 

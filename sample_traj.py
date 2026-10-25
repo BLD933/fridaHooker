@@ -10,6 +10,11 @@ Sampling happens ON THE DEVICE, with /data/local/tmp/readsnap, which opens
 host-side adb poll.  A SLOW sampler cross-checks the fast one afterwards; a
 disagreement is reported, not hidden.
 
+--forked is the exact fast path used for pot decisions: the engine's own step() is
+run on the clones inside a forked copy-on-write child, so collisions are the
+engine's, nothing in this process is written, and the pot's scene side effects die
+with the child.  --zero-write remains as a ptrace fallback.
+
     freeze -> build the rack in the clones -> redirect the array -> fire (velocity at
     +0x30, state 1) -> release (confirmed) -> sample -> restore the REAL pointers.
 
@@ -56,6 +61,12 @@ REST_V = 0.5                         # |v| under this counts as "at rest"
 MOVE_EPS = 0.05                      # a ball must move this far to earn a sample row
 DEFAULT_OUT = "/home/bld/.claude/jobs/0042286c/tmp/traj.json"
 READSNAP = "/data/local/tmp/readsnap"
+STEP_LOOP_SRC = os.path.join(HERE, "src", "step_loop_payload.c")
+STEP_LOOP_SO = "/tmp/step_loop_payload.so"
+STEP_LOOP_CC = os.environ.get(
+    "STEP_LOOP_CC",
+    "/home/bld/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/"
+    "aarch64-linux-android33-clang")
 
 _scratch = None
 _read_n = 0
@@ -63,6 +74,25 @@ _pid = 0
 
 def log(msg):
     print(msg, flush=True)
+
+def build_step_loop():
+    """The fork-loop payload, rebuilt when its source changes.
+
+    It imports nothing, so load_so has no relocations to resolve.  Rebuilding on
+    mtime matters for the same reason every other probe is rebuilt: a stale .so
+    runs the old loop and its answer looks like a physics result.
+    """
+    if (os.path.exists(STEP_LOOP_SO) and
+            os.path.getmtime(STEP_LOOP_SO) >= os.path.getmtime(STEP_LOOP_SRC)):
+        return STEP_LOOP_SO
+    r = subprocess.run(
+        [STEP_LOOP_CC, "-O2", "-g", "-Wall", "-fPIC", "-shared",
+         "-fno-stack-protector", "-ffreestanding", "-fno-builtin", "-nostdlib",
+         "-o", STEP_LOOP_SO, STEP_LOOP_SRC],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        raise SystemExit("the step-loop payload did not build:\n" + r.stderr[-1200:])
+    return STEP_LOOP_SO
 
 def fresh_read(pid, dev, addr, n, with_clock=False):
     """n bytes at addr, or None if the read did not happen.
@@ -633,13 +663,18 @@ def run(args):
     real_ptrs = []
     restored = {"done": False}
     zero_write = {"on": bool(args.zero_write), "proc": None}
+    forked = {"on": bool(args.forked)}
+    # Both native-loop modes run the clone loop themselves: the game's own step is
+    # not the one integrating, so the rack never needs freezing and the parent's
+    # array must never be redirected.
+    native = zero_write["on"] or forked["on"]
 
     def restore():
-        if zero_write["on"] or restored["done"]:
+        if native or restored["done"]:
             return
         try:
             freeze()
-            if array and real_ptrs and alive() and not zero_write["on"]:
+            if array and real_ptrs and alive():
                 # ONE procwrite for the whole array.  One at a time this was sixteen
                 # round trips measured at 3.2 s, spent with the table frozen.
                 put_many([(array + i * 8, "<Q", p) for i, p in enumerate(real_ptrs)])
@@ -653,7 +688,7 @@ def run(args):
             log("  cleanup: %s" % exc)
         log("  gate released")
 
-    if not zero_write["on"]:
+    if not native:
         atexit.register(restore)
     # atexit does NOT run on SIGTERM/SIGINT -- Python's default handler for those
     # is to die immediately.  A killed clear_table (SIGTERM) therefore left the
@@ -663,7 +698,7 @@ def run(args):
     import signal
 
     def _bye(signum, _frame):
-        if not zero_write["on"]:
+        if not native:
             log("  signal %d -- restoring before exit" % signum)
             restore()
         raise SystemExit(128 + signum)
@@ -720,8 +755,8 @@ def run(args):
 
     # The gate byte is x22 at step+0x40, BEFORE the accumulator test at step+0x7c,
     # so it traps even on a table at rest. It is needed to freeze a non-zero-write
-    # run and to discover an unknown array; with a verified array in --zero-write
-    # there is nothing left to ask it, and the probe (~1.8 s) is skipped.
+    # run and to discover an unknown array; with a verified array in a native-loop
+    # mode there is nothing left to ask it, and the probe (~1.8 s) is skipped.
     #
     # The probe is retried with the raw output logged: rdwatch occasionally comes
     # back with no trap at all (the physics thread was mid-shot), and the run then
@@ -729,7 +764,7 @@ def run(args):
     # probe failure is indistinguishable from a wrong address, and only one of
     # those is real.
     x22 = None
-    if array is None or not zero_write["on"]:
+    if array is None or not native:
         for attempt in range(5):
             # The probe writes to a FILE, not to the pipe: rdwatch's stdout is
             # block-buffered when it is not a tty, so a probe killed by `timeout`
@@ -770,11 +805,11 @@ def run(args):
             time.sleep(0.8)
         if array:
             P.cache_array(pid, step, array)
-        if not zero_write["on"]:
+        if not native:
             freeze()
         else:
             P.sh("pkill -9 -f holdbyte; true")
-    elif not zero_write["on"]:
+    elif not native:
         freeze()
     if not array:
         raise SystemExit("could not read the ball-pointer array")
@@ -829,7 +864,7 @@ def run(args):
     PTRS_OFF = BLOCK                    # 0x1800
     SHOT_OFF = PTRS_OFF + N * 8         # 0x1880
     TOTAL = SHOT_OFF + 0x20             # 0x18a0
-    alloc_size = TOTAL if zero_write["on"] else BLOCK
+    alloc_size = TOTAL if native else BLOCK
     with Call(dev, pid, tid) as c:
         c.gadget_in(region=(base, base + 0x42F2000))
         blk = c.call(malloc_addr, [alloc_size])
@@ -886,6 +921,9 @@ def run(args):
     if zero_write["on"]:
         for i in range(N):
             writes.append((blk + PTRS_OFF + i * 8, struct.pack("<Q", copies[i]).hex()))
+    if native:
+        # pt_call reads this ctx; the fork loop re-arms gate and dt itself, but
+        # the block has to exist at SHOT_OFF either way.
         shot_data = struct.pack("<B7xdd", 1, 0.05, 0.0)
         writes.append((blk + SHOT_OFF, shot_data.hex()))
 
@@ -906,11 +944,11 @@ def run(args):
 
     # ---- redirect the array at the clones (still frozen), in one write ----
     #
-    # NOT in --zero-write: there, the engine is made to index OUR block by setting x8 at
-    # the fetch, so the game's array is never touched at all.  That is the whole point of
-    # the mode -- the sixteen pointer writes are the only thing the normal path changes
-    # in game STATE (the clones and the velocity are in a block we malloc'd).
-    if not args.zero_write:
+    # NOT in the native-loop modes.  --zero-write makes the engine index OUR block by
+    # setting x8 at the fetch; --forked does it with copy-on-write in a child.  Either
+    # way the game's array is never touched -- in the normal path the sixteen pointer
+    # writes are the only thing changed in game STATE.
+    if not native:
         put_many([(array + i * 8, "<Q", copies[i]) for i in range(N)])
 
     log("  shooter (%9.3f, %9.3f)   velocity (%.3f, %.3f)   spin (%.3f, %.3f)"
@@ -958,7 +996,7 @@ def run(args):
             % (interval, args.max_mb))
     fast_mode = False
     rate = None          # readsnap's own (samples, secs, hz), when it reported one
-    if not args.zero_write:
+    if not native:
         if P.sh("ls %s 2>/dev/null" % READSNAP).strip():
             log("  starting readsnap: %.1f s at %d us (about %.0f MB on the device)"
                 % (readsnap_secs, interval, readsnap_secs * 1e6 / interval * (BLOCK + 12) / 1e6))
@@ -978,6 +1016,30 @@ def run(args):
     # a second of dead time at each end of the shot.
     poll_sleep = args.sleep if fast_mode else 0.04
 
+    def resolve_engine():
+        """step()'s x0: the per-rack Table, validated against the class chain."""
+        eng = args.engine
+        if eng is not None:
+            if engine_is_table(pid, dev, base, eng):
+                log("  step x0 (Table) %#x (supplied, verified)" % eng)
+            else:
+                log("  *** supplied step x0 %#x does not chain to the "
+                    "Table class -- ignoring it" % eng)
+                eng = None
+        if not eng:
+            cached = P.cached_engine(pid, step, array)
+            if cached and engine_is_table(pid, dev, base, cached):
+                eng = cached
+                log("  step x0 (Table) %#x (cached for this array)" % eng)
+            elif cached:
+                log("  cached step x0 %#x is no longer a Table -- re-reading"
+                    % cached)
+        if not eng:
+            eng, _ = live_step_args(pid, tid, step)
+            if eng:
+                P.cache_engine(pid, step, eng, array)
+        return eng
+
     # ---- sample: the fast stream runs on the device, the slow one here ----
     mode = "block"
     probe = mem_read(pid, dev, blk, BLOCK)
@@ -990,30 +1052,11 @@ def run(args):
     t_release = time.time()
     fired = False                # did the cue clone actually LEAVE its start position?
     try:
-        if args.zero_write:
+        if zero_write["on"]:
             # Zero-write: direct native step() invocation via pt_call.
             # No game memory writes: no gate byte, no array, no structs.
             ticks = int(args.timeout / 0.05)
-            eng = args.engine
-            if eng is not None:
-                if engine_is_table(pid, dev, base, eng):
-                    log("  step x0 (Table) %#x (supplied, verified)" % eng)
-                else:
-                    log("  *** supplied step x0 %#x does not chain to the Table "
-                        "class -- ignoring it" % eng)
-                    eng = None
-            if not eng:
-                cached = P.cached_engine(pid, step, array)
-                if cached and engine_is_table(pid, dev, base, cached):
-                    eng = cached
-                    log("  step x0 (Table) %#x (cached for this array)" % eng)
-                elif cached:
-                    log("  cached step x0 %#x is no longer a Table -- re-reading"
-                        % cached)
-            if not eng:
-                eng, _ = live_step_args(pid, tid, step)
-                if eng:
-                    P.cache_engine(pid, step, eng, array)
+            eng = resolve_engine()
             if not eng:
                 raise SystemExit("could not read engine argument (x20 at step+0x7c)")
             log("  zero-write: driving step() natively via pt_call (engine %#x, max %d ticks)..." % (eng, ticks))
@@ -1050,6 +1093,54 @@ def run(args):
                 cur_balls = unpack_block(data) if data else None
                 if cur_balls:
                     slow.append((clock if clock is not None else 0.0, cur_balls))
+        elif forked["on"]:
+            # Forked CoW engine loop: the array swap and every one of the engine's
+            # own step() calls run in a child.  Nothing in this process is written
+            # -- not the array, not a gate byte, not a ball struct -- so the pot's
+            # scene side effects (node re-parenting, setVertexZ:) die with the
+            # child, and ball-ball collisions are the engine's, not a model's.
+            ticks = int(args.timeout / 0.05)
+            eng = resolve_engine()
+            if not eng:
+                raise SystemExit("could not read engine argument (x20 at step+0x7c)")
+            dt_bits = struct.unpack("<Q", struct.pack("<d", 0.05))[0]
+            log("  forked: driving the engine's step() loop on clones inside a "
+                "child (engine %#x, max %d ticks)..." % (eng, ticks))
+            so = build_step_loop()
+            t0 = time.time()
+            with Call(dev, pid, tid) as c:
+                c.gadget_in(region=(base, base + 0x42F2000))
+                addrs = c.load_so(so)
+                sym = addrs.get("step_loop_forked")
+                if not sym:
+                    raise SystemExit("step_loop_forked is not exported by %s" % so)
+                ran = c.call(sym, [eng, step, blk + SHOT_OFF, blk, array,
+                                   ticks, dt_bits, blk],
+                             timeout=args.timeout + 25.0)
+            elapsed = time.time() - t0
+            if ran is not None and ran >= 1 << 63:      # x0 is reported unsigned
+                ran -= 1 << 64
+            if ran == -4:
+                raise SystemExit("the forked child never finished (killed); the "
+                                 "game is untouched")
+            if ran == -5:
+                raise SystemExit("the forked child exited without writing a result")
+            if ran is not None and ran <= -100:
+                raise SystemExit("the forked child died on signal %d; the game is "
+                                 "untouched" % ((-ran) - 100))
+            if ran is None or ran < 0:
+                raise SystemExit("the fork loop refused: %r" % (ran,))
+            log("  forked: %d tick(s) in %.3f s (%.2f ms/tick)"
+                % (ran, elapsed, elapsed / max(ran, 1) * 1000.0))
+            # The payload copied the child's final clones into the block, so the
+            # same read the verdict-only path uses answers the pot question.
+            data = mem_read(pid, dev, blk, BLOCK)
+            final = unpack_block(data) if data else None
+            if final is None:
+                raise SystemExit("could not read the clone block back")
+            slow.append((0.0, final))
+            fast_mode = True
+            rate = None
         else:
             if not release():
                 raise SystemExit("release failed -- the gate byte never came back as 1")
@@ -1119,7 +1210,7 @@ def run(args):
     finally:
         if zero_write["proc"] is not None:
             stop_swaparr(zero_write["proc"])
-        if not zero_write["on"]:
+        if not native:
             restore()
 
     # ---- did the REAL balls move? ----
@@ -1139,6 +1230,9 @@ def run(args):
         t0 = fast[0][0]
         samples = [((t - t0) / 1000.0, balls) for t, balls in fast]
         source = "readsnap"
+    elif forked["on"]:
+        samples = [(0.0, balls) for _, balls in slow]
+        source = "fork-loop"
     elif args.verdict_only:
         samples = [(0.0, balls) for _, balls in slow]
         source = "final-state"
@@ -1199,6 +1293,8 @@ def run(args):
            # readsnap file were indistinguishable once written -- and every downstream
            # reader (ask_traj, draw_paths, compare_runs) drew them the same way.
            "source": source,
+           "engine_loop": ("forked" if forked["on"] else
+                           "zero-write" if zero_write["on"] else None),
            "verdict_only": bool(args.verdict_only),
            "samples": len(samples),
            "sample_hz": round(rate[2], 1) if rate else None,
@@ -1211,7 +1307,7 @@ def run(args):
            # really the engine pushing back a ball that is not in the game.
            "parked": sorted(parked),
            "duration_ms": round(duration_ms, 1), "balls": balls_out}
-    if not fast and not args.verdict_only:
+    if not fast and not args.verdict_only and not native:
         out["warning"] = (
             "sampled by the adb poll, not readsnap: read this as a pot decision, not a "
             "trajectory. readsnap is not installed on the device.")
@@ -1247,7 +1343,7 @@ def run(args):
                 if r["path_max_dev"] > 0.5:
                     log("  *** THE FAST AND THE SLOW SAMPLER DISAGREE (%.3f units) "
                         "-- TRUST NEITHER ***" % r["path_max_dev"])
-    elif not fast:
+    elif not fast and not native:
         log("  (no fast sampler: the adb poll is the only source)")
 
     log("\nballs that moved: %d/16  duration: %dms  target potted: %s"
@@ -1256,11 +1352,14 @@ def run(args):
     log("sample source: %s   read mode: %s   samples: %d%s"
         % (source, mode, len(samples),
            "   achieved: %.1f Hz" % rate[2] if rate else ""))
-    if not fast and not args.verdict_only:
+    if not fast and not args.verdict_only and not native:
         log("*** NOT A TRAJECTORY: the adb poll was the only sampler (readsnap absent). "
             "The %d points in this file are a pot decision, not a path. ***"
             % len(samples))
-    if args.verdict_only:
+    if forked["on"]:
+        log("fork-loop: final clone states came back from the forked child -- no "
+            "trajectory, and no game memory was written")
+    elif args.verdict_only:
         log("verdict-only: final clone states read after the call -- no trajectory, "
             "no snapshot transfer")
     if moved_real:
@@ -1288,11 +1387,19 @@ def main():
     ap.add_argument("--spin", type=two_floats, default=(0.0, 0.0),
                     help="cue spin SX,SY written at ball+0x48 (default 0,0). Only two "
                          "components: +0x58 is dead on this build")
+    ap.add_argument("--forked", action="store_true",
+                    help="run the engine's own step() loop on the clones inside a "
+                         "forked copy-on-write child. Nothing in this process is "
+                         "written -- not the array, not a gate byte, not a ball struct "
+                         "-- and the pot's scene side effects die with the child. This "
+                         "is the exact fast path; about a second per shot.")
     ap.add_argument("--zero-write", action="store_true",
-                    help="run the ball loop over the clone block by ptrace-injecting the "
-                         "array BASE at the fetch, instead of writing the game's ball "
-                         "array. Nothing in game memory is written -- not the array, not "
-                         "the gate byte. Slower (one ptrace stop per ball per step).")
+                    help="fallback: run the ball loop over the clone block by "
+                         "ptrace-injecting the array BASE at the fetch, instead of "
+                         "writing the game's ball array. Nothing in game memory is "
+                         "written -- not the array, not the gate byte. Slower (one "
+                         "ptrace stop per ball per step) and collision-blind on this "
+                         "build.")
     ap.add_argument("--quick", action="store_true",
                     help="coarse sampling (20 ms) for a yes/no pot decision; "
                          "the default is fine enough to draw")
@@ -1327,6 +1434,9 @@ def main():
                     help="read the final clone states after the native call instead "
                          "of pulling and parsing the whole snapshot stream")
     args = ap.parse_args()
+    if args.forked and args.zero_write:
+        ap.error("--forked and --zero-write are two answers to the same question; "
+                 "pick one")
     global _scratch
     _scratch = tempfile.mkdtemp(prefix="traj_")
     try:

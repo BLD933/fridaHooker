@@ -143,6 +143,38 @@ def test_the_whole_chain_pots(tmp_path, capsys):
             "the verdict reached stdout but play_game could not act on it")
 
 
+def test_run_sim_forwards_the_forked_loop():
+    """The exact fast path is the forked engine loop, not the ptrace fallback."""
+    sys.path.insert(0, ROOT)
+    import aim_predict as AP
+
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    cue = {"x": -63.5, "y": 0.0, "state": 1, "id": 0}
+    with mock.patch.object(AP.subprocess, "run", run):
+        assert AP.run_sim(cue, 449.8, -13.3, 13, "/tmp/_t.json",
+                          forked=True, verdict_only=True) == 0
+    sim = [c for c in calls if any("sample_traj" in str(x) for x in c)]
+    assert len(sim) == 1
+    assert "--forked" in sim[0] and "--zero-write" not in sim[0]
+
+
+def test_play_game_and_the_hud_default_to_the_forked_loop():
+    game_src = open(os.path.join(ROOT, "game", "play_game.py")).read()
+    assert ("def clone_pots(ball, pocket, power=450.0, zero_write=False, "
+            "forked=True") in game_src
+    assert 'cmd.append("--forked")' in game_src
+
+    hud_src = open(os.path.join(ROOT, "game", "live_radar.py")).read()
+    assert '"--forked"' in hud_src
+    assert '"--zero-write"' not in hud_src, (
+        "the HUD verifier still asks for the collision-blind ptrace fallback")
+
+
 def test_aim_predict_draws_only_after_a_clean_simulation():
     sys.path.insert(0, ROOT)
     import aim_predict as AP

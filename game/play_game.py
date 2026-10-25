@@ -82,7 +82,8 @@ def clear_pots(rack, group):
     return out
 
 
-def clone_pots(ball, pocket, power=450.0, zero_write=True, angle=None, rack=None):
+def clone_pots(ball, pocket, power=450.0, zero_write=False, forked=True, angle=None,
+               rack=None):
     """The velocity that pots `ball` into `pocket` per the clone, or None."""
     out = "/tmp/pg_%d_%s.json" % (ball, pocket)
     cue = rack[0] if rack and 0 in rack else None
@@ -101,12 +102,16 @@ def clone_pots(ball, pocket, power=450.0, zero_write=True, angle=None, rack=None
                    "--timeout", "5", "--out", out] + shooter_arg
             if zero_write:
                 cmd.append("--zero-write")
+            elif forked:
+                cmd.append("--forked")
         else:
             cmd = [sys.executable, os.path.join(HERE, "aim_predict.py"),
                    "--target", str(ball), "--pocket", pocket,
                    "--power", str(power), "--out", out]
             if zero_write:
                 cmd.append("--zero-write")
+            elif forked:
+                cmd.append("--forked")
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=400)
         if r.returncode == 4:
             continue
@@ -275,8 +280,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rounds", type=int, default=40)
     ap.add_argument("--power", type=float, default=450.0)
-    ap.add_argument("--zero-write", action="store_true", default=True,
-                    help="use zero-write engine for all trajectory simulations (default True)")
+    ap.add_argument("--zero-write", action="store_true",
+                    help="fall back to the zero-write ptrace loop; the default is the "
+                         "forked engine loop (exact, ~1 s per shot)")
     args = ap.parse_args()
 
     pid = int(P.sh("pidof %s" % P.PKG).split()[0])
@@ -320,7 +326,8 @@ def main():
         shot = None
         for pot_cand in pots:
             ball, pocket, angle, pwr, score = pot_cand
-            vel = clone_pots(ball, pocket, angle=angle, power=pwr, rack=rack)
+            vel = clone_pots(ball, pocket, angle=angle, power=pwr, rack=rack,
+                             zero_write=args.zero_write, forked=not args.zero_write)
             log("    ball %d -> %s (angle %.1f, pwr %.0f): %s" % (ball, pocket, angle, pwr, "POTS" if vel else "misses"))
             if vel:
                 shot = (ball, pocket, vel)

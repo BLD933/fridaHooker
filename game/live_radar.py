@@ -10,7 +10,7 @@ Provides REAL-TIME PRE-SHOT PREDICTION and POST-SHOT OUTCOME:
     ACTUALLY did: which balls dropped, whether the cue ball scratched, and
     whether the pre-shot prediction held.
   - Interactive terminal controls (Arrow keys / WASD) to test any angle and power.
-  - On-demand zero-write ground-truth verification (Spacebar / 'v').
+  - On-demand forked engine-loop ground-truth verification (Spacebar / 'v').
 
 Usage:
   python3 game/live_radar.py                 # Live pre-shot + post-shot dashboard
@@ -551,7 +551,7 @@ class LiveHUD:
             self.power = max(100.0, min(1000.0, self.power + d_power))
             self.verified_gt = None
 
-    def trigger_zero_write_verify(self, target_ball, pocket):
+    def trigger_native_verify(self, target_ball, pocket):
         if self.verifying or target_ball is None or pocket is None:
             return
         with self.lock:
@@ -566,14 +566,14 @@ class LiveHUD:
         table = (engine.get("table")
                  if engine and time.time() - engine.get("ts", 0.0) <= 5.0 else None)
         self.verifying = True
-        self.verified_gt = "Verifying natively with pt_call..."
+        self.verified_gt = "Verifying with the forked engine loop..."
 
         def worker():
             out_path = f"/tmp/verify_{target_ball}_{pocket}.json"
             cmd = [
                 sys.executable, os.path.join(HERE, "aim_predict.py"),
                 "--target", str(target_ball), "--pocket", pocket,
-                "--power", str(power), "--out", out_path, "--zero-write",
+                "--power", str(power), "--out", out_path, "--forked",
                 "--verdict-only",
             ]
             # The HUD already knows all of these. The verifier re-validates the
@@ -697,7 +697,7 @@ class LiveHUD:
             hit_line = f"\033[0;34mCUSHION BOUNCE ({eval_res.get('wall', 'NONE')})\033[0m"
             detail_line = f"Hit Cushion at ({eval_res.get('hit_point', (0,0))[0]:.1f}, {eval_res.get('hit_point', (0,0))[1]:.1f})"
 
-        gt_line = f"Engine Zero-Write Ground Truth: \033[1;36m{gt}\033[0m" if gt else "Press [SPACE] to verify shot with Zero-Write Engine"
+        gt_line = f"Engine Forked Ground Truth: \033[1;36m{gt}\033[0m" if gt else "Press [SPACE] to verify shot with the forked engine loop"
 
         # Post-shot verdict, straight from the live rack
         if in_shot:
@@ -806,7 +806,7 @@ def run_interactive_dashboard():
                     with hud.lock:
                         cur_eval = evaluate_shot(hud.rack, hud.angle, hud.power)
                     if cur_eval.get("hit_type") == "ball" and cur_eval.get("pocket"):
-                        hud.trigger_zero_write_verify(cur_eval["target_ball"], cur_eval["pocket"])
+                        hud.trigger_native_verify(cur_eval["target_ball"], cur_eval["pocket"])
                 elif ch == "\x1b":  # Escape sequence for arrow keys
                     seq = sys.stdin.read(2)
                     if seq == "[C":  # Right arrow
