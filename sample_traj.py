@@ -598,6 +598,29 @@ def live_step_args(pid, tid, step):
             return int(g["x20"], 16), int(g["x22"], 16)
     return None, None
 
+def release_detached(dev, pid, tid, base, so, hdr, timeout=10.0):
+    """Reap the detached child and free its shared page. Returns the payload's code.
+
+    The header lives in our own block, so this works even though the payload
+    image that spawned the child is a different load (and its statics died
+    with that page). -1 means the header was already clear.
+    """
+    try:
+        with Call(dev, pid, tid) as c:
+            c.gadget_in(region=(base, base + 0x42F2000))
+            addrs = c.load_so(so)
+            sym = addrs.get("step_loop_release")
+            if not sym:
+                return -98
+            r = c.call(sym, [hdr], timeout=timeout)
+    except Exception as exc:            # noqa: BLE001 - cleanup must not mask a verdict
+        log("  forked: release failed: %s" % (exc,))
+        return -99
+    if r is not None and r >= 1 << 63:  # x0 is reported unsigned
+        r -= 1 << 64
+    return r
+
+
 def run(args):
     global _pid
     hook = hooker.Hook(P.PKG)
@@ -663,7 +686,8 @@ def run(args):
     real_ptrs = []
     restored = {"done": False}
     zero_write = {"on": bool(args.zero_write), "proc": None}
-    forked = {"on": bool(args.forked)}
+    forked = {"on": bool(args.forked or args.detached),
+              "detach": bool(args.detached)}
     # Both native-loop modes run the clone loop themselves: the game's own step is
     # not the one integrating, so the rack never needs freezing and the parent's
     # array must never be redirected.
@@ -1099,42 +1123,87 @@ def run(args):
             # -- not the array, not a gate byte, not a ball struct -- so the pot's
             # scene side effects (node re-parenting, setVertexZ:) die with the
             # child, and ball-ball collisions are the engine's, not a model's.
+            #
+            # --detached returns from the call right after the clone and polls the
+            # child's shared page from here, so the physics thread is stopped for
+            # microseconds rather than the whole integration.  The header lives in
+            # the block's unused pointer-array slot; the shm page must be read
+            # BEFORE the release, because the release unmaps it.
             ticks = int(args.timeout / 0.05)
             eng = resolve_engine()
             if not eng:
                 raise SystemExit("could not read engine argument (x20 at step+0x7c)")
             dt_bits = struct.unpack("<Q", struct.pack("<d", 0.05))[0]
+            detach = forked["detach"]
+            hdr = blk + PTRS_OFF
             log("  forked: driving the engine's step() loop on clones inside a "
-                "child (engine %#x, max %d ticks)..." % (eng, ticks))
+                "%s child (engine %#x, max %d ticks)..."
+                % ("detached" if detach else "forked", eng, ticks))
             so = build_step_loop()
             t0 = time.time()
             with Call(dev, pid, tid) as c:
                 c.gadget_in(region=(base, base + 0x42F2000))
                 addrs = c.load_so(so)
-                sym = addrs.get("step_loop_forked")
+                sym_name = ("step_loop_forked_detached" if detach
+                            else "step_loop_forked")
+                sym = addrs.get(sym_name)
                 if not sym:
-                    raise SystemExit("step_loop_forked is not exported by %s" % so)
+                    raise SystemExit("%s is not exported by %s" % (sym_name, so))
+                t1 = time.time()
                 ran = c.call(sym, [eng, step, blk + SHOT_OFF, blk, array,
-                                   ticks, dt_bits, blk],
-                             timeout=args.timeout + 25.0)
-            elapsed = time.time() - t0
+                                   ticks, dt_bits, hdr if detach else blk],
+                             timeout=(10.0 if detach else args.timeout + 25.0))
+                t_ret = time.time() - t1
+            t_exit = time.time() - t0
             if ran is not None and ran >= 1 << 63:      # x0 is reported unsigned
                 ran -= 1 << 64
-            if ran == -4:
-                raise SystemExit("the forked child never finished (killed); the "
-                                 "game is untouched")
-            if ran == -5:
-                raise SystemExit("the forked child exited without writing a result")
-            if ran is not None and ran <= -100:
-                raise SystemExit("the forked child died on signal %d; the game is "
-                                 "untouched" % ((-ran) - 100))
-            if ran is None or ran < 0:
-                raise SystemExit("the fork loop refused: %r" % (ran,))
+            if detach:
+                shm = cpid = 0
+                if ran == 0:
+                    hb = mem_read(pid, dev, hdr, 16)
+                    if hb:
+                        shm, cpid = struct.unpack("<QQ", hb)
+                if ran != 0 or not shm or not cpid:
+                    raise SystemExit("the detached fork refused: %r" % (ran,))
+                log("  forked: setup %.3f s, call %.3f s, teardown %.3f s; "
+                    "child %d integrates %#x"
+                    % (t1 - t0, t_ret, t_exit - t_ret, cpid, shm))
+                deadline = time.time() + args.timeout + 10.0
+                state = -1
+                while time.time() < deadline:
+                    blob = mem_read(pid, dev, shm, 4)
+                    if blob:
+                        state = struct.unpack("<i", blob)[0]
+                    if state != -1:
+                        break
+                    time.sleep(0.03)
+                if state <= 0:               # child_step always runs >= 1 tick
+                    rel = release_detached(dev, pid, tid, base, so, hdr)
+                    raise SystemExit("the detached child produced no result "
+                                     "(released: %r)" % (rel,))
+                ran = state
+                elapsed = time.time() - t0
+                data = mem_read(pid, dev, shm + 16, BLOCK)
+                rel = release_detached(dev, pid, tid, base, so, hdr)
+                if rel < 0:
+                    log("  forked: release returned %r (header already clear)" % (rel,))
+            else:
+                elapsed = t_ret
+                if ran == -4:
+                    raise SystemExit("the forked child never finished (killed); the "
+                                     "game is untouched")
+                if ran == -5:
+                    raise SystemExit("the forked child exited without writing a result")
+                if ran is not None and ran <= -100:
+                    raise SystemExit("the forked child died on signal %d; the game is "
+                                     "untouched" % ((-ran) - 100))
+                if ran is None or ran < 0:
+                    raise SystemExit("the fork loop refused: %r" % (ran,))
+                # The payload copied the child's final clones into the block, so
+                # the same read the verdict-only path uses answers the pot question.
+                data = mem_read(pid, dev, blk, BLOCK)
             log("  forked: %d tick(s) in %.3f s (%.2f ms/tick)"
                 % (ran, elapsed, elapsed / max(ran, 1) * 1000.0))
-            # The payload copied the child's final clones into the block, so the
-            # same read the verdict-only path uses answers the pot question.
-            data = mem_read(pid, dev, blk, BLOCK)
             final = unpack_block(data) if data else None
             if final is None:
                 raise SystemExit("could not read the clone block back")
@@ -1393,6 +1462,12 @@ def main():
                          "written -- not the array, not a gate byte, not a ball struct "
                          "-- and the pot's scene side effects die with the child. This "
                          "is the exact fast path; about a second per shot.")
+    ap.add_argument("--detached", action="store_true",
+                    help="with --forked: return from the ptrace call as soon as the "
+                         "child is cloned, then poll its shared result page from here. "
+                         "The physics thread is stopped for microseconds instead of "
+                         "the whole integration, so repeated runs do not freeze the "
+                         "game. Implies --forked.")
     ap.add_argument("--zero-write", action="store_true",
                     help="fallback: run the ball loop over the clone block by "
                          "ptrace-injecting the array BASE at the fetch, instead of "
@@ -1437,6 +1512,9 @@ def main():
     if args.forked and args.zero_write:
         ap.error("--forked and --zero-write are two answers to the same question; "
                  "pick one")
+    if args.detached and args.zero_write:
+        ap.error("--detached is a --forked modifier; it cannot be used with "
+                 "--zero-write")
     global _scratch
     _scratch = tempfile.mkdtemp(prefix="traj_")
     try:

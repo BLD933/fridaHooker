@@ -169,10 +169,15 @@ def test_play_game_and_the_hud_default_to_the_forked_loop():
             "forked=True") in game_src
     assert 'cmd.append("--forked")' in game_src
 
+    # The HUD's exact verdict now comes from the persistent verifier daemon,
+    # which always runs the detached forked loop (never the zero-write
+    # fallback, whose collisions are a model's rather than the engine's).
     hud_src = open(os.path.join(ROOT, "game", "live_radar.py")).read()
-    assert '"--forked"' in hud_src
+    assert '"engine_verifier.py"' in hud_src
     assert '"--zero-write"' not in hud_src, (
         "the HUD verifier still asks for the collision-blind ptrace fallback")
+    ver_src = open(os.path.join(ROOT, "game", "engine_verifier.py")).read()
+    assert 'self.syms["step_loop_forked_detached"]' in ver_src
 
 
 def test_aim_predict_draws_only_after_a_clean_simulation():
@@ -334,9 +339,11 @@ def test_run_sim_forwards_the_live_table():
 
 def test_the_hud_passes_its_live_table_to_the_verifier():
     src = open(os.path.join(ROOT, "game", "live_radar.py")).read()
-    assert 'cmd += ["--engine", hex(table)]' in src
-    assert 'engine.get("table")' in src
-    assert 'engine.get("ts", 0.0) <= 5.0' in src, (
+    assert '"--engine", hex(snap["table"])' in src, (
+        "the daemon must start on the table the HUD sampled")
+    assert '"engine": hex(snap["table"])' in src, (
+        "a table change must ride along with every request")
+    assert 'engine.get("ts", 0.0) > 5.0' in src, (
         "a Table from a stale sampler sample must not be used")
 
 

@@ -174,6 +174,7 @@ static int child_step(unsigned long table,
     }
 
     copy_bytes((unsigned char *)shm + 16, clones, NBALLS * BALL);
+    asm volatile("dmb ish" ::: "memory");
     *(volatile int *)shm = ran;
     return ran;
 }
@@ -239,4 +240,122 @@ int step_loop_forked(unsigned long table,
     if (ran < 0)
         return -5;                              /* child never wrote */
     return ran;
+}
+
+/* ---------------------------------------------------------------------------
+ * Detached variant: the parent returns as soon as the child is cloned.
+ *
+ * step_loop_forked holds the physics thread inside the call for the whole
+ * integration (~1 s), which is a visible freeze if the HUD asks repeatedly.
+ * Here the parent publishes the shared page and the child's pid into a header
+ * buffer the caller owns (`out`) and returns 0 within microseconds.  The
+ * caller polls the status word from outside; the child's final clones land in
+ * the shared page at +16.  The engine keeps stepping the real rack in the
+ * parent while the child integrates its own copy, which is safe for the same
+ * reason the waiting variant is: the child's pages are copy-on-write.
+ *
+ * One detached run per loaded image.  A child that outlived its request is
+ * reaped (and killed) at the start of the next detached run, and
+ * step_loop_release() does the same on demand, so a caller that polls until
+ * the status flips and then releases leaves neither a zombie nor a page.
+ *
+ * Header layout (`out`): [0] shared page, [8] child pid; a zero page means
+ * there is nothing to release.  Status word at shm+0: -1 while running, then
+ * the tick count; finals at shm+16.
+ * ------------------------------------------------------------------------- */
+static long g_shm;
+static long g_child;
+
+static void reap_last(void)
+{
+    int status = 0;
+    long r;
+    if (g_child) {
+        r = syscall6(SYS_wait4, g_child, (long)&status, WNOHANG, 0, 0, 0);
+        if (r == 0) {                          /* still running: abandon it */
+            syscall6(SYS_kill, g_child, SIGKILL, 0, 0, 0, 0);
+            syscall6(SYS_wait4, g_child, (long)&status, 0, 0, 0, 0);
+        }
+        g_child = 0;
+    }
+    if (g_shm) {
+        syscall6(SYS_munmap, g_shm, SHM_SIZE, 0, 0, 0, 0);
+        g_shm = 0;
+    }
+}
+
+int step_loop_forked_detached(unsigned long table,
+                              void (*step)(unsigned long, void *, int),
+                              unsigned char *ctx,
+                              unsigned long clones,
+                              unsigned long *array,
+                              int ticks,
+                              unsigned long dt_bits,
+                              unsigned long *out)
+{
+    volatile unsigned char *shm;
+    long pid, shm_addr;
+
+    if (!table || !step || !ctx || !clones || !array || !out || ticks <= 0)
+        return -3;
+
+    reap_last();
+
+    shm_addr = syscall6(SYS_mmap, 0, SHM_SIZE, PROT_RW,
+                        MAP_SHARED_ANON, -1, 0);
+    if (shm_addr < 0 && shm_addr > -4096)
+        return -2;
+    shm = (volatile unsigned char *)shm_addr;
+    *(volatile int *)shm = -1;
+
+    pid = syscall6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+    if (pid == 0) {
+        child_step(table, step, ctx, (const unsigned char *)clones,
+                   array, ticks, dt_bits, shm);
+        syscall6(SYS_munmap, shm_addr, SHM_SIZE, 0, 0, 0, 0);
+        syscall6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+        for (;;) { }
+    }
+    if (pid < 0) {
+        syscall6(SYS_munmap, shm_addr, SHM_SIZE, 0, 0, 0, 0);
+        return (int)pid;
+    }
+
+    out[0] = (unsigned long)shm_addr;
+    out[1] = (unsigned long)pid;
+    asm volatile("dmb ish" ::: "memory");
+    g_shm = shm_addr;
+    g_child = pid;
+    return 0;
+}
+
+/* Reap the child and free its shared page.  Returns 0 when the child had
+ * already finished, 1 when it had to be killed, -1 when the header held
+ * nothing (already released), -3 on a bad pointer.  Safe to call twice. */
+int step_loop_release(unsigned long *out)
+{
+    int status = 0, killed = 0;
+    long shm_addr, pid, r;
+
+    if (!out)
+        return -3;
+    shm_addr = (long)out[0];
+    pid = (long)out[1];
+    if (!shm_addr || !pid)
+        return -1;
+
+    r = syscall6(SYS_wait4, pid, (long)&status, WNOHANG, 0, 0, 0);
+    if (r == 0) {
+        syscall6(SYS_kill, pid, SIGKILL, 0, 0, 0, 0);
+        syscall6(SYS_wait4, pid, (long)&status, 0, 0, 0, 0);
+        killed = 1;
+    }
+    syscall6(SYS_munmap, shm_addr, SHM_SIZE, 0, 0, 0, 0);
+    out[0] = 0;
+    out[1] = 0;
+    if (g_child == pid) {
+        g_child = 0;
+        g_shm = 0;
+    }
+    return killed;
 }

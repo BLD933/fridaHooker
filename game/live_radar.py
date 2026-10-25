@@ -10,7 +10,10 @@ Provides REAL-TIME PRE-SHOT PREDICTION and POST-SHOT OUTCOME:
     ACTUALLY did: which balls dropped, whether the cue ball scratched, and
     whether the pre-shot prediction held.
   - Interactive terminal controls (Arrow keys / WASD) to test any angle and power.
-  - On-demand forked engine-loop ground-truth verification (Spacebar / 'v').
+  - Automatic forked engine-loop ground truth: once the aim (angle, power and
+    rack) holds still for ~0.35 s, the shot is run on the engine's own copies in
+    a background daemon and the exact verdict is shown with its age.  It goes
+    stale the moment the aim or the rack moves.  Spacebar forces one now.
 
 Usage:
   python3 game/live_radar.py                 # Live pre-shot + post-shot dashboard
@@ -34,8 +37,12 @@ sys.path.insert(0, HERE)
 
 import predict_shot as P
 import sample_traj as ST
+import game.engine_verifier as EV
 from game.aim_solver import solve_polar_sweep, evaluate_shot, judge_shot, POWERS
 from game.shot_state import ShotStateReader
+
+EXACT_SOCKET = "/tmp/fridahooker_verify.sock"
+EXACT_LOG = "/tmp/fridahooker_verify.log"
 
 # Screen to table world affine transformation constants (fit_screen.py)
 SCREEN_W, SCREEN_H = 1600.0, 720.0
@@ -186,6 +193,53 @@ def read_rack(pid, tid, step, fetch, force_discover=False):
 def rack_ok(rack):
     """A rack worth handing to the solver: the cue plus at least one object ball."""
     return bool(rack) and 0 in rack and len(rack) >= 2
+
+
+def exact_shot_key(angle, power, rack):
+    """What a verdict is a verdict ABOUT: the aim, the power and the rack.
+
+    Quantised, because the engine's aim jitters in the last decimals while the
+    stick is merely held; the exact angle and power are still what is sent for
+    the shot, this key is only how the HUD decides "same shot" vs "moved".
+    """
+    if not rack:
+        return None
+    rows = ((int(bid), float(b.get("x", 0.0)), float(b.get("y", 0.0)),
+             int(b.get("state", 0))) for bid, b in rack.items())
+    return (round(float(angle) % 360.0, 1) % 360.0,
+            round(float(power), 0),
+            EV.rack_digest(rows))
+
+
+def exact_verdict_text(r):
+    potted = r.get("potted") or []
+    if r.get("scratch"):
+        return "SCRATCH -- cue ball potted"
+    if potted:
+        return "POT " + ", ".join("#%d" % b for b in potted)
+    if r.get("no_shot"):
+        return "NO SHOT -- nothing moves"
+    return "NO POT -- %d moved, none potted" % len(r.get("moved") or [])
+
+
+def exact_hud_value(result, pending, error, msg, key_matches, age):
+    """One line for the HUD: the exact verdict, dimmed once it stops applying."""
+    if pending:
+        return "\033[1;36msolving this shot on the forked copies...\033[0m"
+    if error:
+        return "\033[1;33m%s  (retrying)\033[0m" % error
+    if result is None:
+        return "\033[0;90m%s\033[0m" % (msg or "waiting for a steady aim...")
+    text = exact_verdict_text(result)
+    tail = "%d ticks, %.0f ms" % (result.get("ticks", 0), result.get("total_ms", 0.0))
+    if key_matches:
+        color = ("\033[1;31m" if result.get("scratch")
+                 else "\033[1;32m" if result.get("potted") else "\033[1;33m")
+        return "%s%s  |  %s, %.1f s ago\033[0m" % (color, text, tail, age)
+    req = result.get("requested") or (None, None)
+    return ("\033[0;90m%s  |  %s, %.1f° @ %.0f, %.1f s ago"
+            "  (stale: aim/rack moved)\033[0m"
+            % (text, tail, req[0] or 0.0, req[1] or 0.0, age))
 
 
 def load_live_rack(pid=None):
@@ -487,13 +541,253 @@ class EngineSampler(threading.Thread):
         self.running = False
 
 
+class ExactVerifier(threading.Thread):
+    """Asks the persistent forked verifier for the shot currently being aimed.
+
+    The expensive one-time work -- engine base, gadget scan, the payload's
+    load, the verified array and Table -- is paid once by `game/engine_verifier.py`
+    running in its own process.  This thread only decides WHEN to ask, so a
+    verdict costs the physics thread a ~90 ms stop instead of the old per-press
+    ~3.6 s subprocess, and the display follows the aim instead of a keypress.
+
+    A request is sent once the angle, the power and the RACK have been unchanged
+    for `settle` seconds.  The rack is part of the identity because a verdict
+    from before a ball moved is not about this shot; the same key is never sent
+    twice, and a changed key re-arms the trigger.  A failed request backs off
+    and the daemon is restarted (it keeps the target pid, so a game restart is
+    exactly a restart trigger).
+    """
+
+    def __init__(self, hud, settle=0.35, interval=0.1):
+        super().__init__(daemon=True)
+        self.hud = hud
+        self.settle = settle
+        self.interval = interval
+        self.running = True
+        self.force_now = False
+        self.proc = None
+        self._daemon_ids = None
+        self.socket = EXACT_SOCKET
+        self._seen_key = None
+        self._stable_since = 0.0
+        self._last_verified = None
+        self._retry_at = 0.0
+        self._backoff = 2.0
+        self._log = None
+
+    def force(self):
+        """Verify the current aim on the next tick, settled or not (SPACE)."""
+        self.force_now = True
+
+    def stop(self):
+        self.running = False
+
+    def kill_daemon(self):
+        """Last resort on exit: a request stuck longer than the join timeout."""
+        proc, self.proc = self.proc, None
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+
+    # ---------------------------------------------------------------- loop
+
+    def run(self):
+        while self.running:
+            t0 = time.time()
+            try:
+                self._tick()
+            except Exception as exc:        # noqa: BLE001 - never kill the HUD
+                self._publish(pending=False,
+                              error=str(exc) or exc.__class__.__name__)
+                time.sleep(1.0)
+            time.sleep(max(0.02, self.interval - (time.time() - t0)))
+        self._stop_daemon()
+
+    def _tick(self):
+        snap = self._snapshot()
+        if snap is None:
+            self._seen_key = None
+            self._stable_since = 0.0
+            return
+        key = snap["key"]
+        now = time.time()
+        if key != self._seen_key:
+            self._seen_key = key
+            self._stable_since = now
+        forced = self.force_now
+        if forced:
+            self.force_now = False
+        settled = now - self._stable_since >= self.settle
+        if not (forced or settled):
+            return
+        if not forced and (key == self._last_verified or now < self._retry_at):
+            return
+        self._verify(snap)
+
+    def _snapshot(self):
+        """The shot as it stands, or None when there is nothing safe to ask."""
+        hud = self.hud
+        with hud.lock:
+            if hud.tracker.in_shot:
+                return None
+            rack = dict(hud.rack) if hud.rack else None
+            if not rack_ok(rack) or rack[0].get("state") != 1:
+                return None
+            angle, power = hud.angle, hud.power
+            engine = dict(hud.engine_state) if hud.engine_state else None
+            pid, tid, step, fetch = hud.pid, hud.tid, hud.step, hud.fetch
+        if not (pid and tid and step):
+            return None
+        now = time.time()
+        # A stale Table pointer is the one input that can kill MCRenderer; the
+        # sampler refreshes it 20 times a second, so a >5 s old one means the
+        # shot object is gone, not that the table is quiet.
+        if not engine or now - engine.get("ts", 0.0) > 5.0 or not engine.get("table"):
+            return None
+        array = P.cached_array(pid, step)
+        if not array:
+            return None
+        return {"pid": pid, "tid": tid, "step": step, "fetch": fetch,
+                "array": array, "table": engine["table"], "rack": rack,
+                "angle": angle, "power": power,
+                "key": exact_shot_key(angle, power, rack)}
+
+    # ---------------------------------------------------------------- request
+
+    def _verify(self, snap):
+        self._publish(pending=True, error=None)
+        try:
+            if not self._ensure_daemon(snap):
+                raise EV.VerifyError("the verifier did not come up")
+            req = {
+                "op": "verify",
+                "pid": snap["pid"],
+                "array": hex(snap["array"]),
+                "engine": hex(snap["table"]),
+                "rack": {str(bid): {"x": float(b["x"]), "y": float(b["y"]),
+                                    "state": int(b["state"])}
+                         for bid, b in snap["rack"].items()},
+                "angle": float(snap["angle"]),
+                "power": float(snap["power"]),
+            }
+            resp = EV.request(self.socket, req, timeout=30.0)
+            if not resp.get("ok"):
+                raise EV.VerifyError(resp.get("error") or "the verifier refused")
+        except Exception as exc:            # noqa: BLE001 - shown, then retried
+            msg = str(exc) or exc.__class__.__name__
+            if isinstance(exc, OSError) or "pid changed" in msg:
+                self._stop_daemon()         # a fresh process answers a fresh pid
+            self._last_verified = None
+            self._retry_at = time.time() + self._backoff
+            self._backoff = min(30.0, self._backoff * 2.0)
+            self._publish(pending=False, error=msg)
+            return
+        resp = dict(resp)
+        resp["requested"] = (snap["angle"], snap["power"])
+        self._last_verified = snap["key"]
+        self._retry_at = 0.0
+        self._backoff = 2.0
+        self._publish(pending=False, result=resp, key=snap["key"])
+
+    def _ensure_daemon(self, snap):
+        ids = (snap["pid"], snap["tid"], snap["step"], snap["fetch"])
+        if self.proc is not None:
+            if self.proc.poll() is not None:
+                rc = self.proc.returncode
+                self.proc = None
+                self._publish(pending=True,
+                              msg="verifier exited (%s); restarting..." % rc)
+            elif self._daemon_ids != ids:
+                self._stop_daemon()         # a new pid/thread/step is a new daemon
+            else:
+                try:
+                    ping = EV.request(self.socket, {"op": "ping"}, timeout=2.0)
+                except Exception:           # noqa: BLE001 - socket not up yet
+                    ping = None
+                if ping and ping.get("pid") == snap["pid"]:
+                    return True
+                self._stop_daemon()
+        return self._spawn(snap)
+
+    def _spawn(self, snap):
+        self._publish(pending=True,
+                      msg="starting the forked verifier for engine %#x..."
+                          % snap["table"])
+        cmd = [
+            sys.executable, os.path.join(HERE, "game", "engine_verifier.py"),
+            "--pid", str(snap["pid"]), "--tid", str(snap["tid"]),
+            "--step", hex(snap["step"]), "--fetch", hex(snap["fetch"]),
+            "--array", hex(snap["array"]), "--engine", hex(snap["table"]),
+            "--socket", self.socket, "--timeout", "15.0",
+        ]
+        if self._log is None:
+            self._log = open(EXACT_LOG, "ab")
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                     stderr=self._log)
+        self._daemon_ids = (snap["pid"], snap["tid"], snap["step"], snap["fetch"])
+        deadline = time.time() + 30.0
+        while time.time() < deadline and self.running:
+            if self.proc.poll() is not None:
+                rc = self.proc.returncode
+                self.proc = None
+                raise EV.VerifyError(
+                    "verifier failed to start (exit %d); see %s" % (rc, EXACT_LOG))
+            try:
+                ping = EV.request(self.socket, {"op": "ping"}, timeout=2.0)
+                if ping.get("ok"):
+                    return True
+            except Exception:               # noqa: BLE001 - not listening yet
+                pass
+            time.sleep(0.25)
+        self._stop_daemon()
+        raise EV.VerifyError("the verifier was not ready in 30 s; see %s" % EXACT_LOG)
+
+    def _stop_daemon(self):
+        proc, self.proc = self.proc, None
+        self._daemon_ids = None
+        if proc is None:
+            return
+        try:
+            EV.request(self.socket, {"op": "shutdown"}, timeout=3.0)
+        except Exception:                   # noqa: BLE001 - it may already be gone
+            pass
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def _publish(self, pending=None, result=None, key=None, msg=None, error=None):
+        with self.hud.lock:
+            hud = self.hud
+            if pending is not None:
+                hud.exact_pending = pending
+            if result is not None:
+                hud.exact_result = result
+                hud.exact_key = key
+                hud.exact_ts = time.time()
+                hud.exact_error = None
+                hud.exact_msg = None
+            if msg is not None:
+                hud.exact_msg = msg
+            if error is not None:
+                hud.exact_error = error
+
+
 class LiveHUD:
     def __init__(self):
         self.rack, self.pid, self.tid, self.step, self.fetch = load_live_rack()
         self.angle = 0.0
         self.power = 600.0
-        self.verified_gt = None
-        self.verifying = False
+        self.exact = None               # ExactVerifier, started by the dashboard
+        self.exact_result = None        # last successful verdict
+        self.exact_key = None           # the (angle, power, rack) it answers
+        self.exact_ts = 0.0
+        self.exact_pending = False
+        self.exact_msg = None
+        self.exact_error = None
         self.lock = threading.Lock()
         self.last_touch_time = 0.0
         self.tracker = ShotTracker()
@@ -541,7 +835,6 @@ class LiveHUD:
                     dy = wy - cue["y"]
                     if math.hypot(dx, dy) > 2.0:
                         self.angle = (math.degrees(math.atan2(dy, dx)) + 360.0) % 360.0
-            self.verified_gt = None
 
     def nudge(self, d_angle=0.0, d_power=0.0):
         """Keyboard test input, overriding the engine values for a moment."""
@@ -549,70 +842,16 @@ class LiveHUD:
             self.manual_until = time.time() + 2.5
             self.angle = (self.angle + d_angle) % 360.0
             self.power = max(100.0, min(1000.0, self.power + d_power))
-            self.verified_gt = None
 
-    def trigger_native_verify(self, target_ball, pocket):
-        if self.verifying or target_ball is None or pocket is None:
-            return
-        with self.lock:
-            pid, tid, step, fetch = self.pid, self.tid, self.step, self.fetch
-            power = self.power
-            engine = dict(self.engine_state) if self.engine_state else None
-        array = P.cached_array(pid, step) if (pid and step) else None
-        # step()'s x0 is the Table, and it is per-RACK. This sample was validated
-        # against the live GameManager and aim holder moments ago, so it cannot be
-        # the previous table's freed pointer -- the one that killed MCRenderer on
-        # tick 0 when the verifier fell back to its pid+step cache.
-        table = (engine.get("table")
-                 if engine and time.time() - engine.get("ts", 0.0) <= 5.0 else None)
-        self.verifying = True
-        self.verified_gt = "Verifying with the forked engine loop..."
-
-        def worker():
-            out_path = f"/tmp/verify_{target_ball}_{pocket}.json"
-            cmd = [
-                sys.executable, os.path.join(HERE, "aim_predict.py"),
-                "--target", str(target_ball), "--pocket", pocket,
-                "--power", str(power), "--out", out_path, "--forked",
-                "--verdict-only",
-            ]
-            # The HUD already knows all of these. The verifier re-validates the
-            # array and the Table, so a stale address is a fallback rather than a
-            # wrong answer.
-            if pid:
-                cmd += ["--pid", str(pid)]
-            if tid:
-                cmd += ["--tid", str(tid)]
-            if step:
-                cmd += ["--step", hex(step)]
-            if fetch:
-                cmd += ["--fetch", hex(fetch)]
-            if array:
-                cmd += ["--array", hex(array)]
-            if table:
-                cmd += ["--engine", hex(table)]
-            r = subprocess.run(cmd, capture_output=True, text=True)
-            if r.returncode == 4:
-                res = "NO SHOT: engine did not step clones (retry)"
-            elif r.returncode != 0:
-                res = "VERIFY FAILED (exit %d)" % r.returncode
-            elif "target potted: yes" in r.stdout:
-                res = "CONFIRMED POT"
-            elif "target potted: no" in r.stdout:
-                res = "MISS"
-            else:
-                res = "VERIFY FAILED (no verdict)"
-            with self.lock:
-                self.verified_gt = res
-                self.verifying = False
-
-        threading.Thread(target=worker, daemon=True).start()
+    def trigger_exact_verify(self):
+        """SPACE: ask for the exact verdict now, without waiting to settle."""
+        if self.exact:
+            self.exact.force()
 
     def draw_hud(self, heatmap, candidates):
         with self.lock:
             angle = self.angle
             power = self.power
-            gt = self.verified_gt
             rack = dict(self.rack) if self.rack else {}
             outcome = self.tracker.outcome
             in_shot = self.tracker.in_shot
@@ -621,6 +860,12 @@ class LiveHUD:
             engine = dict(self.engine_state) if self.engine_state else None
             engine_error = self.engine_error
             manual_until = self.manual_until
+            exact_result = dict(self.exact_result) if self.exact_result else None
+            exact_key = self.exact_key
+            exact_ts = self.exact_ts
+            exact_pending = self.exact_pending
+            exact_msg = self.exact_msg
+            exact_error = self.exact_error
 
         manual = time.time() < manual_until
         if engine and not manual:
@@ -697,7 +942,11 @@ class LiveHUD:
             hit_line = f"\033[0;34mCUSHION BOUNCE ({eval_res.get('wall', 'NONE')})\033[0m"
             detail_line = f"Hit Cushion at ({eval_res.get('hit_point', (0,0))[0]:.1f}, {eval_res.get('hit_point', (0,0))[1]:.1f})"
 
-        gt_line = f"Engine Forked Ground Truth: \033[1;36m{gt}\033[0m" if gt else "Press [SPACE] to verify shot with the forked engine loop"
+        key_matches = (exact_key is not None
+                       and exact_key == exact_shot_key(angle, power, rack))
+        gt_line = exact_hud_value(
+            exact_result, exact_pending, exact_error, exact_msg, key_matches,
+            time.time() - exact_ts if exact_ts else 0.0)
 
         # Post-shot verdict, straight from the live rack
         if in_shot:
@@ -748,7 +997,7 @@ class LiveHUD:
             f" ─────────────────────────────────────────────────────────────────────────────\n"
             f"  PREDICTED IMPACT: {hit_line}\n"
             f"  TRAJECTORY DATA : {detail_line}\n"
-            f"  GROUND TRUTH    : {gt_line}\n"
+            f"  EXACT ENGINE    : {gt_line}\n"
             f" ─────────────────────────────────────────────────────────────────────────────\n"
             f"  LAST SHOT       : {shot_line}\n"
             f"  SHOT DETAIL     : {shot_detail}\n"
@@ -756,7 +1005,7 @@ class LiveHUD:
             f"  [360° POLAR RADAR BAND] (▲ = Your Aim Direction):\n"
             f"{render_ascii_radar(heatmap, angle)}\n"
             f" ─────────────────────────────────────────────────────────────────────────────\n"
-            f"  KEY CONTROLS: [←/→] Aim Angle  [↑/↓] Power  [SPACE] Native Verify  [Q] Exit\n"
+            f"  KEY CONTROLS: [←/→] Aim Angle  [↑/↓] Power  [SPACE] Exact Verify Now  [Q] Exit\n"
         )
         sys.stdout.flush()
 
@@ -772,6 +1021,9 @@ def run_interactive_dashboard():
 
     sampler = EngineSampler(hud)
     sampler.start()
+
+    hud.exact = ExactVerifier(hud)
+    hud.exact.start()
 
     touch = TouchListener(hud.on_touch)
     touch.start()
@@ -803,10 +1055,7 @@ def run_interactive_dashboard():
                 if ch in ("q", "Q"):
                     break
                 elif ch == " ":
-                    with hud.lock:
-                        cur_eval = evaluate_shot(hud.rack, hud.angle, hud.power)
-                    if cur_eval.get("hit_type") == "ball" and cur_eval.get("pocket"):
-                        hud.trigger_native_verify(cur_eval["target_ball"], cur_eval["pocket"])
+                    hud.trigger_exact_verify()
                 elif ch == "\x1b":  # Escape sequence for arrow keys
                     seq = sys.stdin.read(2)
                     if seq == "[C":  # Right arrow
@@ -829,6 +1078,11 @@ def run_interactive_dashboard():
     finally:
         watcher.stop()
         sampler.stop()
+        if hud.exact:
+            hud.exact.stop()
+            hud.exact.join(timeout=3.0)
+            if hud.exact.is_alive():
+                hud.exact.kill_daemon()
         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old_term)
         touch.stop()
         sys.stdout.write("\n\033[0m")
