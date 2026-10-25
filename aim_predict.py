@@ -26,13 +26,14 @@ R_BALL = 3.80048
 # the ball's CENTRE can reach: a centre whose y is under -(HW - R) has already
 # struck the cushion.  A ball aimed at (-127, -63.5) therefore bounces off the
 # bottom rail a few units short of the corner -- measured, not assumed: ball 2 at
-# (-90.67,-50.92) aimed at the TL vertex crossed the touch line y=-59.7 at
+# (-90.67,-50.92) aimed at the BL vertex crossed the touch line y=-59.7 at
 # x=-117.4 and bounced, and the jaw starts at about x=-117.
 #
 # The reachable aim point is the vertex pulled in by one radius on each rail.
-POCKETS = {"TL": (-HL + R_BALL, -HW + R_BALL), "TR": (HL - R_BALL, -HW + R_BALL),
-           "BL": (-HL + R_BALL, HW - R_BALL), "BR": (HL - R_BALL, HW - R_BALL),
-           "TM": (0.0, -HW + R_BALL), "BM": (0.0, HW - R_BALL)}
+# Names follow the rendered table: +y is screen-up, so "top" pockets have y > 0.
+POCKETS = {"TL": (-HL + R_BALL, HW - R_BALL), "TR": (HL - R_BALL, HW - R_BALL),
+           "BL": (-HL + R_BALL, -HW + R_BALL), "BR": (HL - R_BALL, -HW + R_BALL),
+           "TM": (0.0, HW - R_BALL), "BM": (0.0, -HW + R_BALL)}
 
 
 def line_clear(rack, x0, y0, x1, y1, skip):

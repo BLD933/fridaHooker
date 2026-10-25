@@ -13,14 +13,15 @@ R_BALL = 3.80048
 R2 = 2 * R_BALL
 R2_SQ = R2 * R2
 
-# Reachable pocket aim points (pulled inward by 1 ball radius from table corners)
+# Reachable pocket aim points (pulled inward by 1 ball radius from table corners).
+# Names follow the rendered table: +y is screen-up, so "top" pockets have y > 0.
 POCKETS = {
-    "TL": (-HL + R_BALL, -HW + R_BALL),
-    "TR": (HL - R_BALL, -HW + R_BALL),
-    "BL": (-HL + R_BALL, HW - R_BALL),
-    "BR": (HL - R_BALL, HW - R_BALL),
-    "TM": (0.0, -HW + R_BALL),
-    "BM": (0.0, HW - R_BALL),
+    "TL": (-HL + R_BALL, HW - R_BALL),
+    "TR": (HL - R_BALL, HW - R_BALL),
+    "BL": (-HL + R_BALL, -HW + R_BALL),
+    "BR": (HL - R_BALL, -HW + R_BALL),
+    "TM": (0.0, HW - R_BALL),
+    "BM": (0.0, -HW + R_BALL),
 }
 
 # Effective pocket capture radii
@@ -31,15 +32,19 @@ POCKET_RADII = {
 }
 
 POWERS = (200.0, 400.0, 600.0, 800.0, 1000.0)
+MAX_CUT_DEG = 81.37          # cos(81.37) = 0.15, the sweep's thin-glance limit
+MIN_POWER_FLOOR = 150.0      # same floor the sweep uses
 
 
-def line_is_clear(rack, x0, y0, x1, y1, skip_id=-1, skip_cue=True):
-    """True if line segment from (x0, y0) to (x1, y1) does not collide with balls."""
+def first_blocker(rack, x0, y0, x1, y1, skip_id=-1, skip_cue=True):
+    """The first ball on the segment, or None. Ball 0 means the cue ball."""
     dx = x1 - x0
     dy = y1 - y0
     l2 = dx * dx + dy * dy
     if l2 <= 1e-9:
-        return True
+        return None
+    best = None
+    best_f = 2.0
     for bid, b in rack.items():
         if bid == skip_id:
             continue
@@ -49,14 +54,19 @@ def line_is_clear(rack, x0, y0, x1, y1, skip_id=-1, skip_cue=True):
             continue
         bx, by = b["x"], b["y"]
         f = ((bx - x0) * dx + (by - y0) * dy) / l2
-        if f <= 0.0 or f >= 1.0:
+        if f <= 0.0 or f >= 1.0 or f >= best_f:
             continue
         px = x0 + f * dx
         py = y0 + f * dy
         dist_sq = (bx - px) ** 2 + (by - py) ** 2
         if dist_sq < (R2 - 1e-6) ** 2:
-            return False
-    return True
+            best, best_f = bid, f
+    return best
+
+
+def line_is_clear(rack, x0, y0, x1, y1, skip_id=-1, skip_cue=True):
+    """True if line segment from (x0, y0) to (x1, y1) does not collide with balls."""
+    return first_blocker(rack, x0, y0, x1, y1, skip_id, skip_cue) is None
 
 
 def solve_polar_sweep(rack, powers=POWERS, n_angles=360):
@@ -262,11 +272,11 @@ def evaluate_shot(rack, angle_deg, power=600.0):
         if dy > 1e-6:
             t = (HW - R_BALL - cy) / dy
             if t < t_cushion:
-                t_cushion, wall = t, "BOTTOM"
+                t_cushion, wall = t, "TOP"
         elif dy < -1e-6:
             t = (-HW + R_BALL - cy) / dy
             if t < t_cushion:
-                t_cushion, wall = t, "TOP"
+                t_cushion, wall = t, "BOTTOM"
         return {
             "hit_type": "cushion",
             "wall": wall,
@@ -303,15 +313,24 @@ def evaluate_shot(rack, angle_deg, power=600.0):
         if cos_align > 0.88:
             err_deg = math.degrees(math.acos(min(1.0, max(-1.0, cos_align))))
             tol_deg = math.degrees(math.atan2(POCKET_RADII[p_name], dist_p))
-            clear = line_is_clear(rack, bx, by, px, py, skip_id=bid, skip_cue=False)
-            min_pwr = dist_p * 1.8 / max(0.1, cut)
-            pots = (err_deg <= tol_deg) and clear and (power >= min_pwr)
+            blocker = first_blocker(rack, bx, by, px, py, skip_id=bid, skip_cue=False)
+            min_pwr = max(MIN_POWER_FLOOR, dist_p * 1.8 / max(0.1, cut))
+            pots = (err_deg <= tol_deg) and blocker is None and (power >= min_pwr)
             pocket_matches.append({
                 "pocket": p_name, "err_deg": err_deg, "tol_deg": tol_deg,
-                "clear": clear, "min_power": min_pwr, "pots": pots,
+                "clear": blocker is None, "blocker": blocker,
+                "min_power": min_pwr, "pots": pots,
             })
 
-    best_pock = min(pocket_matches, key=lambda x: x["err_deg"]) if pocket_matches else None
+    # A blocked pocket with a tiny error is NOT the best pocket. Prefer one that
+    # actually pots; fall back to the closest alignment so the reason is useful.
+    pottable = [m for m in pocket_matches if m["pots"]]
+    if pottable:
+        best_pock = min(pottable, key=lambda x: x["err_deg"])
+    elif pocket_matches:
+        best_pock = min(pocket_matches, key=lambda x: x["err_deg"])
+    else:
+        best_pock = None
 
     # Scratch check
     scratch = False
@@ -336,6 +355,153 @@ def evaluate_shot(rack, angle_deg, power=600.0):
         "potted": bool(best_pock["pots"]) if best_pock else False,
         "min_power": round(best_pock["min_power"], 1) if best_pock else None,
         "err_deg": round(best_pock["err_deg"], 2) if best_pock else None,
+        "tol_deg": round(best_pock["tol_deg"], 2) if best_pock else None,
+        "blocked_by": best_pock["blocker"] if best_pock else None,
+        "cut_ok": cut_deg <= MAX_CUT_DEG,
+        "pockets": [
+            {
+                "pocket": m["pocket"], "err_deg": round(m["err_deg"], 2),
+                "tol_deg": round(m["tol_deg"], 2), "clear": m["clear"],
+                "blocker": m["blocker"], "min_power": round(m["min_power"], 1),
+                "pots": m["pots"],
+            }
+            for m in pocket_matches
+        ],
         "scratch": scratch,
     }
+
+
+def _ball_name(bid):
+    return "cue ball" if bid == 0 else "ball %d" % bid
+
+
+def _nearest_candidate(candidates, angle_deg):
+    if not candidates:
+        return None
+    def delta(c):
+        d = abs((c["angle"] - angle_deg + 180.0) % 360.0 - 180.0)
+        return d
+    cand = min(candidates, key=delta)
+    return cand if delta(cand) <= 45.0 else None
+
+
+def judge_shot(rack, angle_deg, power=600.0, candidates=None, pulling=None):
+    """An explicit POT / NO POT answer for the ball under the aim line.
+
+    `power` is in the HUD's 100..1000 scale. `pulling=False` is for a player who
+    is only aiming (no pull yet): then insufficient power is not a failure, and an
+    aligned, clear shot reports `aim_only` instead of a false NO POT. `candidates`
+    is an optional solve_polar_sweep() list used to suggest the nearest real pot.
+    """
+    ev = evaluate_shot(rack, angle_deg, power)
+    out = {
+        "hit_type": ev.get("hit_type"),
+        "ball": ev.get("target_ball"),
+        "pocket": ev.get("pocket"),
+        "err_deg": ev.get("err_deg"),
+        "tol_deg": ev.get("tol_deg"),
+        "cut_deg": ev.get("cut_deg"),
+        "power": round(power, 1),
+        "required_power": ev.get("min_power"),
+        "blocked_by": ev.get("blocked_by"),
+        "scratch": bool(ev.get("scratch")),
+        "angle": round(angle_deg, 2),
+        "reasons": [],
+        "suggestion": None,
+        "headline": "",
+        "why": "",
+        "verdict": "no_pot",
+    }
+
+    def finish(verdict, headline, why):
+        out["verdict"] = verdict
+        out["headline"] = headline
+        out["why"] = why
+        return out
+
+    cue = rack.get(0)
+    if ev.get("status") == "no_cue" or not cue or cue.get("state") != 1:
+        return finish("cue_off",
+                      "\u2716 NO POT \u2014 cue ball is off the table (ball in hand)",
+                      "No cue ball on the table, so there is no shot to judge.")
+
+    if ev.get("hit_type") == "cushion":
+        wall = ev.get("wall", "?")
+        out["reasons"].append({"code": "no_target",
+                               "text": "no ball on this line (cushion %s)" % wall})
+        return finish("no_target",
+                      "\u2716 NO POT: no ball on this line (cushion %s)" % wall,
+                      "The aim ray reaches the %s cushion. Aim at a ball to get a "
+                      "pot verdict." % wall)
+
+    ball = ev.get("target_ball")
+    pocket = ev.get("pocket")
+    reasons = out["reasons"]
+
+    if not ev.get("cut_ok", True):
+        reasons.append({"code": "cut",
+                        "text": "cut %.1f\u00b0 is too thin (max %.1f\u00b0)"
+                                % (ev.get("cut_deg") or 0.0, MAX_CUT_DEG)})
+
+    aim_ok = bool(pocket is not None and ev.get("tol_deg") is not None
+                  and ev.get("err_deg") is not None
+                  and ev.get("err_deg") <= ev.get("tol_deg")
+                  and ev.get("blocked_by") is None
+                  and ev.get("cut_ok", True))
+
+    if pocket is None:
+        reasons.append({"code": "alignment",
+                        "text": "ball %d has no pocket within the aim window" % ball})
+    else:
+        if ev.get("err_deg", 0.0) > ev.get("tol_deg", 0.0):
+            reasons.append({
+                "code": "alignment",
+                "text": "%.1f\u00b0 off the %s window (\u00b1%.1f\u00b0)"
+                        % (ev["err_deg"], pocket, ev["tol_deg"])})
+        if ev.get("blocked_by") is not None:
+            reasons.append({"code": "blocked",
+                            "text": "path to %s blocked by %s"
+                                    % (pocket, _ball_name(ev["blocked_by"]))})
+        if pulling is not False and ev.get("min_power") is not None \
+                and power < ev["min_power"]:
+            reasons.append({"code": "power",
+                            "text": "needs %.0f power, you have %.0f"
+                                    % (ev["min_power"], power)})
+
+    if ev.get("potted") and ev.get("scratch"):
+        return finish("pot_scratch",
+                      "\u2605 POT: BALL %d \u2192 %s  \u26a0 SCRATCH RISK"
+                      % (ball, pocket),
+                      "Aligned and clear \u2014 but the cue ball is heading for a pocket.")
+    if ev.get("potted"):
+        return finish("pot",
+                      "\u2605 POT: BALL %d \u2192 %s" % (ball, pocket),
+                      "Aligned (%.1f\u00b0 within \u00b1%.1f\u00b0), clear path, "
+                      "%.0f power \u2265 %.0f required."
+                      % (ev["err_deg"], ev["tol_deg"], power, ev["min_power"]))
+    if pulling is False and aim_ok:
+        return finish("aim_only",
+                      "\u25cf ON TARGET: BALL %d \u2192 %s \u2014 pull to shoot"
+                      % (ball, pocket),
+                      "Aligned and clear; the power verdict appears when you pull.")
+
+    cand = _nearest_candidate(candidates, angle_deg)
+    if cand:
+        out["suggestion"] = cand
+        reasons.append({"code": "suggestion",
+                        "text": "nearest pot window %.1f\u00b0: ball %d \u2192 %s"
+                                % (cand["angle"], cand["ball"], cand["pocket"])})
+
+    primary = reasons[0] if reasons else {
+        "code": "no_pot", "text": "this line cannot pot ball %d" % ball}
+    rest = "; ".join(r["text"] for r in reasons[1:])
+    why = rest or {
+        "alignment": "Move the aim until the alignment reason clears.",
+        "blocked": "Find a line to the pocket that clears the blocker.",
+        "power": "Pull back further to reach the required power.",
+        "cut": "The aim is too thin; use more of the ball.",
+    }.get(primary["code"], "This line cannot pot the ball.")
+    return finish("no_pot",
+                  "\u2716 NO POT: BALL %d \u2014 %s" % (ball, primary["text"]),
+                  why)
 

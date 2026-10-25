@@ -327,18 +327,26 @@ A complete, production-grade zero-write physics simulator and real-time 360° po
 - **Full Documentation**: See [`ZERO_WRITE_SIMULATOR.md`](ZERO_WRITE_SIMULATOR.md).
 - **Zero Game Writes**: The engine's native `step()` function is called with the ball-pointer array base redirected at `step+0x14c` via an ARM64 hardware execute breakpoint (`NT_ARM_HW_BREAK`). Nothing in game memory is touched—no array rewrites, no struct changes, and no gate-byte writes.
 - **Sub-12ms 360° Polar Sweep**: `game/aim_solver.py` evaluates all 360 stick angles and 5 power levels in under 12 ms (>60 FPS).
+- **Engine-Truth Aim & Power**: `game/shot_state.py` reads the game's own shot object (`GameManager → VisualCue`) over read-only `/proc` reads — the real stick angle in radians and the pulled power — at ~4 ms per sample. No touch-coordinate guessing, no breakpoints on the physics thread.
+- **Live POT / NO POT Verdict**: while you aim and pull, the HUD answers directly — `★ POT: BALL 9 → BR`, `● ON TARGET … pull to shoot`, or `✖ NO POT` with the first blocking reason and the nearest open pot window.
 - **Interactive Terminal Radar**: `game/live_radar.py` renders a circular ASCII radar dial, pot candidate table, and on-demand ground-truth verification.
+- **Post-Shot Verdict**: the live dashboard polls the rack at ~5 Hz; when the balls settle it reports what actually happened — balls potted, cue-ball scratch, and whether the pre-shot aim held. The pre-shot angle/power it compares against are latched from the last pulled engine sample, before release resets it.
 
 ```bash
 # Instant 360° polar radar sweep & pot candidate table
 python3 game/live_radar.py --sweep
 
-# Query specific angle with zero-write ground-truth verification
-python3 game/live_radar.py --angle 252.0 --power 450 --verify
+# Query a specific stick angle
+python3 game/live_radar.py --angle 252.0 --power 450
 
-# Continuous live radar feed (updates as balls move)
-python3 game/live_radar.py --watch
+# Live pre-shot HUD + post-shot outcome tracking
+python3 game/live_radar.py
 ```
+
+The engine's raw power is the normalised pull (0..1). The solver speaks its own
+100..1000 scale, so the HUD maps `100 + 900 × raw` linearly. That mapping is the
+one remaining calibration item — it does not affect the aim/pot geometry, but it
+does affect the "needs more power" reason until real shots are measured.
 
 ---
 

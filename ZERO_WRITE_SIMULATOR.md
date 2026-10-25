@@ -130,28 +130,47 @@ Cue Position: (-63.50, 0.00) | Mode: Zero-Write Ground Truth
 
 ---
 
-### Command 2: Query a Specific Stick Angle with Ground-Truth Verification
-When you aim at an angle on the phone, query that exact angle. Adding `--verify` invokes the native engine zero-write simulator in the background:
+### Command 2: Query a Specific Stick Angle
+When you aim at an angle on the phone, query that exact angle. Ground-truth verification lives in the live dashboard below ([SPACE]):
 ```bash
-python3 game/live_radar.py --angle 252.0 --power 450 --verify
+python3 game/live_radar.py --angle 252.0 --power 450
 ```
 
 #### Output:
 ```text
-Queried Angle: 252.0° at Power 450
-  Target: Ball 6 -> Pocket TL
-  Cut Angle: 36.6° | Score: 0.65 | Hazard: None
-  Triggering Tier 2 zero-write ptrace engine...
-  Ground-Truth Native Engine Verdict: POTTED
+Angle: 252.0° | Power: 450
+Impact: ball | Target: Ball 6 | Pocket: TL
+Potted: False | Cut: 36.6° | Scratch: False
 ```
 
 ---
 
-### Command 3: Live Radar Stream (`--watch`)
-Refreshes the terminal radar in real time as balls move or settle:
+### Command 3: Live Pre-Shot & Post-Shot Dashboard
 ```bash
-python3 game/live_radar.py --watch
+python3 game/live_radar.py
 ```
+
+- **Engine-truth aim and power.** The HUD reads the game's own shot object
+  (`GameManager → VisualCue`) over read-only `/proc` reads: the stick angle in
+  radians and the pulled power, ~4 ms per sample (`game/shot_state.py`). Touch
+  input is only a fallback while the shot object is being located.
+- **Explicit pre-shot verdict.** While you aim and pull, the HUD answers
+  directly: `★ POT: BALL 9 → BR`, `● ON TARGET … pull to shoot`, or
+  `✖ NO POT` with the first blocking reason and the nearest open pot window.
+- Shows the Tier-1 trajectory prediction (`<0.05 ms`) before the shot.
+- Polls the live rack at ~5 Hz and, once the balls settle, reports what the
+  shot actually did: balls potted, cue-ball scratch, and whether the shown aim
+  held. The verdict is a diff of the settled rack against the pre-shot one
+  (`state 4` = off the table), so it is independent of the prediction. The
+  angle/power it compares against are latched from the last pulled engine
+  sample, before release resets the pull.
+- Keys: `[←/→]` aim, `[↑/↓]` power (a 2.5 s test override), `[SPACE]` run the
+  zero-write ground-truth simulator, `[Q]` quit.
+
+The engine's raw power is a normalised pull (0..1) and the solver uses its own
+100..1000 scale, so the HUD maps `100 + 900 × raw`. The geometry verdict does
+not depend on that mapping; only the "needs more power" reason does, until it
+is calibrated against real launch velocities.
 
 ---
 
@@ -196,8 +215,8 @@ The radar band splits $360^\circ$ into 72 bins (5° per character):
 
 ### Table Columns
 - **Ball**: Target ball ID ($1..7$ solids, $8$ eight-ball, $9..15$ stripes).
-- **Pocket**: Destination pocket (`TL`: Top-Left, `TR`: Top-Right, `BL`: Bottom-Left, `BR`: Bottom-Right, `TM`: Top-Middle, `BM`: Bottom-Middle).
-- **Stick Angle**: Exact cue stick angle in degrees ($0^\circ..360^\circ$, counter-clockwise, $+x$ right, $+y$ down).
+- **Pocket**: Destination pocket, named from the rendered table (`TL`: Top-Left, `TR`: Top-Right, `BL`: Bottom-Left, `BR`: Bottom-Right, `TM`: Top-Middle, `BM`: Bottom-Middle).
+- **Stick Angle**: Exact cue stick angle in degrees ($0^\circ..360^\circ$, counter-clockwise as rendered, $+x$ right, $+y$ up).
 - **Min Power**: Minimum impulse required ($0..1000$) to overcome cloth friction and reach the pocket mouth.
 - **Cut Angle**: Angle between cue trajectory and ball exit vector ($0^\circ$ = head-on full ball, $80^\circ$ = extreme thin cut).
 - **Hazard**: Flags `Scratch!` if the deflected cue ball path enters any pocket mouth.

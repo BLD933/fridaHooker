@@ -9,7 +9,20 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-from game.aim_solver import solve_polar_sweep, line_is_clear, POCKETS, R_BALL, HL, HW
+from game.aim_solver import (evaluate_shot, solve_polar_sweep, line_is_clear,
+                             POCKETS, R_BALL, HL, HW)
+
+
+def test_pocket_names_follow_the_rendered_table():
+    """+y is screen-up -- the screenshot fit pairs the top corners with +y."""
+    for name, (_, py) in POCKETS.items():
+        assert (py > 0) == name.startswith("T"), (name, py)
+
+
+def test_cushion_names_follow_the_rendered_table():
+    rack = {0: {"x": 0.0, "y": 0.0, "state": 1}}
+    assert evaluate_shot(rack, 90.0, 500.0)["wall"] == "TOP"
+    assert evaluate_shot(rack, 270.0, 500.0)["wall"] == "BOTTOM"
 
 
 def test_line_is_clear_empty():
@@ -32,7 +45,7 @@ def test_line_is_clear_blocked():
 
 
 def test_polar_sweep_straight_pot():
-    # Place cue at (0, 0), ball 1 at (60, 0), and pocket TR at (123.2, -59.7)
+    # Place cue at (0, 0), ball 1 at (60, 0), and pocket TR at (123.2, 59.7)
     # Aiming at ball 1 towards TR
     px, py = POCKETS["TR"]
     bx, by = 60.0, 0.0
