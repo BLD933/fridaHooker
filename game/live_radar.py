@@ -554,6 +554,17 @@ class LiveHUD:
     def trigger_zero_write_verify(self, target_ball, pocket):
         if self.verifying or target_ball is None or pocket is None:
             return
+        with self.lock:
+            pid, tid, step, fetch = self.pid, self.tid, self.step, self.fetch
+            power = self.power
+            engine = dict(self.engine_state) if self.engine_state else None
+        array = P.cached_array(pid, step) if (pid and step) else None
+        # step()'s x0 is the Table, and it is per-RACK. This sample was validated
+        # against the live GameManager and aim holder moments ago, so it cannot be
+        # the previous table's freed pointer -- the one that killed MCRenderer on
+        # tick 0 when the verifier fell back to its pid+step cache.
+        table = (engine.get("table")
+                 if engine and time.time() - engine.get("ts", 0.0) <= 5.0 else None)
         self.verifying = True
         self.verified_gt = "Verifying natively with pt_call..."
 
@@ -562,10 +573,35 @@ class LiveHUD:
             cmd = [
                 sys.executable, os.path.join(HERE, "aim_predict.py"),
                 "--target", str(target_ball), "--pocket", pocket,
-                "--power", str(self.power), "--out", out_path, "--zero-write"
+                "--power", str(power), "--out", out_path, "--zero-write",
+                "--verdict-only",
             ]
+            # The HUD already knows all of these. The verifier re-validates the
+            # array and the Table, so a stale address is a fallback rather than a
+            # wrong answer.
+            if pid:
+                cmd += ["--pid", str(pid)]
+            if tid:
+                cmd += ["--tid", str(tid)]
+            if step:
+                cmd += ["--step", hex(step)]
+            if fetch:
+                cmd += ["--fetch", hex(fetch)]
+            if array:
+                cmd += ["--array", hex(array)]
+            if table:
+                cmd += ["--engine", hex(table)]
             r = subprocess.run(cmd, capture_output=True, text=True)
-            res = "CONFIRMED POT" if "target potted: yes" in r.stdout else "MISS"
+            if r.returncode == 4:
+                res = "NO SHOT: engine did not step clones (retry)"
+            elif r.returncode != 0:
+                res = "VERIFY FAILED (exit %d)" % r.returncode
+            elif "target potted: yes" in r.stdout:
+                res = "CONFIRMED POT"
+            elif "target potted: no" in r.stdout:
+                res = "MISS"
+            else:
+                res = "VERIFY FAILED (no verdict)"
             with self.lock:
                 self.verified_gt = res
                 self.verifying = False

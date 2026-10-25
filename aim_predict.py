@@ -100,7 +100,9 @@ def line_clear(rack, x0, y0, x1, y1, skip):
     return True, None
 
 
-def run_sim(cue, vx, vy, target, out_path, spin=(0.0, 0.0), attempts=3, zero_write=False):
+def run_sim(cue, vx, vy, target, out_path, spin=(0.0, 0.0), attempts=3, zero_write=False,
+            array=None, pid=None, tid=None, step=None, fetch=None, engine=None,
+            verdict_only=False, no_draw=False):
     """Simulate the shot on the clone and draw it. Returns the exit code.
 
     Split out of main() so the one thing that matters here -- whether sample_traj's
@@ -125,6 +127,12 @@ def run_sim(cue, vx, vy, target, out_path, spin=(0.0, 0.0), attempts=3, zero_wri
     and cheap, since the run that failed did no useful work. `attempts` exists so the
     retry cannot become an unbounded loop: a persistent no-shot means something is
     wrong with the table, not with the timing.
+
+    `array`/`pid`/`tid`/`step`/`fetch` are the caller's known addresses, passed
+    through so the verifier skips discovery. `engine` is step()'s x0, the Table:
+    it is per-RACK, so it is passed live rather than re-used from a pid-keyed
+    cache. `verdict_only`/`no_draw` skip the snapshot transfer, the cross-check
+    and the PNG when only the pot verdict matters.
     """
     cmd = [sys.executable, os.path.join(HERE, "sample_traj.py"),
            "--shooter", "%.4f,%.4f" % (cue["x"], cue["y"]),
@@ -135,6 +143,23 @@ def run_sim(cue, vx, vy, target, out_path, spin=(0.0, 0.0), attempts=3, zero_wri
         cmd += ["--spin", "%.4f,%.4f" % (spin[0], spin[1])]
     if zero_write:
         cmd += ["--zero-write"]
+    # Known addresses skip the verifier's pidof, disassembly, thread scan and
+    # gate/array probes. They are re-verified there, so a stale one is a fallback,
+    # not a wrong answer.
+    if array is not None:
+        cmd += ["--array", hex(array)]
+    if pid is not None:
+        cmd += ["--pid", str(pid)]
+    if tid is not None:
+        cmd += ["--tid", str(tid)]
+    if step is not None:
+        cmd += ["--step", hex(step)]
+    if fetch is not None:
+        cmd += ["--fetch", hex(fetch)]
+    if engine is not None:
+        cmd += ["--engine", hex(engine)]
+    if verdict_only:
+        cmd += ["--verdict-only"]
 
     sim = None
     for attempt in range(1, attempts + 1):
@@ -162,8 +187,9 @@ def run_sim(cue, vx, vy, target, out_path, spin=(0.0, 0.0), attempts=3, zero_wri
     out = sim.stdout or ""
     if out:
         print(out.rstrip())
-    subprocess.run([sys.executable, os.path.join(HERE, "probes", "draw_paths.py"),
-                    out_path, "-o", out_path.replace(".json", ".png")])
+    if not (verdict_only or no_draw):
+        subprocess.run([sys.executable, os.path.join(HERE, "probes", "draw_paths.py"),
+                        out_path, "-o", out_path.replace(".json", ".png")])
     return 0
 
 
@@ -185,6 +211,25 @@ def main():
                     help="with --scan, also write the rack as JSON")
     ap.add_argument("--zero-write", action="store_true",
                     help="use zero-write engine for trajectory simulation")
+    ap.add_argument("--array", type=lambda s: int(s, 0), default=None,
+                    help="known ball-pointer array; verified, then passed to the "
+                         "verifier so it skips the gate probe and discovery")
+    ap.add_argument("--engine", type=lambda s: int(s, 0), default=None,
+                    help="known step() x0 (the Table); the HUD supplies its live one, "
+                         "so the verifier never reuses a Table from a previous rack")
+    ap.add_argument("--pid", type=int, default=None,
+                    help="known target pid; skips the pidof")
+    ap.add_argument("--tid", type=int, default=None,
+                    help="known physics tid; skips the thread scan")
+    ap.add_argument("--step", type=lambda s: int(s, 0), default=None,
+                    help="known step address; skips the disassembly scan")
+    ap.add_argument("--fetch", type=lambda s: int(s, 0), default=None,
+                    help="known ball-fetch address; skips the disassembly scan")
+    ap.add_argument("--no-draw", action="store_true",
+                    help="do not render the trajectory PNG")
+    ap.add_argument("--verdict-only", action="store_true",
+                    help="pot verdict only: skip the PNG, the cross-check and the "
+                         "snapshot transfer (with --zero-write)")
     args = ap.parse_args()
 
     # a dry rack read needs no gate: sample_traj's own snapshot is the expensive
@@ -198,23 +243,39 @@ def main():
 
     hook = hooker.Hook(P.PKG)
     dev = hook.device
-    pid = int(hook.pid)
-    base = P.engine_base(pid)
-    step, fetch = P.find_step_and_fetch(pid, base)
-    tid, _ = P.pick_physics_tid(pid, base, step)
+    pid = int(args.pid) if args.pid else int(hook.pid)
+    base = None
+    if args.step is not None and args.fetch is not None:
+        step, fetch = args.step, args.fetch
+    else:
+        base = P.engine_base(pid)
+        step, fetch = P.find_step_and_fetch(pid, base)
+    if args.tid:
+        tid = int(args.tid)
+    else:
+        if base is None:
+            base = P.engine_base(pid)
+        tid, _ = P.pick_physics_tid(pid, base, step)
     if not tid:
         raise SystemExit("no physics thread -- not at a table")
 
+    def verified_array(addr):
+        if not addr:
+            return False
+        raw = P.read_mem(pid, addr, 16 * 8)
+        if not raw or len(raw) != 16 * 8:
+            return False
+        probe = ST.mem_read_many(pid, dev, list(struct.unpack("<16Q", raw)))
+        return (sum(b is not None for b in probe) == 16 and
+                all(abs(struct.unpack_from("<d", b, P.BALL_HALFWIDTH)[0] - 136.0) < 1e-6
+                    for b in probe))
+
     array = None
-    cand = P.cached_array(pid, step)
-    if cand:
-        raw = P.read_mem(pid, cand, 16 * 8)
-        if raw:
-            probe = ST.fresh_read_many(pid, dev, list(struct.unpack("<16Q", raw)), ST.BALL)
-            if (sum(b is not None for b in probe) == 16 and
-                    all(abs(struct.unpack_from("<d", b, P.BALL_HALFWIDTH)[0] - 136.0) < 1e-6
-                        for b in probe)):
-                array = cand
+    if args.array and verified_array(args.array):
+        array = args.array
+    cand = P.cached_array(pid, step) if array is None else None
+    if cand and verified_array(cand):
+        array = cand
     if array is None:
         o = P.sh("timeout 20 /data/local/tmp/rdwatch %d %x %x 8 1 2>&1"
                  % (tid, step + 0x40, 1 << 22))
@@ -238,11 +299,11 @@ def main():
     if not array:
         raise SystemExit("no ball array")
 
-    # One round trip for all sixteen structs.  Reading them one at a time cost
-    # 10.7 s -- more than everything else in a scan put together.
+    # Coalesced hookerd reads: the pointer array plus all sixteen structs is ~0.1 s.
+    # The tar/procread path this replaced measured 1.9 s per rack.
     raw = P.read_mem(pid, array, 16 * 8)
     ptrs = struct.unpack("<16Q", raw)
-    blobs = ST.fresh_read_many(pid, dev, ptrs, ST.BALL)
+    blobs = ST.mem_read_many(pid, dev, list(ptrs))
     # The ids on a valid rack are exactly 0..15, one per slot.  That is asserted
     # rather than assumed: a leaked clone block, or an array left pointing at one,
     # reads as sixteen structs with REPEATED ids (six balls read id=1 while it was
@@ -347,7 +408,10 @@ def main():
         sx, sy = [float(p) for p in args.spin.replace(",", " ").split()]
     except ValueError:
         raise SystemExit("--spin wants two numbers, e.g. --spin 40,-15")
-    return run_sim(cue, vx, vy, args.target, args.out, spin=(sx, sy), zero_write=args.zero_write)
+    return run_sim(cue, vx, vy, args.target, args.out, spin=(sx, sy),
+                   zero_write=args.zero_write, array=array, pid=pid, tid=tid,
+                   step=step, fetch=fetch, engine=args.engine,
+                   verdict_only=args.verdict_only, no_draw=args.no_draw)
 
 
 if __name__ == "__main__":

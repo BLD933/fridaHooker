@@ -309,3 +309,40 @@ run times:  /tmp/clear_8_TM.json               (pid 2306, 12:01:04)
 ```
 
 `tombstone_24` came from `/data/tombstones/` on the device.
+
+## 2026-10-25: a different MCRenderer crash — the stale Table at tick 0
+
+This was **not** the shared-instance defect above. It happened before the first
+snapshot record was written (the file was 0 bytes), on a full rack where nothing had
+been potted, and the fault address was `0x206`, not `0x40`.
+
+```
+Fatal signal 11, fault addr 0x206, tid 14042 (MCRenderer), pid 13660
+pt_call:  armed: PC=func ...  RESULT: the target EXITED during the call
+snapshot: /data/local/tmp/traj_13660.bin, 0 bytes
+```
+
+**Cause: step()'s x0 was the previous rack's Table.** `step` takes the Table in x0
+(`mov x20,x0`). The zero-write verifier cached that pointer on disk keyed only by
+`pid:step`. The entry was written at 01:29:42 (`engine 0x71eef0e808`) and reused at
+01:42; in between the table changed — the ball array went from `0x789855a280` to
+`0x789ac60e80`. The new array verified; the old Table did not. The engine had freed
+it, and the first `step` dereferenced freed/NULL fields (fault `0x206`) before a
+single tick. The 01:29 run on the old table had succeeded (160 records, real balls
+0/16), which is exactly why the cached pointer looked trustworthy.
+
+**Fix, live-verified the same day:**
+
+* `predict_shot.cached_engine` / `cache_engine` are keyed by `pid:step:array`, store a
+  timestamp, and refuse to answer without a verified array or after
+  `ENGINE_CACHE_SECS` (300 s). A new rack cannot inherit the old Table.
+* `sample_traj.engine_is_table` walks the object's class-descriptor chain to
+  `base + TABLE_CLASS_OFF` before using a supplied or cached x0. The HUD passes its
+  live Table — validated against the GameManager and the aim holder at 20 Hz — with
+  `--engine`.
+
+Measured on a fresh pid 23675 / full rack: the live Table `0x7135480808` passes in
+0.04 s, the GameManager `0x71f59fa808` is rejected in 0.05 s, and the native step
+returns the same verdict as the full path (`target potted: no`, 1/16 moved, real
+balls 0/16) with the game alive. Wall time: 8.0 s verdict-only, 10.1 s full path,
+8.6 s from the HUD trigger; the old path measured 22.8 s.

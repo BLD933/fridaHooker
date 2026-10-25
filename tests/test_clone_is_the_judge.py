@@ -13,7 +13,9 @@ The bug is invisible from either side alone: each layer did something locally
 reasonable with the value it was given.
 """
 import os
+import struct
 import subprocess
+import tempfile
 
 import pytest
 import sys
@@ -239,3 +241,104 @@ def test_potted_balls_are_parked_apart_and_outside_the_rail():
     # sample falls back to per-ball mode -- a park that fixes one silent failure and
     # causes another.
     assert 127.0 + 12.0 < 200.0
+
+
+def test_the_table_is_never_reused_across_racks():
+    """step()'s x0 is the Table, and a new rack allocates a new one.
+
+    The engine cache was keyed only by pid+step. After a rack change the verifier
+    was handed the NEW array but the cache returned a Table that was 13 minutes
+    old and already freed; step() dereferenced it on tick 0 (fault addr 0x206)
+    and killed MCRenderer. The cache must be keyed by the verified array, must
+    refuse to answer without one, and must age out.
+    """
+    sys.path.insert(0, ROOT)
+    import predict_shot as P
+
+    with mock.patch.object(P, "_ENGINE_CACHE_FILE",
+                           os.path.join(tempfile.mkdtemp(), "engine.json")):
+        P.cache_engine(13660, 0x782a929dd4, 0x71eef0e808, 0x789855a280)
+        assert P.cached_engine(13660, 0x782a929dd4, 0x789855a280) == 0x71eef0e808
+        assert P.cached_engine(13660, 0x782a929dd4, 0x789ac60e80) is None, (
+            "a Table cached for the previous rack was handed to the new one")
+        assert P.cached_engine(13660, 0x782a929dd4, None) is None, (
+            "without a verified array there is no way to tell two tables apart")
+        assert P.cached_engine(13660, 0x782a929dd4, 0x789855a280,
+                               max_age=0.0) is None, "an old Table must age out"
+
+
+def test_the_supplied_or_cached_table_is_checked_before_the_call():
+    src = open(os.path.join(ROOT, "sample_traj.py")).read()
+    assert 'ap.add_argument("--engine"' in src
+    assert "from game.shot_state import TABLE_CLASS_OFF" in src, (
+        "the Table check must use the same class descriptor as the HUD")
+    assert "P.cached_engine(pid, step, array)" in src, (
+        "the cache must be keyed by the verified array")
+    assert "P.cache_engine(pid, step, eng, array)" in src
+    check = src.index("engine_is_table(pid, dev, base, eng)")
+    assert check < src.index("driving step() natively"), (
+        "the Table must be validated before pt_call dereferences it")
+
+
+def test_run_sim_forwards_the_live_table():
+    sys.path.insert(0, ROOT)
+    import aim_predict as AP
+
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    cue = {"x": -63.5, "y": 0.0, "state": 1, "id": 0}
+    with mock.patch.object(AP.subprocess, "run", run):
+        assert AP.run_sim(cue, 449.8, -13.3, 13, "/tmp/_t.json",
+                          zero_write=True, engine=0x71eef0e808,
+                          verdict_only=True) == 0
+    sim = [c for c in calls if any("sample_traj" in str(x) for x in c)]
+    assert len(sim) == 1
+    assert "--engine" in sim[0] and "0x71eef0e808" in sim[0]
+
+
+def test_the_hud_passes_its_live_table_to_the_verifier():
+    src = open(os.path.join(ROOT, "game", "live_radar.py")).read()
+    assert 'cmd += ["--engine", hex(table)]' in src
+    assert 'engine.get("table")' in src
+    assert 'engine.get("ts", 0.0) <= 5.0' in src, (
+        "a Table from a stale sampler sample must not be used")
+
+
+def test_the_table_check_walks_the_class_chain():
+    """The guard that replaced blind trust in the cached pointer.
+
+    It must accept a Table subclass, reject an object whose chain never reaches
+    the Table class, and terminate on a cycle rather than spin on a bad heap.
+    """
+    sys.path.insert(0, ROOT)
+    import sample_traj as ST
+
+    base = 0x7825abb000
+    table_cls = base + 0x4CC5AF8
+    parent = table_cls + 0x100
+    root_cls = parent + 0x100
+    obj = 0x7135480808
+    mem = {
+        obj: struct.pack("<Q", parent),
+        parent + 8: struct.pack("<Q", table_cls),
+        table_cls + 8: struct.pack("<Q", root_cls),
+        root_cls + 8: struct.pack("<Q", 0),
+    }
+    cyc_obj, c1, c2 = obj + 0x100, base + 0x2000, base + 0x3000
+    mem[cyc_obj] = struct.pack("<Q", c1)
+    mem[c1 + 8] = struct.pack("<Q", c2)
+    mem[c2 + 8] = struct.pack("<Q", c1)
+
+    old = ST.mem_read
+    ST.mem_read = lambda pid, dev, addr, n: mem.get(addr)
+    try:
+        assert ST.engine_is_table(1, None, base, obj)
+        assert not ST.engine_is_table(1, None, base, cyc_obj)
+        assert not ST.engine_is_table(1, None, base, 0x71f59fa808)  # unreadable
+        assert not ST.engine_is_table(1, None, base, 0)
+    finally:
+        ST.mem_read = old

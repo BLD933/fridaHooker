@@ -326,6 +326,8 @@ A complete, production-grade zero-write physics simulator and real-time 360° po
 
 - **Full Documentation**: See [`ZERO_WRITE_SIMULATOR.md`](ZERO_WRITE_SIMULATOR.md).
 - **Zero Game Writes**: The engine's native `step()` function is called with the ball-pointer array base redirected at `step+0x14c` via an ARM64 hardware execute breakpoint (`NT_ARM_HW_BREAK`). Nothing in game memory is touched—no array rewrites, no struct changes, and no gate-byte writes.
+- **Per-Rack Table Safety**: `step()`'s first argument is the per-rack Table, not the GameManager. A new rack allocates a new Table and frees the old one, so the verifier validates any supplied or cached Table against the engine's class chain and keys its cache by the ball array (300 s TTL). A Table from a previous rack is never called; see [`docs/CRASH-LOCATED.md`](docs/CRASH-LOCATED.md#2026-10-25-a-different-mcrenderer-crash--the-stale-table-at-tick-0).
+- **~8 s Ground-Truth Verification**: `[SPACE]` in the HUD passes its live pid, tid, `step`/`fetch`, ball array, and Table straight to `aim_predict.py --zero-write --verdict-only`, returning `CONFIRMED POT` / `MISS` / `NO SHOT` without snapshot capture, cross-check, or trajectory transfer. Measured **8.0 s** verdict-only, **10.1 s** full path, **8.6 s** from the HUD trigger (was 22.8 s), with identical verdicts.
 - **Sub-12ms 360° Polar Sweep**: `game/aim_solver.py` evaluates all 360 stick angles and 5 power levels in under 12 ms (>60 FPS).
 - **Engine-Truth Aim & Power**: `game/shot_state.py` reads the game's own shot object (`GameManager → VisualCue`) over read-only `/proc` reads — the real stick angle in radians and the pulled power — at ~4 ms per sample. No touch-coordinate guessing, no breakpoints on the physics thread.
 - **Live POT / NO POT Verdict**: while you aim and pull, the HUD answers directly — `★ POT: BALL 9 → BR`, `● ON TARGET … pull to shoot`, or `✖ NO POT` with the first blocking reason and the nearest open pot window.
@@ -377,37 +379,40 @@ PYTHONPATH=. pytest tests/
 platform linux -- Python 3.14.7, pytest-9.1.0, pluggy-1.6.0
 rootdir: /home/bld/fridaHooker
 configfile: pyproject.toml
-collected 591 items
+collected 622 items
 
-tests/test_audit_fixes.py .........                                      [  1%]
-tests/test_cli.py .....                                                  [  2%]
-tests/test_clone_is_the_judge.py .............                           [  4%]
-tests/test_demangle.py ......                                            [  5%]
-tests/test_diff.py ....                                                  [  6%]
-tests/test_hooker.py ................................................... [ 14%]
-........................................................................ [ 27%]
-........................................................................ [ 39%]
-........................................................................ [ 51%]
+tests/test_aim_solver.py ......                                          [  1%]
+tests/test_audit_fixes.py .........                                      [  2%]
+tests/test_cli.py .....                                                  [  3%]
+tests/test_clone_is_the_judge.py ..................                      [  6%]
+tests/test_demangle.py ......                                            [  7%]
+tests/test_diff.py ....                                                  [  8%]
+tests/test_hooker.py ................................................... [ 17%]
+........................................................................ [ 29%]
+........................................................................ [ 40%]
+........................................................................ [ 52%]
 ........................................................................ [ 63%]
-..................................................                       [ 72%]
-tests/test_improvements.py .......                                       [ 73%]
-tests/test_improvements_guard.py ..................                      [ 76%]
+.............................                                            [ 70%]
+tests/test_improvements.py .......                                       [ 71%]
+tests/test_improvements_guard.py ..................                      [ 74%]
+tests/test_live_outcome.py ...........                                   [ 76%]
 tests/test_pointer.py .....                                              [ 77%]
 tests/test_profile_variants.py ......................................... [ 84%]
 ..                                                                       [ 84%]
 tests/test_rtti.py .....                                                 [ 85%]
 tests/test_scanner.py ........                                           [ 86%]
-tests/test_sigmaker.py .....                                             [ 87%]
-tests/test_so.py ........................                                [ 91%]
-tests/test_speed.py ......                                               [ 92%]
+tests/test_shot_state.py .........                                       [ 87%]
+tests/test_sigmaker.py .....                                             [ 88%]
+tests/test_so.py ........................                                [ 92%]
+tests/test_speed.py ......                                               [ 93%]
 tests/test_tracer.py ...                                                 [ 93%]
-tests/test_traj_sampling.py ..............                               [ 95%]
-tests/test_transport.py ..................                               [ 98%]
+tests/test_traj_sampling.py ..............                               [ 96%]
+tests/test_transport.py ..................                               [ 99%]
 tests/test_watchdog.py .........                                         [100%]
 
-============================= 591 passed in 9.55s ==============================
+============================= 622 passed in 7.66s ==============================
 ```
-**591 / 591 tests passing (100% green).**
+**622 / 622 tests passing (100% green).**
 Every public symbol is verified and categorized in the [`hooker/__init__.py`](hooker/__init__.py) documentation ledger.
 
 ---

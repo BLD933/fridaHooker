@@ -45,6 +45,7 @@ sys.path.insert(0, HERE)
 import hooker                        # noqa: E402
 import predict_shot as P             # noqa: E402
 from hooker import Call              # noqa: E402
+from game.shot_state import TABLE_CLASS_OFF   # noqa: E402
 
 BALL = 0x180                         # one ball struct
 N = 16                               # balls in the array
@@ -136,6 +137,60 @@ def fresh_read_many(pid, dev, addrs, n):
             data = None
         out.append(data if data is not None and len(data) == n else None)
     return out
+
+
+def mem_read(pid, dev, addr, n):
+    """n bytes at addr, from hookerd first and the tar/pull path second.
+
+    P.read_mem goes over the hookerd socket (~0.1 s for a whole rack), while
+    fresh_read launches procread and pulls a file per call. The fallback keeps a
+    hookerd hiccup from turning into a missing ball.
+    """
+    try:
+        data = P.read_mem(pid, addr, n)
+    except Exception:
+        data = None
+    if data is not None and len(data) == n:
+        return data
+    data, _ = fresh_read(pid, dev, addr, n)
+    return data
+
+
+def fast_ball_read(pid, dev, ptrs, span=BALL, gap=0x100):
+    """All ball structs in a few coalesced hookerd reads.
+
+    The engine allocates most balls contiguously, so a rack is typically a handful
+    of spans rather than sixteen separate reads. This mirrors
+    game/live_radar.py's fast_ball_read, with a tar fallback per missed span.
+    """
+    spans = []
+    for p, i in sorted((p, i) for i, p in enumerate(ptrs) if p):
+        if spans and p <= spans[-1][1] + gap:
+            spans[-1][1] = max(spans[-1][1], p + span)
+            spans[-1][2].append((p, i))
+        else:
+            spans.append([p, p + span, [(p, i)]])
+    blobs = [None] * len(ptrs)
+    for lo, hi, members in spans:
+        chunk = mem_read(pid, dev, lo, hi - lo)
+        if chunk is None or len(chunk) != hi - lo:
+            for p, i in members:
+                blobs[i] = mem_read(pid, dev, p, span)
+            continue
+        for p, i in members:
+            blobs[i] = chunk[p - lo:p - lo + span]
+    return blobs
+
+
+def mem_read_many(pid, dev, ptrs):
+    """Every ball struct, coalesced first and tar-pulled only for what was missed."""
+    blobs = fast_ball_read(pid, dev, ptrs)
+    missing = [i for i, b in enumerate(blobs) if b is None]
+    if missing:
+        got = fresh_read_many(pid, dev, [ptrs[i] for i in missing], BALL)
+        for i, blob in zip(missing, got):
+            blobs[i] = blob
+    return blobs
 
 
 def parse_ball(blob, off=0):
@@ -474,6 +529,33 @@ def build_rows(samples):
             rows[bi].append(tail)
     return rows
 
+
+def engine_is_table(pid, dev, base, addr):
+    """Is `addr` the live Table that step() takes in x0?
+
+    A cached Table outlived a rack change once: the value was 13 minutes old, its
+    array had already been replaced, and step() dereferenced the freed object -- a
+    NULL at +0x206 -- and killed MCRenderer on tick 0. The cache is keyed by the
+    verified array now, but a pointer from anywhere still has to BE the right kind
+    of object, so its class descriptor is walked to the Table class exactly as
+    shot_state validates a discovered Table.
+    """
+    if not addr:
+        return False
+    want = base + TABLE_CLASS_OFF
+    blob = mem_read(pid, dev, addr, 8)
+    cls = struct.unpack("<Q", blob)[0] if blob else 0
+    seen = set()
+    while (0x100000000 <= cls < 0x1000000000000 and not (cls & 7)
+           and cls not in seen and len(seen) < 8):
+        if cls == want:
+            return True
+        seen.add(cls)
+        parent = mem_read(pid, dev, cls + 0x08, 8)
+        cls = struct.unpack("<Q", parent)[0] if parent else 0
+    return False
+
+
 def live_step_args(pid, tid, step):
     mask = (1 << 20) | (1 << 22)        # x20 (engine), x22 (shot block)
     out = P.sh("timeout 20 /data/local/tmp/rdwatch %d %x %x 6 1 2>&1"
@@ -490,8 +572,10 @@ def run(args):
     global _pid
     hook = hooker.Hook(P.PKG)
     dev = hook.device
-    pid = int(hook.pid)
-    base = hook.base
+    pid = int(args.pid) if args.pid else int(hook.pid)
+    # device.engine_base is what Hook.base resolves, so a supplied pid uses the same
+    # base -- the fetch2/fetch3 offsets below stay correct either way.
+    base = dev.engine_base(pid)
     _pid = pid
     log("pid=%d base=%#x" % (pid, base))
 
@@ -595,17 +679,49 @@ def run(args):
         raise SystemExit("cannot resolve malloc in the device's libc")
     log("  malloc @ %#x" % malloc_addr)
 
-    step, fetch = P.find_step_and_fetch(pid, base)
+    if args.step is not None and args.fetch is not None:
+        step, fetch = args.step, args.fetch
+    else:
+        step, fetch = P.find_step_and_fetch(pid, base)
     fetch2 = base + 0x3a951bc
     fetch3 = base + 0x3a953b0
-    tid, hits = P.pick_physics_tid(pid, base, step)
+    if args.tid:
+        tid, hits = int(args.tid), None
+    else:
+        tid, hits = P.pick_physics_tid(pid, base, step)
     if not tid:
         raise SystemExit("no thread reaches the physics step -- is the game in the lobby?")
-    log("  physics tid %s (%d hits)   step %#x   ball fetch %#x"
-        % (tid, hits, step, fetch))
+    log("  physics tid %s (%s)   step %#x   ball fetch %#x"
+        % (tid, "supplied" if hits is None else "%d hits" % hits, step, fetch))
+
+    # ---- the ball-pointer array ----
+    # A supplied or cached array is checked BEFORE any probe. It is VERIFIED, not
+    # trusted: sixteen plausible heap pointers, each reading a struct whose
+    # halfwidth is 136.0.  A stale entry therefore costs one read, not a wrong
+    # answer -- and a relaunch misses the cache because the key is the pid.
+    def valid_array(addr):
+        raw = mem_read(pid, dev, addr, 8 * N)
+        if raw is None or len(raw) != 8 * N:
+            return False
+        ptrs = struct.unpack("<%dQ" % N, raw)
+        probe = mem_read_many(pid, dev, list(ptrs))
+        return (sum(b is not None for b in probe) == N and
+                all(abs(struct.unpack_from("<d", b, P.BALL_HALFWIDTH)[0] - 136.0) < 1e-6
+                    for b in probe))
+
+    array = None
+    if args.array and valid_array(args.array):
+        array = args.array
+        log("  ball array %#x (supplied, verified)" % array)
+    cand = P.cached_array(pid, step)
+    if array is None and cand and valid_array(cand):
+        array = cand
+        log("  ball array %#x (cached, verified)" % array)
 
     # The gate byte is x22 at step+0x40, BEFORE the accumulator test at step+0x7c,
-    # so it traps even on a table at rest.
+    # so it traps even on a table at rest. It is needed to freeze a non-zero-write
+    # run and to discover an unknown array; with a verified array in --zero-write
+    # there is nothing left to ask it, and the probe (~1.8 s) is skipped.
     #
     # The probe is retried with the raw output logged: rdwatch occasionally comes
     # back with no trap at all (the physics thread was mid-shot), and the run then
@@ -613,45 +729,28 @@ def run(args):
     # probe failure is indistinguishable from a wrong address, and only one of
     # those is real.
     x22 = None
-    for attempt in range(5):
-        # The probe writes to a FILE, not to the pipe: rdwatch's stdout is
-        # block-buffered when it is not a tty, so a probe killed by `timeout`
-        # loses its whole buffer and the caller sees an EMPTY result.  That empty
-        # result reads exactly like "the probe found no x22", which is how this
-        # failed five times in a row on a probe that works when run by hand.
-        P.sh("timeout 20 /data/local/tmp/rdwatch %d %x %x 8 1"
-             " >/data/local/tmp/x22.txt 2>&1" % (tid, step + 0x40, 1 << 22))
-        o = P.sh("cat /data/local/tmp/x22.txt 2>&1", must=True)
-        x22 = next((int(l.split("x22=")[1].split()[0], 16)
-                    for l in o.splitlines() if "x22=" in l), None)
-        if x22:
-            break
-        log("  x22 probe attempt %d found nothing: %r  (file: %r)"
-            % (attempt + 1, o[:300],
-               P.sh("wc -c /data/local/tmp/x22.txt 2>&1")))
-        time.sleep(1.0)
-    if not x22:
-        raise SystemExit("no x22 (the gate byte) at step+0x40")
-    log("  gate byte %#x" % x22)
+    if array is None or not zero_write["on"]:
+        for attempt in range(5):
+            # The probe writes to a FILE, not to the pipe: rdwatch's stdout is
+            # block-buffered when it is not a tty, so a probe killed by `timeout`
+            # loses its whole buffer and the caller sees an EMPTY result.  That
+            # empty result reads exactly like "the probe found no x22", which is
+            # how this failed five times in a row on a probe that works by hand.
+            P.sh("timeout 20 /data/local/tmp/rdwatch %d %x %x 8 1"
+                 " >/data/local/tmp/x22.txt 2>&1" % (tid, step + 0x40, 1 << 22))
+            o = P.sh("cat /data/local/tmp/x22.txt 2>&1", must=True)
+            x22 = next((int(l.split("x22=")[1].split()[0], 16)
+                        for l in o.splitlines() if "x22=" in l), None)
+            if x22:
+                break
+            log("  x22 probe attempt %d found nothing: %r  (file: %r)"
+                % (attempt + 1, o[:300],
+                   P.sh("wc -c /data/local/tmp/x22.txt 2>&1")))
+            time.sleep(1.0)
+        if not x22:
+            raise SystemExit("no x22 (the gate byte) at step+0x40")
+        log("  gate byte %#x" % x22)
 
-    # ---- the ball-pointer array: only reachable while the ball loop runs ----
-    # The array is a heap address that does not move while the process lives, so
-    # a cached one is checked before paying for a trap probe (~2.4 s).  It is
-    # VERIFIED, not trusted: sixteen plausible heap pointers, each reading a
-    # struct whose halfwidth is 136.0.  A stale entry therefore costs one read,
-    # not a wrong answer -- and a relaunch misses the cache because the key is
-    # the pid.
-    array = None
-    cand = P.cached_array(pid, step)
-    if cand:
-        raw = P.read_mem(pid, cand, 8 * N)
-        if raw:
-            ptrs = struct.unpack("<%dQ" % N, raw)
-            probe = fresh_read_many(pid, dev, list(ptrs), BALL)
-            if all(b is not None and abs(struct.unpack_from("<d", b, P.BALL_HALFWIDTH)[0] - 136.0) < 1e-6
-                   for b in probe if b is not None) and sum(b is not None for b in probe) == N:
-                array = cand
-                log("  ball array %#x (cached, verified)" % array)
     if array is None:
         P.root("nohup /data/local/tmp/holdbyte %s %X 01 900 >/dev/null 2>&1 &" % (pid, x22))
         time.sleep(1.2)
@@ -682,16 +781,14 @@ def run(args):
     log("  ball array %#x" % array)
 
     # ---- the real rack ----
-    # ONE round trip for the pointer array and ONE for all sixteen structs.
-    # This used to be 32 adb+su round trips and measured 11.5 s, which is the
-    # single largest cost in a shot; the parse below happens on blobs that are
-    # already here, so P.snapshot's own second read of the same sixteen addresses
-    # is gone too.
-    raw, _ = fresh_read(pid, dev, array, 8 * N)
+    # Coalesced hookerd reads: the pointer array plus all sixteen structs is ~0.1 s.
+    # The tar/procread path measured 1.9 s per rack and was the largest single cost
+    # in a verification; it stays only as the per-span fallback in mem_read_many.
+    raw = mem_read(pid, dev, array, 8 * N)
     if raw is None:
         raise SystemExit("cannot read the ball pointer array")
     real_ptrs = list(struct.unpack("<%dQ" % N, raw))
-    pristine = fresh_read_many(pid, dev, real_ptrs, BALL)
+    pristine = mem_read_many(pid, dev, real_ptrs)
     for i, blob in enumerate(pristine):
         if blob is None:
             raise SystemExit("cannot read the ball struct at slot %d (%#x)"
@@ -819,7 +916,7 @@ def run(args):
     log("  shooter (%9.3f, %9.3f)   velocity (%.3f, %.3f)   spin (%.3f, %.3f)"
         % (args.shooter[0], args.shooter[1], vel[0], vel[1],
            args.spin[0], args.spin[1]))
-    check, _ = fresh_read(pid, dev, copies[cue_i], BALL)
+    check = mem_read(pid, dev, copies[cue_i], BALL)
     if check is None:
         raise SystemExit("the clone block is unreadable")
     cb = parse_ball(check)
@@ -883,7 +980,7 @@ def run(args):
 
     # ---- sample: the fast stream runs on the device, the slow one here ----
     mode = "block"
-    probe, _ = fresh_read(pid, dev, blk, BLOCK)
+    probe = mem_read(pid, dev, blk, BLOCK)
     if probe is None or unpack_block(probe) is None:
         mode = "per-ball"
     log("  [read mode] %s" % ("ONE read of 0x1800 bytes for all 16 balls"
@@ -897,11 +994,26 @@ def run(args):
             # Zero-write: direct native step() invocation via pt_call.
             # No game memory writes: no gate byte, no array, no structs.
             ticks = int(args.timeout / 0.05)
-            eng = P.cached_engine(pid, step)
+            eng = args.engine
+            if eng is not None:
+                if engine_is_table(pid, dev, base, eng):
+                    log("  step x0 (Table) %#x (supplied, verified)" % eng)
+                else:
+                    log("  *** supplied step x0 %#x does not chain to the Table "
+                        "class -- ignoring it" % eng)
+                    eng = None
+            if not eng:
+                cached = P.cached_engine(pid, step, array)
+                if cached and engine_is_table(pid, dev, base, cached):
+                    eng = cached
+                    log("  step x0 (Table) %#x (cached for this array)" % eng)
+                elif cached:
+                    log("  cached step x0 %#x is no longer a Table -- re-reading"
+                        % cached)
             if not eng:
                 eng, _ = live_step_args(pid, tid, step)
                 if eng:
-                    P.cache_engine(pid, step, eng)
+                    P.cache_engine(pid, step, eng, array)
             if not eng:
                 raise SystemExit("could not read engine argument (x20 at step+0x7c)")
             log("  zero-write: driving step() natively via pt_call (engine %#x, max %d ticks)..." % (eng, ticks))
@@ -912,16 +1024,32 @@ def run(args):
                        swap_fetch=fetch, swap_blk=blk + PTRS_OFF,
                        swap_fetch2=fetch2, swap_fetch3=fetch3,
                        ticks=ticks, shot_blk=blk + SHOT_OFF, clones_blk=blk, snap_out=snap_file)
-            dev.pull(snap_file, snap_local)
-            P.sh("rm -f %s" % snap_file)
-            fast = parse_readsnap(snap_local)
-            log("  zero-write: %d records parsed from native loop" % len(fast))
+            final = None
+            if args.verdict_only:
+                # The malloc'd block outlives the call -- Call only frees pages it
+                # loaded -- so the final ball states are still right there. The
+                # snapshot on the device is deleted unread: its only job in this
+                # mode was to let pt_call's early-rest check run.
+                data = mem_read(pid, dev, blk, BLOCK)
+                final = unpack_block(data) if data else None
+                if final is not None:
+                    P.sh("rm -f %s" % snap_file)
+                    log("  zero-write: verdict from final clone states "
+                        "(snapshot not pulled)")
+            if final is None:
+                dev.pull(snap_file, snap_local)
+                P.sh("rm -f %s" % snap_file)
+                fast = parse_readsnap(snap_local)
+                log("  zero-write: %d records parsed from native loop" % len(fast))
+            else:
+                slow.append((0.0, final))
             fast_mode = True
-            rate = (len(fast), len(fast) * 0.05, 20.0)
-            data, clock = fresh_read(pid, dev, blk, BLOCK, with_clock=True)
-            cur_balls = unpack_block(data) if data else None
-            if cur_balls:
-                slow.append((clock if clock is not None else 0.0, cur_balls))
+            rate = ((len(fast), len(fast) * 0.05, 20.0) if fast else None)
+            if final is None:
+                data, clock = fresh_read(pid, dev, blk, BLOCK, with_clock=True)
+                cur_balls = unpack_block(data) if data else None
+                if cur_balls:
+                    slow.append((clock if clock is not None else 0.0, cur_balls))
         else:
             if not release():
                 raise SystemExit("release failed -- the gate byte never came back as 1")
@@ -996,7 +1124,7 @@ def run(args):
 
     # ---- did the REAL balls move? ----
     moved_real = worst_real = 0
-    real_now = fresh_read_many(pid, dev, real_ptrs, BALL)
+    real_now = mem_read_many(pid, dev, real_ptrs)
     for i, b in enumerate(real_now):
         if b is None:
             continue
@@ -1011,6 +1139,9 @@ def run(args):
         t0 = fast[0][0]
         samples = [((t - t0) / 1000.0, balls) for t, balls in fast]
         source = "readsnap"
+    elif args.verdict_only:
+        samples = [(0.0, balls) for _, balls in slow]
+        source = "final-state"
     else:
         t0 = slow[0][0] if slow else 0.0
         # slow times are CLOCK_MONOTONIC microseconds (procread --clock), the same unit
@@ -1067,7 +1198,8 @@ def run(args):
            # WHAT PRODUCED THIS. It was absent, so a 2.5 Hz adb-poll file and a 10.9 kHz
            # readsnap file were indistinguishable once written -- and every downstream
            # reader (ask_traj, draw_paths, compare_runs) drew them the same way.
-           "source": "readsnap" if fast else "adb-poll",
+           "source": source,
+           "verdict_only": bool(args.verdict_only),
            "samples": len(samples),
            "sample_hz": round(rate[2], 1) if rate else None,
            "shot": {"vx": vel[0], "vy": vel[1],
@@ -1079,7 +1211,7 @@ def run(args):
            # really the engine pushing back a ball that is not in the game.
            "parked": sorted(parked),
            "duration_ms": round(duration_ms, 1), "balls": balls_out}
-    if not fast:
+    if not fast and not args.verdict_only:
         out["warning"] = (
             "sampled by the adb poll, not readsnap: read this as a pot decision, not a "
             "trajectory. readsnap is not installed on the device.")
@@ -1099,7 +1231,7 @@ def run(args):
     log("  wrote %s" % args.out)
 
     # ---- the cross-check ----
-    if fast and slow:
+    if fast and slow and not args.verdict_only:
         cc = cross_check(fast, slow, [cue_i, obj_i])
         if cc:
             log("\n=== cross-check: fast (readsnap) vs slow (adb poll) ===")
@@ -1124,10 +1256,13 @@ def run(args):
     log("sample source: %s   read mode: %s   samples: %d%s"
         % (source, mode, len(samples),
            "   achieved: %.1f Hz" % rate[2] if rate else ""))
-    if not fast:
+    if not fast and not args.verdict_only:
         log("*** NOT A TRAJECTORY: the adb poll was the only sampler (readsnap absent). "
             "The %d points in this file are a pot decision, not a path. ***"
             % len(samples))
+    if args.verdict_only:
+        log("verdict-only: final clone states read after the call -- no trajectory, "
+            "no snapshot transfer")
     if moved_real:
         log("*** %d REAL BALLS MOVED (worst %.3f units) -- the clones were supposed "
             "to contain this ***" % (moved_real, worst_real))
@@ -1174,6 +1309,23 @@ def main():
                     help="readsnap interval floor, microseconds (default 1000)")
     ap.add_argument("--max-mb", type=float, default=120.0,
                     help="cap on the device-side sample file, MB")
+    ap.add_argument("--pid", type=int, default=None,
+                    help="known target pid; skips the pidof")
+    ap.add_argument("--tid", type=int, default=None,
+                    help="known physics tid; skips the thread scan")
+    ap.add_argument("--step", type=lambda s: int(s, 0), default=None,
+                    help="known step address; skips the disassembly scan")
+    ap.add_argument("--fetch", type=lambda s: int(s, 0), default=None,
+                    help="known ball-fetch address; skips the disassembly scan")
+    ap.add_argument("--array", type=lambda s: int(s, 0), default=None,
+                    help="known ball-pointer array; still verified before use, and "
+                         "skips the gate probe + rdwatch discovery in --zero-write")
+    ap.add_argument("--engine", type=lambda s: int(s, 0), default=None,
+                    help="known step() x0 (the Table); checked against the live Table "
+                         "class before use, and skips the cached/live rdwatch re-read")
+    ap.add_argument("--verdict-only", action="store_true",
+                    help="read the final clone states after the native call instead "
+                         "of pulling and parsing the whole snapshot stream")
     args = ap.parse_args()
     global _scratch
     _scratch = tempfile.mkdtemp(prefix="traj_")

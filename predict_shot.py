@@ -443,21 +443,47 @@ def cache_array(pid, step, array):
         pass
 
 
-def cached_engine(pid, step):
+# step()'s x0 is the TABLE, and a table is per-RACK, not per-pid: a new game
+# allocates a new Table and frees the old one.  Keying only on pid+step reused a
+# 13-minute-old Table after the ball array had changed; step() dereferenced the
+# freed object and MCRenderer died on tick 0 (SIGSEGV, fault addr 0x206).  The
+# verified array is the table's identity, so the cache is keyed on it and ages out
+# even if malloc hands the same array address to a later table.
+ENGINE_CACHE_SECS = 300.0
+
+
+def _engine_key(pid, step, array):
+    return "%d:%x:%x" % (pid, step, array)
+
+
+def cached_engine(pid, step, array, max_age=ENGINE_CACHE_SECS):
+    """The Table for THIS verified array, if one was found recently enough.
+
+    None when the array is unknown: without it there is no way to tell one
+    table's Table from another's, and guessing is what crashed the game.
+    """
+    if array is None:
+        return None
     try:
         d = json.load(open(_ENGINE_CACHE_FILE))
     except (OSError, ValueError):
         return None
-    v = d.get("%d:%x" % (pid, step))
-    return int(v, 16) if v else None
+    v = d.get(_engine_key(pid, step, array))
+    if not isinstance(v, dict):
+        return None
+    if time.time() - v.get("ts", 0.0) > max_age:
+        return None
+    return int(v["engine"], 16) if v.get("engine") else None
 
 
-def cache_engine(pid, step, eng):
+def cache_engine(pid, step, eng, array):
+    if array is None:
+        return
     try:
         d = json.load(open(_ENGINE_CACHE_FILE))
     except (OSError, ValueError):
         d = {}
-    d["%d:%x" % (pid, step)] = "%x" % eng
+    d[_engine_key(pid, step, array)] = {"engine": "%x" % eng, "ts": time.time()}
     try:
         with open(_ENGINE_CACHE_FILE, "w") as f:
             json.dump(d, f)

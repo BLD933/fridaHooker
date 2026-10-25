@@ -165,7 +165,14 @@ python3 game/live_radar.py
   angle/power it compares against are latched from the last pulled engine
   sample, before release resets the pull.
 - Keys: `[←/→]` aim, `[↑/↓]` power (a 2.5 s test override), `[SPACE]` run the
-  zero-write ground-truth simulator, `[Q]` quit.
+  zero-write ground-truth simulator (~8.6 s), `[Q]` quit.
+- `[SPACE]` hands the verifier its live pid, tid, `step`/`fetch`, ball array and
+  Table, so it never re-derives addresses or reuses a Table from a previous
+  rack. The Table is validated against the engine's class chain: a new rack
+  allocates a new Table and frees the old one. With `--verdict-only`, the run
+  skips snapshot capture, cross-check and trajectory transfer (8.0 s vs 10.1 s
+  full path) and prints `CONFIRMED POT`, `MISS`, or `NO SHOT` (exit 4 — the
+  engine never stepped the clones; retry).
 
 The engine's raw power is a normalised pull (0..1) and the solver uses its own
 100..1000 scale, so the HUD maps `100 + 900 × raw`. The geometry verdict does
