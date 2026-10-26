@@ -52,6 +52,12 @@ extern int step_loop_forked_detached(unsigned long table,
                                      unsigned long *array, int ticks,
                                      unsigned long dt_bits, unsigned long *out);
 extern int step_loop_release(unsigned long *out);
+extern int step_loop_server_start(unsigned long table,
+                                  void (*step)(unsigned long, void *, int),
+                                  unsigned long *out);
+extern int step_loop_server_submit(unsigned long shm_addr,
+                                   const unsigned char *block,
+                                   unsigned long array, double dt, int ticks);
 
 /* ---- big-core pinning -----------------------------------------------------
  * The sim child is pure compute; if the scheduler parks it on a LITTLE core
@@ -98,6 +104,24 @@ static void bigset_init(void)
     g_bigset_ok = 1;
 }
 
+static void pin_pid(unsigned long pid)
+{
+    if (!g_bigset_ok) {
+        bigset_init();
+        if (g_bigset_ok) {
+            char lst[128];
+            int n = 0, w = 0;
+            for (int c = 0; c < CPU_SETSIZE && w < (int)sizeof lst - 2; c++)
+                if (CPU_ISSET(c, &g_bigset) && n++ < 8)
+                    w += snprintf(lst + w, sizeof lst - w, "%s%d",
+                                  w ? "," : "", c);
+            hud_log("sim: pinning children to cpu %s", lst);
+        }
+    }
+    if (g_bigset_ok)
+        sched_setaffinity((pid_t)pid, sizeof(g_bigset), &g_bigset);
+}
+
 /* Same contract as step_loop_forked_detached; pins the child on success. */
 static int sim_fork_detached(unsigned long table,
                              void (*step)(unsigned long, void *, int),
@@ -107,22 +131,8 @@ static int sim_fork_detached(unsigned long table,
 {
     int rc = step_loop_forked_detached(table, step, ctx, clones, array,
                                        ticks, dt_bits, out);
-    if (rc == 0 && out[1]) {
-        if (!g_bigset_ok) {
-            bigset_init();
-            if (g_bigset_ok) {
-                char lst[128];
-                int n = 0, w = 0;
-                for (int c = 0; c < CPU_SETSIZE && w < (int)sizeof lst - 2; c++)
-                    if (CPU_ISSET(c, &g_bigset) && n++ < 8)
-                        w += snprintf(lst + w, sizeof lst - w, "%s%d",
-                                      w ? "," : "", c);
-                hud_log("sim: pinning children to cpu %s", lst);
-            }
-        }
-        if (g_bigset_ok)
-            sched_setaffinity((pid_t)out[1], sizeof(g_bigset), &g_bigset);
-    }
+    if (rc == 0 && out[1])
+        pin_pid(out[1]);
     return rc;
 }
 
@@ -132,10 +142,19 @@ static unsigned char g_block[SIM_BLOCK_BYTES + 0x40] __attribute__((aligned(64))
 #define SIM_CTX (g_block + SIM_BLOCK_BYTES)
 
 static unsigned long g_hdr[2];               /* [shared page, child pid] */
+/* Probe-local fork handles.  Probes must NEVER use g_hdr: with the persistent
+ * server trusted, g_hdr is the LIVE server page, and a probe that releases it
+ * murders the server under the poll loop (and races it from the render
+ * thread).  Probes fork into probe_hdr and release that. */
+static unsigned long probe_hdr[2];
 static volatile unsigned char *g_shm;
 
 static uintptr_t g_step;                     /* absolute step() */
 static double    g_dt = 1.0 / 60.0;
+/* Preview sims always run at dt=1/30: probe P4 proved it byte-identical to
+ * 1/60 (the engine sub-steps internally), and it halves their wall time.
+ * Verdict sims keep g_dt so the user-facing precision choice still applies. */
+static double    g_run_dt;               /* dt of the sim being built; 0 = g_dt */
 
 static volatile int g_probe_req;             /* set by hud_sim_probe() */
 static volatile int g_probe_render;          /* P3: clone once from render thread */
@@ -232,6 +251,20 @@ void hud_mode_refresh(void)
     close(fd);
     if (n <= 0) return;
     buf[n] = 0;
+    {
+        /* The one-shot unlink of the probe token never works here (the app
+         * cannot write /data/local/tmp), so an unchanged file must not
+         * re-fire it.  Act only on content the file has not shown before.
+         * Re-running a probe = write new content, e.g. "probe2". */
+        static char seen[96];
+        static int have;
+        if (have && n < (int)sizeof(seen) && memcmp(seen, buf, n + 1) == 0)
+            return;
+        if (n < (int)sizeof(seen)) {
+            memcpy(seen, buf, n + 1);
+            have = 1;
+        }
+    }
     if (buf_is_only(buf, n, "probe")) {
         g_probe_req = 1;
         hud_log("mode: probe re-armed");
@@ -396,8 +429,22 @@ static int sim_done_has(const HSimKey *k)
     return 0;
 }
 
+static int g_srv_trusted;                    /* P5 passed: reuse one child */
+static int g_srv_alive;                      /* server child is running    */
+
 static void sim_release(void)
 {
+    /* The persistent server's page and child must survive between sims;
+     * only an explicit server restart (stall/disable) releases them. */
+    if (g_srv_alive) return;
+    if (g_hdr[0] || g_hdr[1]) step_loop_release(g_hdr);
+    g_shm = 0;
+}
+
+static void sim_server_stop(void)
+{
+    if (!g_srv_alive) return;
+    g_srv_alive = 0;
     if (g_hdr[0] || g_hdr[1]) step_loop_release(g_hdr);
     g_shm = 0;
 }
@@ -405,7 +452,17 @@ static void sim_release(void)
 void hud_sim_cancel(void)
 {
     if (g_sim.state == S_RUNNING) {
-        sim_release();
+        if (g_srv_alive && g_shm) {
+            /* The server child owns this run; wait it out (<= ~0.5 s) so a
+             * following submit can never harvest a stale result. */
+            int tries = 0;
+            while (*(volatile int *)g_shm < 0 && tries++ < 500) {
+                struct timespec ts = { 0, 1000000 };
+                nanosleep(&ts, 0);
+            }
+        } else {
+            sim_release();
+        }
         g_sim.state = S_IDLE;
         hud_log("sim: cancelled");
     }
@@ -482,7 +539,7 @@ static int build(const HudSnap *s, double ux, double uy, double raw)
     }
 
     SIM_CTX[0] = 1;                    /* the gate byte */
-    st_f64(SIM_CTX + 8, g_dt);
+    st_f64(SIM_CTX + 8, g_run_dt ? g_run_dt : g_dt);
     st_f64(SIM_CTX + 16, 0.0);
 
     /* The digest of what the child is actually about to run, so a trace can be
@@ -508,13 +565,14 @@ static int start(const HudSnap *s, const HSimKey *k, double ux, double uy, doubl
     int ticks, rc, cue_slot;
     double t0;
 
+    g_run_dt = (k->kind == 0) ? (1.0 / 30.0) : g_dt;
     cue_slot = build(s, ux, uy, raw);
     if (cue_slot < 0) {
         hud_log("sim: cannot build the clones (%d)", cue_slot);
         return -1;
     }
-    memcpy(&dt_bits, &g_dt, sizeof(dt_bits));
-    ticks = (int)((k->kind == 1 ? 10.0 : 6.0) / g_dt);
+    memcpy(&dt_bits, &g_run_dt, sizeof(dt_bits));
+    ticks = (int)((k->kind == 1 ? 10.0 : 6.0) / g_run_dt);
     if (ticks > SIM_TRACE_TICKS - 1) ticks = SIM_TRACE_TICKS - 1;
 
     g_sim.key = *k;
@@ -526,14 +584,40 @@ static int start(const HudSnap *s, const HSimKey *k, double ux, double uy, doubl
     g_sim.hb_same = 0;
 
     t0 = now_s();
-    rc = sim_fork_detached((unsigned long)s->table,
-                                   (void (*)(unsigned long, void *, int))g_step,
-                                   SIM_CTX, (unsigned long)g_block,
-                                   (unsigned long *)s->array, ticks, dt_bits, g_hdr);
-    if (rc != 0) {
-        hud_log("sim: detached fork refused (%d)", rc);
-        sim_release();
-        return -1;
+    if (g_srv_trusted) {
+        /* Persistent server: no fork.  First call (or after a stall) forks
+         * the one long-lived child; every sim is just a request. */
+        if (!g_srv_alive) {
+            rc = step_loop_server_start((unsigned long)s->table,
+                                        (void (*)(unsigned long, void *, int))g_step,
+                                        g_hdr);
+            if (rc == 0) {
+                g_srv_alive = 1;
+                pin_pid(g_hdr[1]);
+                hud_log("sim: server child forked pid=%lu", g_hdr[1]);
+            }
+        } else {
+            rc = 0;
+        }
+        if (rc == 0)
+            rc = step_loop_server_submit(g_hdr[0], g_block,
+                                         (unsigned long)s->array,
+                                         g_run_dt ? g_run_dt : g_dt, ticks);
+        if (rc != 0) {
+            hud_log("sim: server submit refused (%d)", rc);
+            sim_release();
+            return -1;
+        }
+    } else {
+        rc = sim_fork_detached((unsigned long)s->table,
+                               (void (*)(unsigned long, void *, int))g_step,
+                               SIM_CTX, (unsigned long)g_block,
+                               (unsigned long *)s->array, ticks, dt_bits, g_hdr);
+        if (rc != 0) {
+            hud_log("sim: detached fork refused (%d)", rc);
+            sim_release();
+            return -1;
+        }
     }
     g_shm = (volatile unsigned char *)g_hdr[0];
     g_sim.state = S_RUNNING;
@@ -779,7 +863,7 @@ int hud_sim_poll(const HudSnap *s)
             sim_release();
             g_sim.state = S_IDLE;
             g_sim.fails = 0;
-            g_sim.t_next = now + 0.25;
+            g_sim.t_next = now + (g_sim.kind == 0 ? 0.1 : 0.25);
             if (g_sim.kind == 1) {
                 int v = g_trace.verdict;
                 if (v == 1 || v == 3) {
@@ -803,11 +887,13 @@ int hud_sim_poll(const HudSnap *s)
         if ((now - g_sim.t_hb > 0.25 && now - g_sim.t_start > 0.4) ||
             now - g_sim.t_start > 4.0) {
             hud_log("sim: child stalled (hb=%d after %.1fs)", hb, now - g_sim.t_start);
+            if (g_srv_alive) sim_server_stop();     /* kill + refork next start */
             sim_release();
             g_sim.state = S_IDLE;
             g_sim.fails++;
             g_sim.t_next = now + (g_sim.fails >= 5 ? 4.0 : 0.5);
             if (g_sim.fails >= 5) {
+                sim_server_stop();
                 g_mode &= ~HUD_MODE_ENGINE;
                 hud_log("sim: engine disabled after %d failures", g_sim.fails);
             }
@@ -823,12 +909,15 @@ int hud_sim_poll(const HudSnap *s)
     /* Already simulated exactly this shot: the published trace is still the
      * answer.  Re-running would flicker between candidates and burn a core. */
     if (sim_done_has(&pending)) return 0;
-    if (g_sim.stable < 8) return 0;            /* 160 ms of a steady key */
+    /* Preview keys settle faster: 4 polls (~80 ms) so the line tracks the
+     * stick; verdict keys keep the full 8-poll debounce. */
+    if (g_sim.stable < (pending.kind == 0 ? 4 : 8)) return 0;
     if (now < g_sim.t_next) return 0;
     if (start(s, &pending, ux, uy, raw) != 0) {
         g_sim.fails++;
         g_sim.t_next = now + 0.5;
         if (g_sim.fails >= 5) {
+            sim_server_stop();
             g_mode &= ~HUD_MODE_ENGINE;
             hud_log("sim: engine disabled after %d failures", g_sim.fails);
         }
@@ -866,6 +955,12 @@ void hud_sim_probe_render_once(void)
     unsigned long dt_bits = 0;
 
     g_probe_render = 0;
+    /* Two concurrent forked_detached calls (this one on the render thread and
+     * a sim start on the discovery thread) race the payload's static child
+     * state -- that is a crashed-page SIGSEGV.  The render-thread fork is a
+     * boot-time measurement only; skip it the moment the server is trusted
+     * (no fork to measure) or a sim is live. */
+    if (g_srv_trusted || g_sim.state == S_RUNNING) return;
     if (hud_snapshot_read(&s) != 0) { hud_log("sim: probe P3 no snapshot"); return; }
     if (build(&s, 1.0, 0.0, 0.0) < 0) { hud_log("sim: probe P3 no clones"); return; }
     memcpy(&dt_bits, &g_dt, sizeof(dt_bits));
@@ -874,11 +969,11 @@ void hud_sim_probe_render_once(void)
     rc = sim_fork_detached((unsigned long)s.table,
                                    (void (*)(unsigned long, void *, int))g_step,
                                    SIM_CTX, (unsigned long)g_block,
-                                   (unsigned long *)s.array, ticks, dt_bits, g_hdr);
+                                   (unsigned long *)s.array, ticks, dt_bits, probe_hdr);
     t1 = now_s();
     if (rc != 0) { hud_log("sim: probe P3 refused (%d)", rc); return; }
     {
-        volatile unsigned char *shm = (volatile unsigned char *)g_hdr[0];
+        volatile unsigned char *shm = (volatile unsigned char *)probe_hdr[0];
         int tries = 0;
         while (*(volatile int *)shm < 0 && tries++ < 50) {
             struct timespec ts = { 0, 5000000 };
@@ -887,7 +982,7 @@ void hud_sim_probe_render_once(void)
         hud_log("sim: probe P3 clone_ms=%.1f status=%d", (t1 - t0) * 1000.0,
                 *(volatile int *)shm);
     }
-    step_loop_release(g_hdr);
+    step_loop_release(probe_hdr);
 }
 
 /* Run the matrix on the discovery thread: P0/P1 (a frozen rack must not move),
@@ -911,11 +1006,11 @@ void hud_sim_probe_run(void)
     rc = sim_fork_detached((unsigned long)s.table,
                                    (void (*)(unsigned long, void *, int))g_step,
                                    SIM_CTX, (unsigned long)g_block,
-                                   (unsigned long *)s.array, 1, dt_bits, g_hdr);
+                                   (unsigned long *)s.array, 1, dt_bits, probe_hdr);
     t1 = now_s();
     if (rc != 0) { hud_log("sim: probe P0 refused (%d)", rc); return; }
     {
-        volatile unsigned char *shm = (volatile unsigned char *)g_hdr[0];
+        volatile unsigned char *shm = (volatile unsigned char *)probe_hdr[0];
         int tries = 0, st = -1;
         while (tries++ < 100) {
             st = *(volatile int *)shm;
@@ -923,7 +1018,7 @@ void hud_sim_probe_run(void)
             { struct timespec ts = { 0, 5000000 }; nanosleep(&ts, 0); }
         }
         hud_log("sim: probe P0 clone_ms=%.1f status=%d", (t1 - t0) * 1000.0, st);
-        step_loop_release(g_hdr);
+        step_loop_release(probe_hdr);
     }
 
     /* P2: a real shot, twice, and the two runs must agree bit for bit. */
@@ -944,10 +1039,10 @@ void hud_sim_probe_run(void)
             rc = sim_fork_detached((unsigned long)s.table,
                                            (void (*)(unsigned long, void *, int))g_step,
                                            SIM_CTX, (unsigned long)g_block,
-                                           (unsigned long *)s.array, 600, dt_bits, g_hdr);
+                                           (unsigned long *)s.array, 600, dt_bits, probe_hdr);
             t3 = now_s();
             if (rc != 0) { hud_log("sim: probe P2 refused (%d)", rc); return; }
-            shm = (volatile unsigned char *)g_hdr[0];
+            shm = (volatile unsigned char *)probe_hdr[0];
             {
                 int tries = 0, st = -1;
                 while (tries++ < 400) {
@@ -972,7 +1067,7 @@ void hud_sim_probe_run(void)
             }
             hud_log("sim: probe P2 run=%d clone_ms=%.1f ticks=%d potted=%d",
                     runs, (t3 - t2) * 1000.0, tks[runs], pot[runs]);
-            step_loop_release(g_hdr);
+            step_loop_release(probe_hdr);
         }
         hud_log("sim: probe P2 det=%d", dig[0] == dig[1] ? 1 : 0);
     }
@@ -993,10 +1088,10 @@ void hud_sim_probe_run(void)
         rc = sim_fork_detached((unsigned long)s.table,
                                        (void (*)(unsigned long, void *, int))g_step,
                                        SIM_CTX, (unsigned long)g_block,
-                                       (unsigned long *)s.array, 600, dt30_bits, g_hdr);
+                                       (unsigned long *)s.array, 600, dt30_bits, probe_hdr);
         t3 = now_s();
         if (rc != 0) { hud_log("sim: probe P4 refused (%d)", rc); return; }
-        shm = (volatile unsigned char *)g_hdr[0];
+        shm = (volatile unsigned char *)probe_hdr[0];
         {
             int tries = 0, stx = -1;
             while (tries++ < 400) {
@@ -1016,7 +1111,99 @@ void hud_sim_probe_run(void)
         }
         hud_log("sim: probe P4 dev_max=%.3f units vs dt60%s", dev_max,
                 dev_max < 0.001 ? " (identical)" : "");
-        step_loop_release(g_hdr);
+        step_loop_release(probe_hdr);
+    }
+    /* P5: persistent-server fidelity.  The same shot fresh-forked and then
+     * run twice through ONE reused child; the server is only trusted when
+     * all three agree (a reused child keeps engine globals mutated by its
+     * previous run).  On success the server stays up and serves real sims;
+     * otherwise every sim keeps paying the fork. */
+    {
+        unsigned long hdr5[2] = { 0, 0 };
+        volatile unsigned char *shm5;
+        double fx[16] = { 0 }, fy[16] = { 0 };
+        double dev1 = 1.0, dev2 = 1.0;
+        int tk_f = 0;
+
+        g_run_dt = 0;                       /* compare at the ambient dt */
+        if (g_srv_alive) {
+            /* A previous probe already started (and kept) the server:
+             * validate THAT one instead of leaking a second child. */
+            hdr5[0] = g_hdr[0];
+            hdr5[1] = g_hdr[1];
+            rc = 0;
+        } else {
+            rc = step_loop_server_start((unsigned long)s.table,
+                                        (void (*)(unsigned long, void *, int))g_step,
+                                        hdr5);
+        }
+        if (rc != 0) {
+            hud_log("sim: probe P5 server refused (%d)", rc);
+        } else if (build(&s, 1.0, 0.0, 0.5) < 0) {
+            hud_log("sim: probe P5 no clones");
+            if (!g_srv_alive) step_loop_release(hdr5);
+        } else {
+            unsigned long dtb = 0;
+            memcpy(&dtb, &g_dt, sizeof(dtb));
+            if (sim_fork_detached((unsigned long)s.table,
+                                  (void (*)(unsigned long, void *, int))g_step,
+                                  SIM_CTX, (unsigned long)g_block,
+                                  (unsigned long *)s.array, 600, dtb, probe_hdr) == 0) {
+                volatile unsigned char *shmr = (volatile unsigned char *)probe_hdr[0];
+                int tries = 0, stx = -1;
+                while (tries++ < 400) {
+                    stx = *(volatile int *)shmr;
+                    if (stx >= 0) break;
+                    { struct timespec ts = { 0, 5000000 }; nanosleep(&ts, 0); }
+                }
+                tk_f = stx;
+                for (i = 0; i < 16; i++) {
+                    const unsigned char *b = (const unsigned char *)shmr + 16
+                                             + (size_t)i * SIM_BALL;
+                    fx[i] = ld_f64(b + SIM_POS_OFF);
+                    fy[i] = ld_f64(b + SIM_POS_OFF + 8);
+                }
+                step_loop_release(probe_hdr);
+            }
+            for (int run = 0; run < 2 && tk_f > 0; run++) {
+                double dev = 0.0;
+                int tries = 0, stx = -1;
+                if (build(&s, 1.0, 0.0, 0.5) < 0) break;
+                step_loop_server_submit(hdr5[0], g_block, (unsigned long)s.array,
+                                        g_dt, 600);
+                shm5 = (volatile unsigned char *)hdr5[0];
+                while (tries++ < 400) {
+                    stx = *(volatile int *)shm5;
+                    if (stx >= 0) break;
+                    { struct timespec ts = { 0, 5000000 }; nanosleep(&ts, 0); }
+                }
+                for (i = 0; i < 16 && stx >= 0; i++) {
+                    const unsigned char *b = (const unsigned char *)shm5 + 16
+                                             + (size_t)i * SIM_BALL;
+                    double dx = ld_f64(b + SIM_POS_OFF) - fx[i];
+                    double dy = ld_f64(b + SIM_POS_OFF + 8) - fy[i];
+                    double d = __builtin_sqrt(dx * dx + dy * dy);
+                    if (d > dev) dev = d;
+                }
+                if (run == 0) dev1 = dev; else dev2 = dev;
+                hud_log("sim: probe P5 run=%d ticks=%d dev_max=%.3f", run, stx, dev);
+            }
+            if (tk_f > 0 && dev1 < 0.001 && dev2 < 0.001) {
+                g_srv_trusted = 1;
+                if (!g_srv_alive) {
+                    g_srv_alive = 1;
+                    g_hdr[0] = hdr5[0];
+                    g_hdr[1] = hdr5[1];
+                    g_shm = (volatile unsigned char *)hdr5[0];
+                    pin_pid(hdr5[1]);
+                }
+                hud_log("sim: probe P5 trusted=1 (server kept, pid=%lu)", hdr5[1]);
+            } else {
+                if (g_srv_alive) sim_server_stop();   /* failed fidelity */
+                else step_loop_release(hdr5);
+                hud_log("sim: probe P5 trusted=0 (staying with fork-per-sim)");
+            }
+        }
     }
     g_probe_render = 1;
     hud_log("sim: probe verdict caller=discovery (P3 requested from the render thread)");

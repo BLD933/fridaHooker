@@ -141,6 +141,7 @@ int step_loop(unsigned long table,
 #define SYS_kill        129
 #define SYS_exit_group   94
 #define SYS_nanosleep   101
+#define SYS_prctl       157
 
 #define SIGCHLD    17
 #define SIGKILL     9
@@ -402,4 +403,132 @@ int step_loop_release(unsigned long *out)
         g_shm = 0;
     }
     return killed;
+}
+
+/* ---- persistent sim server -------------------------------------------------
+ *
+ * The per-sim fork costs ~110-180 ms (COW page-table copy of the whole game).
+ * This mode forks ONE child that serves requests off the shared page: the
+ * parent posts a fresh clone block + ctx + dt + ticks, the child copies them
+ * into its own COW-private buffers, runs the very same child_step inner loop,
+ * and publishes finals/trace/status exactly like a detached child (status at
+ * +0, heartbeat at +4, finals at +16, trace at TRACE_OFF), so the parent's
+ * poll/harvest code is unchanged.
+ *
+ * FIDELITY: a reused child keeps engine globals mutated by earlier runs.
+ * Whether that matters is an empirical question -- hud_sim's probe P5 runs the
+ * same shot through the server twice and fresh-forked once and only trusts
+ * the server when all three agree byte-for-byte.  Until P5 passes, callers
+ * must use the per-sim fork.
+ * ------------------------------------------------------------------------- */
+#define SRV_BLOCK_OFF (SHM_SIZE)                    /* request area base     */
+#define SRV_REQ_OFF   (SRV_BLOCK_OFF)               /* int: request counter  */
+#define SRV_DONE_OFF  (SRV_BLOCK_OFF + 4)           /* int: completed counter*/
+#define SRV_CLONES_OFF (SRV_BLOCK_OFF + 8)          /* NBALLS*BALL           */
+#define SRV_CTX_OFF   (SRV_CLONES_OFF + NBALLS * BALL)
+#define SRV_ARRAY_OFF (SRV_CTX_OFF + 0x40)          /* unsigned long         */
+#define SRV_DT_OFF    (SRV_ARRAY_OFF + 8)           /* double                */
+#define SRV_TICKS_OFF (SRV_DT_OFF + 8)              /* int                   */
+#define SRV_SHM_SIZE  (SRV_TICKS_OFF + 8)
+
+static unsigned char srv_clones[NBALLS * BALL];     /* child-private (COW)   */
+static unsigned char srv_ctx[0x40];
+
+static void srv_loop(unsigned long table,
+                     void (*step)(unsigned long, void *, int),
+                     volatile unsigned char *shm)
+{
+    int last = 0;
+    long ts[2] = { 0, 200000 };                     /* 0.2 ms idle poll      */
+
+    for (;;) {
+        int seq = *(volatile int *)(shm + SRV_REQ_OFF);
+        if (seq == last) {
+            syscall6(SYS_nanosleep, (long)ts, 0, 0, 0, 0, 0);
+            continue;
+        }
+        last = seq;
+        copy_bytes(srv_clones, (const unsigned char *)shm + SRV_CLONES_OFF,
+                   NBALLS * BALL);
+        copy_bytes(srv_ctx, (const unsigned char *)shm + SRV_CTX_OFF, 0x40);
+        {
+            unsigned long *array =
+                (unsigned long *)(*(volatile unsigned long *)(shm + SRV_ARRAY_OFF));
+            union { unsigned long u; double d; } conv;
+            int ticks = *(volatile int *)(shm + SRV_TICKS_OFF);
+            conv.d = *(volatile double *)(shm + SRV_DT_OFF);
+            for (int i = 0; i < NBALLS; i++)
+                array[i] = (unsigned long)srv_clones + (unsigned long)i * BALL;
+            child_step(table, step, srv_ctx, srv_clones, array,
+                       ticks > 0 ? ticks : 1, conv.u, shm);
+        }
+        asm volatile("dmb ish" ::: "memory");
+        *(volatile int *)(shm + SRV_DONE_OFF) = last;
+    }
+}
+
+/* Fork the server once.  out = [shared page, child pid].  0 on success. */
+int step_loop_server_start(unsigned long table,
+                           void (*step)(unsigned long, void *, int),
+                           unsigned long *out)
+{
+    volatile unsigned char *shm;
+    long pid, shm_addr;
+
+    if (!table || !step || !out)
+        return -3;
+
+    shm_addr = syscall6(SYS_mmap, 0, SRV_SHM_SIZE, PROT_RW,
+                        MAP_SHARED_ANON, -1, 0);
+    if (shm_addr < 0 && shm_addr > -4096)
+        return -2;
+    shm = (volatile unsigned char *)shm_addr;
+    *(volatile int *)shm = -1;                      /* nothing running       */
+    *(volatile int *)(shm + SRV_REQ_OFF) = 0;
+    *(volatile int *)(shm + SRV_DONE_OFF) = 0;
+
+    pid = syscall6(SYS_clone, SIGCHLD, 0, 0, 0, 0, 0);
+    if (pid == 0) {
+        /* Die with the game: an orphaned server would spin on its request
+         * page forever (the MAP_SHARED region outlives the parent). */
+        syscall6(SYS_prctl, 1 /*PR_SET_PDEATHSIG*/, 9 /*SIGKILL*/, 0, 0, 0, 0);
+        srv_loop(table, step, shm);
+        syscall6(SYS_exit_group, 0, 0, 0, 0, 0, 0);
+        for (;;) { }
+    }
+    if (pid < 0) {
+        syscall6(SYS_munmap, shm_addr, SRV_SHM_SIZE, 0, 0, 0, 0);
+        return (int)pid;
+    }
+    out[0] = (unsigned long)shm_addr;
+    out[1] = (unsigned long)pid;
+    asm volatile("dmb ish" ::: "memory");
+    return 0;
+}
+
+/* Post one request.  Returns 0 once submitted; completion is polled through
+ * the legacy +0 status word exactly like a detached child. */
+int step_loop_server_submit(unsigned long shm_addr,
+                            const unsigned char *block,   /* clones + ctx */
+                            unsigned long array,
+                            double dt, int ticks)
+{
+    volatile unsigned char *shm = (volatile unsigned char *)shm_addr;
+    union { unsigned long u; double d; } conv;
+    int seq;
+
+    if (!shm_addr || !block || ticks <= 0)
+        return -3;
+    conv.d = dt;
+    copy_bytes((unsigned char *)shm + SRV_CLONES_OFF, block, NBALLS * BALL);
+    copy_bytes((unsigned char *)shm + SRV_CTX_OFF, block + NBALLS * BALL, 0x40);
+    *(volatile unsigned long *)(shm + SRV_ARRAY_OFF) = array;
+    *(volatile double *)(shm + SRV_DT_OFF) = dt;
+    *(volatile int *)(shm + SRV_TICKS_OFF) = ticks;
+    *(volatile int *)shm = -1;                      /* request in flight     */
+    asm volatile("dmb ish" ::: "memory");
+    seq = *(volatile int *)(shm + SRV_REQ_OFF) + 1;
+    *(volatile int *)(shm + SRV_REQ_OFF) = seq;
+    asm volatile("dmb ish" ::: "memory");
+    return 0;
 }

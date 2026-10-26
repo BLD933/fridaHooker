@@ -9,6 +9,64 @@
 
 #include <dlfcn.h>
 #include <string.h>
+#include <time.h>
+
+/* ---- trajectory morph -----------------------------------------------------
+ * A new sim's path replaces the old one; drawing it directly reads as a jump.
+ * Instead the latest trace is blended in over ~100 ms: matching paths (by ball
+ * id) glide point-by-point from the previous positions to the new ones.  The
+ * blend is materialized whenever a newer trace arrives mid-morph, so chained
+ * updates stay pop-free. */
+static HTrace   g_m_from, g_m_cur;
+static uint64_t g_m_key;                   /* 0 = nothing drawn yet */
+static double   g_m_t0;
+
+#define MORPH_SECS 0.1
+
+static double mono_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static float morph_m(void)
+{
+    float m = (float)((mono_s() - g_m_t0) / MORPH_SECS);
+    return m >= 1.0f ? 1.0f : (m < 0.0f ? 0.0f : m);
+}
+
+/* hp := lerp(op, hp, m).  Correspondence by fractional index along each
+ * polyline: both describe the same shot, so equal fraction ~ equal stage. */
+static void path_lerp(HPath *hp, const HPath *op, float m)
+{
+    for (int k = 0; k < hp->n; k++) {
+        float f = (hp->n > 1) ? (float)k / (float)(hp->n - 1) : 0.0f;
+        float oi = f * (float)(op->n - 1);
+        int o0 = (int)oi, o1 = o0 + 1 < op->n ? o0 + 1 : o0;
+        float fr = oi - (float)o0;
+        float bx = hp->xy[k * 2],     by = hp->xy[k * 2 + 1];
+        float ax = op->xy[o0 * 2]     + (op->xy[o1 * 2]     - op->xy[o0 * 2])     * fr;
+        float ay = op->xy[o0 * 2 + 1] + (op->xy[o1 * 2 + 1] - op->xy[o0 * 2 + 1]) * fr;
+        hp->xy[k * 2]     = ax + (bx - ax) * m;
+        hp->xy[k * 2 + 1] = ay + (by - ay) * m;
+    }
+}
+
+/* dst := b, with b's paths blended toward a's (matched by ball id). */
+static void blend_into(HTrace *dst, const HTrace *a, const HTrace *b, float m)
+{
+    *dst = *b;
+    if (m >= 1.0f) return;
+    for (int j = 0; j < dst->npaths; j++) {
+        HPath *bp = &dst->p[j];
+        for (int i = 0; i < a->npaths; i++)
+            if (a->p[i].id == bp->id && a->p[i].n >= 2) {
+                path_lerp(bp, &a->p[i], m);
+                break;
+            }
+    }
+}
 
 /* ---- constants ------------------------------------------------------------ */
 #define GL_TRIANGLES 0x0004
@@ -511,15 +569,35 @@ static void draw_snap(const HudSnap *s, const HSol *sol, const HTrace *tr)
         }
     }
 
-    /* engine trajectory -- the real path the game's step() produced */
-    if (tr && tr->key) {
+    /* engine trajectory -- the real path the game's step() produced.
+     * tr is the fresh sample; what is drawn is the morphing display copy. */
+    if (tr && tr->key && tr->key != g_m_key) {
+        float m = (g_m_key && g_m_cur.key) ? morph_m() : 1.0f;
+        blend_into(&g_m_from, &g_m_from, &g_m_cur,
+                   (g_m_key && g_m_cur.key) ? m : 1.0f);
+        g_m_cur = *tr;
+        g_m_key = tr->key;
+        g_m_t0 = mono_s();
+    }
+    if (g_m_key) {
+        const HTrace *tr = &g_m_cur;
+        float m = morph_m();
         int is_verdict = (tr->kind == 1);
         for (int j = 0; j < tr->npaths; j++) {
-            const HPath *hp = &tr->p[j];
+            HPath hp = tr->p[j];
             float r, g, b, a, x0, y0, x1, y1;
             int is_cue;
-            if (hp->n < 2) continue;
-            is_cue = (hp->id == 0);
+            if (hp.n < 2) continue;
+            if (m < 1.0f) {
+                const HPath *op = NULL;
+                for (int i = 0; i < g_m_from.npaths; i++)
+                    if (g_m_from.p[i].id == hp.id && g_m_from.p[i].n >= 2) {
+                        op = &g_m_from.p[i];
+                        break;
+                    }
+                if (op) path_lerp(&hp, op, m);
+            }
+            is_cue = (hp.id == 0);
             if (is_verdict) {
                 switch (tr->verdict) {
                     case 1:  r = 0.3f; g = 1.0f; b = 0.4f; break; /* target potted */
@@ -536,9 +614,9 @@ static void draw_snap(const HudSnap *s, const HSol *sol, const HTrace *tr)
                 a = tr->predictive ? 0.4f : 0.85f;
             }
             g_nv = 0;
-            w2p(hp->xy[0], hp->xy[1], &x0, &y0);
-            for (int k = 1; k < hp->n; k++) {
-                w2p(hp->xy[k*2], hp->xy[k*2+1], &x1, &y1);
+            w2p(hp.xy[0], hp.xy[1], &x0, &y0);
+            for (int k = 1; k < hp.n; k++) {
+                w2p(hp.xy[k*2], hp.xy[k*2+1], &x1, &y1);
                 line_px(x0, y0, x1, y1, is_cue ? 3.0f : 2.0f);
                 x0 = x1; y0 = y1;
             }
