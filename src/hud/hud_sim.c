@@ -402,6 +402,7 @@ static struct {
                                 * the last entry only). */
     int      stable;            /* iterations the key has been unchanged */
     double   t_start, t_next;
+    double   cur_raw;           /* raw power of the sim in flight (servo gauge) */
     int      fails;
     int      hb_last, hb_same;
     double   t_hb;
@@ -582,6 +583,7 @@ static int start(const HudSnap *s, const HSimKey *k, double ux, double uy, doubl
     g_sim.pocket = k->pocket;
     g_sim.hb_last = -1;
     g_sim.hb_same = 0;
+    g_sim.cur_raw = raw;
 
     t0 = now_s();
     if (g_srv_trusted) {
@@ -628,7 +630,7 @@ static int start(const HudSnap *s, const HSimKey *k, double ux, double uy, doubl
 
 /* ---- harvest ---------------------------------------------------------------- */
 
-static void publish_verdict(HTrace *t, int ticks)
+static void publish_verdict(HTrace *t, int ticks, int cue_slot)
 {
     const unsigned char *fin = (const unsigned char *)g_shm + 16;
     int potted_mask = 0, scratch = 0, verdict = 0;
@@ -649,6 +651,19 @@ static void publish_verdict(HTrace *t, int ticks)
     t->scratch = scratch;
     t->potted_mask = potted_mask;
     t->ticks = ticks;
+    /* cue-ball rest position: the marker the player reads for next-shot
+     * position and scratch risk */
+    if (cue_slot >= 0) {
+        const unsigned char *cb = fin + (size_t)cue_slot * SIM_BALL;
+        t->cue_x = (float)ld_f64(cb + SIM_POS_OFF);
+        t->cue_y = (float)ld_f64(cb + SIM_POS_OFF + 8);
+        t->cue_potted = (ld_i32(cb + SIM_STATE_OFF) == 4);
+    } else {
+        t->cue_potted = 1;
+    }
+    /* the power that actually potted, for the slider gauge */
+    t->pot_raw = (t->kind == 1 && verdict == 1) ? (float)g_sim.cur_raw : -1.0f;
+    t->cand = g_sim.cand;
 }
 
 static void build_paths(HTrace *t, int ticks, int cue_slot)
@@ -748,7 +763,7 @@ static void harvest(int ticks)
         if (ld_i32(g_block + (size_t)i * SIM_BALL + SIM_ID_OFF) == 0) cue_slot = i;
 
     build_paths(&t, ticks, cue_slot);
-    publish_verdict(&t, ticks);
+    publish_verdict(&t, ticks, cue_slot);
     trace_publish(&t);
 
     if (g_sim.kind == 1) {

@@ -124,6 +124,11 @@ typedef struct {
     int32_t  wait_ms;
     int32_t  predictive;   /* 1 = simulated at an assumed power (stick not pulled) */
     HPath    p[HUD_TRACE_MAXB];
+    /* appended v2 fields: the renderer's extras */
+    float    cue_x, cue_y;  /* engine cue-ball REST position (table units) */
+    int32_t  cue_potted;    /* 1 = the cue went down: no rest marker */
+    float    pot_raw;       /* verdict servo: the raw power that potted; -1 none */
+    int32_t  cand;          /* which ranked candidate produced this trace */
 } HTrace;
 
 /* solver result */

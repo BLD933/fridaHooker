@@ -21,6 +21,13 @@ static HTrace   g_m_from, g_m_cur;
 static uint64_t g_m_key;                   /* 0 = nothing drawn yet */
 static double   g_m_t0;
 
+/* per-candidate verdict cache: every candidate's latest trace stays on the
+ * table until the rack changes, so all options are visible at once */
+static HTrace   g_cand_tr[3];
+static int      g_cand_ok[3];
+static uint64_t g_cand_rack;
+static int      g_v_latest = -1;
+
 #define MORPH_SECS 0.1
 
 static double mono_s(void)
@@ -571,19 +578,30 @@ static void draw_snap(const HudSnap *s, const HSol *sol, const HTrace *tr)
         }
     }
 
-    /* engine trajectory -- the real path the game's step() produced.
-     * tr is the fresh sample; what is drawn is the morphing display copy. */
-    if (tr && tr->key && tr->key != g_m_key) {
+    /* engine trajectories -- the real paths the game's step() produced.
+     * Preview (the player's aim) morphs; verdict candidates are cached per
+     * candidate id and drawn TOGETHER so all options are visible at once. */
+    if (tr && tr->key && tr->kind == 1 && tr->cand >= 0 && tr->cand < 3) {
+        if (tr->rack != g_cand_rack) {
+            memset(g_cand_ok, 0, sizeof(g_cand_ok));
+            g_v_latest = -1;
+            g_cand_rack = tr->rack;
+        }
+        g_cand_tr[tr->cand] = *tr;
+        g_cand_ok[tr->cand] = 1;
+        g_v_latest = tr->cand;
+    } else if (tr && tr->key && tr->kind == 0 && tr->key != g_m_key) {
         float m = g_m_key ? morph_m() : 1.0f;
         blend_into(&g_m_from, &g_m_cur, m);
         g_m_cur = *tr;
         g_m_key = tr->key;
         g_m_t0 = mono_s();
     }
-    if (g_m_key) {
+
+    /* --- the player's aim, morphed ------------------------------------- */
+    if (g_m_key && g_m_cur.kind == 0) {
         const HTrace *tr = &g_m_cur;
         float m = morph_m();
-        int is_verdict = (tr->kind == 1);
         for (int j = 0; j < tr->npaths; j++) {
             HPath hp = tr->p[j];
             float r, g, b, a, x0, y0, x1, y1;
@@ -599,21 +617,11 @@ static void draw_snap(const HudSnap *s, const HSol *sol, const HTrace *tr)
                 if (op) path_lerp(&hp, op, m);
             }
             is_cue = (hp.id == 0);
-            if (is_verdict) {
-                switch (tr->verdict) {
-                    case 1:  r = 0.3f; g = 1.0f; b = 0.4f; break; /* target potted */
-                    case 2:  r = 0.9f; g = 0.9f; b = 0.9f; break; /* other potted  */
-                    case 3:  r = 1.0f; g = 0.3f; b = 0.3f; break; /* scratch      */
-                    default: r = 1.0f; g = 0.8f; b = 0.2f; break; /* miss         */
-                }
-                a = 0.9f;
-            } else {
-                if (is_cue) { r = 0.2f; g = 0.9f; b = 1.0f; }
-                else        { r = 0.5f; g = 1.0f; b = 0.5f; }
-                /* Predictive (stick not pulled): dimmer -- the assumed-power
-                 * path must not read as the real one. */
-                a = tr->predictive ? 0.4f : 0.85f;
-            }
+            if (is_cue) { r = 0.2f; g = 0.9f; b = 1.0f; }
+            else        { r = 0.5f; g = 1.0f; b = 0.5f; }
+            /* Predictive (stick not pulled): dimmer -- the assumed-power
+             * path must not read as the real one. */
+            a = tr->predictive ? 0.4f : 0.85f;
             g_nv = 0;
             w2p(hp.xy[0], hp.xy[1], &x0, &y0);
             for (int k = 1; k < hp.n; k++) {
@@ -623,12 +631,55 @@ static void draw_snap(const HudSnap *s, const HSol *sol, const HTrace *tr)
             }
             flush(g_u_color, r, g, b, a);
         }
-        if (is_verdict) {
+        /* cue-ball rest marker: where THIS aim leaves the cue ball */
+        if (!tr->cue_potted) {
+            float sx, sy;
+            float rb = (float)(HUD_R_BALL * 0.5 * (g_aff[1] + g_aff[3]) *
+                               ((double)g_vp_w / 1600.0));
+            w2p(tr->cue_x, tr->cue_y, &sx, &sy);
+            g_nv = 0;
+            ring_px(sx, sy, rb, 24, 2.0f);
+            flush(g_u_color, 0.2f, 0.9f, 1.0f, 0.8f);
+        }
+    }
+
+    /* --- verdict candidates, all of them -------------------------------- */
+    for (int ci = 0; ci < 3; ci++) {
+        const HTrace *ct;
+        int latest;
+        if (!g_cand_ok[ci]) continue;
+        ct = &g_cand_tr[ci];
+        latest = (ci == g_v_latest);
+        for (int j = 0; j < ct->npaths; j++) {
+            HPath hp = ct->p[j];
+            float r, g, b, a, x0, y0, x1, y1;
+            int is_cue;
+            if (hp.n < 2) continue;
+            is_cue = (hp.id == 0);
+            /* older candidates stay readable: cue + target path only */
+            if (!latest && !is_cue && hp.id != ct->target) continue;
+            switch (ct->verdict) {
+                case 1:  r = 0.3f; g = 1.0f; b = 0.4f; break; /* target potted */
+                case 2:  r = 0.9f; g = 0.9f; b = 0.9f; break; /* other potted  */
+                case 3:  r = 1.0f; g = 0.3f; b = 0.3f; break; /* scratch      */
+                default: r = 1.0f; g = 0.8f; b = 0.2f; break; /* miss         */
+            }
+            a = latest ? 0.9f : 0.45f;
+            g_nv = 0;
+            w2p(hp.xy[0], hp.xy[1], &x0, &y0);
+            for (int k = 1; k < hp.n; k++) {
+                w2p(hp.xy[k*2], hp.xy[k*2+1], &x1, &y1);
+                line_px(x0, y0, x1, y1, is_cue ? 3.0f : 2.0f);
+                x0 = x1; y0 = y1;
+            }
+            flush(g_u_color, r, g, b, a);
+        }
+        if (latest) {
             double pxp, pyp; float sx, sy, d = 12.0f;
             float rr, gg, bb;
-            pocket_xy(tr->pocket, &pxp, &pyp);
+            pocket_xy(ct->pocket, &pxp, &pyp);
             w2p(pxp, pyp, &sx, &sy);
-            switch (tr->verdict) {
+            switch (ct->verdict) {
                 case 1:  rr = 0.3f; gg = 1.0f; bb = 0.4f; break;
                 case 2:  rr = 0.9f; gg = 0.9f; bb = 0.9f; break;
                 case 3:  rr = 1.0f; gg = 0.3f; bb = 0.3f; break;
@@ -638,6 +689,29 @@ static void draw_snap(const HudSnap *s, const HSol *sol, const HTrace *tr)
             push_ndc(sx, sy - d); push_ndc(sx - d, sy); push_ndc(sx + d, sy);
             push_ndc(sx + d, sy); push_ndc(sx - d, sy); push_ndc(sx, sy + d);
             flush(g_u_color, rr, gg, bb, 0.95f);
+            /* cue-ball rest for the recommended shot */
+            if (!ct->cue_potted) {
+                float cx3, cy3;
+                float rb = (float)(HUD_R_BALL * 0.5 * (g_aff[1] + g_aff[3]) *
+                                   ((double)g_vp_w / 1600.0));
+                w2p(ct->cue_x, ct->cue_y, &cx3, &cy3);
+                g_nv = 0;
+                ring_px(cx3, cy3, rb, 24, 2.0f);
+                flush(g_u_color, rr, gg, bb, 0.8f);
+            }
+            /* power gauge: a tick on the right edge at the raw that potted */
+            if (ct->pot_raw >= 0.0f) {
+                float gx = (float)g_vp_w - 24.0f;
+                float y_top = (float)g_vp_h * 0.10f;
+                float y_bot = (float)g_vp_h * 0.90f;
+                float gy = y_bot + (y_top - y_bot) * ct->pot_raw;
+                g_nv = 0;
+                line_px(gx, y_top, gx, y_bot, 2.0f);
+                flush(g_u_color, 1.0f, 1.0f, 1.0f, 0.25f);
+                g_nv = 0;
+                line_px(gx - 10.0f, gy, gx + 10.0f, gy, 4.0f);
+                flush(g_u_color, rr, gg, bb, 0.95f);
+            }
         }
     }
 
