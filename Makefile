@@ -287,13 +287,24 @@ btgated_arm64: btgated.c
 speedhack_arm64.so: speedhack.c
 	${ANDROID_CC} -shared -fPIC -O2 -Wall -Wextra -o $(BIN)/$@ $<
 
+# In-process GLES2 aim overlay. No -l flags: GL entry points are resolved with
+# dlopen+dlsym at runtime, so the only imports are libc symbols, which
+# hooker.call.Call.load_so(symbols=("libc.so",)) resolves.
+HUD_SRC := src/hud/hud_main.c src/hud/hud_log.c src/hud/hud_maps.c \
+           src/hud/hud_hook.c src/hud/hud_scan.c src/hud/hud_solver.c \
+           src/hud/hud_gl.c src/hud/hud_sim.c src/step_loop_payload.c
+hud_arm64.so: $(HUD_SRC) src/hud/hud.h
+	${ANDROID_CC} -shared -fPIC -O2 -Wall -Wextra -fno-stack-protector \
+	  -fno-asynchronous-unwind-tables -fvisibility=hidden \
+	  -o $(BIN)/$@ $(HUD_SRC)
+
 fixtures: btvia_arm64 btshape_arm64 btgated_arm64
 
 arm64_bins: procwrite_arm64 procread_arm64 rdwatch_arm64 rdwatchd_arm64 rdbt_arm64 \
             rdmulti_arm64 rdsample_arm64 tidscan_arm64 holdbyte_arm64 \
             ptrace_onleave_arm64 onleave2 pt_spin pt_text pt_tolerate \
             pt_call pt_target_call pt_swaparr btvia_arm64 btshape_arm64 btgated_arm64 \
-            ctrlscan_arm64 speedhack_arm64.so
+            ctrlscan_arm64 speedhack_arm64.so hud_arm64.so
 else
 arm64_bins:
 	@echo "[!] NDK not found at $(NDK_BIN) — skipping arm64 userspace binaries"

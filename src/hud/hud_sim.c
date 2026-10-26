@@ -1,0 +1,1023 @@
+/* hud_sim.c -- run the game's own step() on cloned balls, in-process.
+ *
+ * WHY THIS EXISTS.  The geometric solver is a hypothesis: it knows the ghost
+ * ball and the pocket line, but not what the cushions, the cut-induced
+ * curvature or the spin actually do.  The engine knows.  src/step_loop_payload.c
+ * is the proven way to ask it: copy the 16 ball structs, fork, and let the child
+ * swap clone pointers into the live array and call step() until the rack rests.
+ * That file is compiled into this image, so the HUD and the host-side verifier
+ * run one implementation of the idea, not two.
+ *
+ * WHY THE DISCOVERY THREAD.  The render thread runs inside eglSwapBuffers and
+ * very likely holds the engine's scene-graph locks; a child forked from it that
+ * then pots a ball (which re-parents ball+0x18 and edits the scene graph) is the
+ * most likely deadlock in the system.  The discovery thread holds no GL lock and
+ * allocates nothing between reading the structs and the clone.
+ *
+ * WHY A HEARTBEAT.  The payload clones with a raw SYS_clone, which bypasses
+ * bionic's atfork handlers, so a child can inherit a malloc lock another thread
+ * held at that instant.  The child writes its tick count to shm+4 as it goes; a
+ * count that stops moving for 250 ms means a dead child, and it is killed.
+ */
+#define _GNU_SOURCE
+#include "hud.h"
+
+#include <fcntl.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+/* ---- the payload, compiled in -------------------------------------------- */
+
+/* Layout shared with src/step_loop_payload.c.  The record ring lives at
+ * TRACE_OFF in the child's MAP_SHARED page: one [x, y] per ball per tick. */
+#define SIM_NBALLS      16
+#define SIM_BALL        0x180
+#define SIM_TRACE_OFF   (16 + SIM_NBALLS * SIM_BALL)
+#define SIM_TRACE_REC   16
+#define SIM_TRACE_TICKS 1024
+
+#define SIM_STATE_OFF   0xA4
+#define SIM_ID_OFF      0xA8
+#define SIM_POS_OFF     0x20
+#define SIM_VEL_OFF     0x30
+#define SIM_SPIN_OFF    0x48
+
+extern int step_loop_forked_detached(unsigned long table,
+                                     void (*step)(unsigned long, void *, int),
+                                     unsigned char *ctx, unsigned long clones,
+                                     unsigned long *array, int ticks,
+                                     unsigned long dt_bits, unsigned long *out);
+extern int step_loop_release(unsigned long *out);
+
+/* ---- big-core pinning -----------------------------------------------------
+ * The sim child is pure compute; if the scheduler parks it on a LITTLE core
+ * every tick costs roughly twice as long.  Detect the fastest cluster once
+ * from sysfs (the payload itself must stay libc-free), then pin every child
+ * to it right after the fork, from the parent, via its pid.  Only CPUs the
+ * process is already allowed on are considered, so a restricted cpuset
+ * cannot make the call fail. */
+static cpu_set_t g_bigset;
+static int g_bigset_ok;
+
+static void bigset_init(void)
+{
+    cpu_set_t allowed;
+    static long freq[CPU_SETSIZE];
+    long best = 0;
+    int c, any = 0;
+
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0)
+        return;
+    for (c = 0; c < CPU_SETSIZE; c++) {
+        char p[96], buf[32];
+        FILE *f;
+        if (!CPU_ISSET(c, &allowed))
+            continue;
+        snprintf(p, sizeof p,
+                 "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+        f = fopen(p, "r");
+        if (f) {
+            if (fgets(buf, sizeof buf, f))
+                freq[c] = atol(buf);
+            fclose(f);
+        }
+        if (freq[c] > best)
+            best = freq[c];
+        any = 1;
+    }
+    if (!any || best <= 0)
+        return;
+    CPU_ZERO(&g_bigset);
+    for (c = 0; c < CPU_SETSIZE; c++)
+        if (CPU_ISSET(c, &allowed) && freq[c] >= best - best / 8)
+            CPU_SET(c, &g_bigset);          /* within ~12% of the fastest */
+    g_bigset_ok = 1;
+}
+
+/* Same contract as step_loop_forked_detached; pins the child on success. */
+static int sim_fork_detached(unsigned long table,
+                             void (*step)(unsigned long, void *, int),
+                             unsigned char *ctx, unsigned long clones,
+                             unsigned long *array, int ticks,
+                             unsigned long dt_bits, unsigned long *out)
+{
+    int rc = step_loop_forked_detached(table, step, ctx, clones, array,
+                                       ticks, dt_bits, out);
+    if (rc == 0 && out[1]) {
+        if (!g_bigset_ok) {
+            bigset_init();
+            if (g_bigset_ok) {
+                char lst[128];
+                int n = 0, w = 0;
+                for (int c = 0; c < CPU_SETSIZE && w < (int)sizeof lst - 2; c++)
+                    if (CPU_ISSET(c, &g_bigset) && n++ < 8)
+                        w += snprintf(lst + w, sizeof lst - w, "%s%d",
+                                      w ? "," : "", c);
+                hud_log("sim: pinning children to cpu %s", lst);
+            }
+        }
+        if (g_bigset_ok)
+            sched_setaffinity((pid_t)out[1], sizeof(g_bigset), &g_bigset);
+    }
+    return rc;
+}
+
+/* clones followed by the timestep context */
+#define SIM_BLOCK_BYTES (SIM_NBALLS * SIM_BALL)
+static unsigned char g_block[SIM_BLOCK_BYTES + 0x40] __attribute__((aligned(64)));
+#define SIM_CTX (g_block + SIM_BLOCK_BYTES)
+
+static unsigned long g_hdr[2];               /* [shared page, child pid] */
+static volatile unsigned char *g_shm;
+
+static uintptr_t g_step;                     /* absolute step() */
+static double    g_dt = 1.0 / 60.0;
+
+static volatile int g_probe_req;             /* set by hud_sim_probe() */
+static volatile int g_probe_render;          /* P3: clone once from render thread */
+
+/* ---- published trace ------------------------------------------------------ */
+
+static HTrace g_trace;
+static volatile uint32_t g_tseq;
+
+int hud_trace_read(HTrace *out)
+{
+    for (int i = 0; i < 4; i++) {
+        uint32_t s1 = __atomic_load_n(&g_tseq, __ATOMIC_ACQUIRE);
+        if (s1 & 1) continue;
+        memcpy(out, &g_trace, sizeof(*out));
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g_tseq, __ATOMIC_RELAXED) == s1)
+            return out->key ? 0 : -1;
+    }
+    return -1;
+}
+
+static void trace_publish(const HTrace *t)
+{
+    uint32_t seq = g_tseq;
+
+    __atomic_store_n(&g_tseq, seq + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    memcpy(&g_trace, t, sizeof(*t));
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&g_tseq, seq + 2, __ATOMIC_RELAXED);
+}
+
+/* ---- mode ----------------------------------------------------------------- */
+
+static int g_mode = HUD_MODE_SOLVER;
+
+int  hud_mode(void) { return g_mode; }
+void hud_mode_set(int m) { g_mode = m; }
+
+/* Tokens, any combination, case-insensitive.  "both" is the engine preview plus
+ * the verdict (the two things this file adds); "all" also keeps the ghost line. */
+static int mode_from_text(const char *buf)
+{
+    int m = 0;
+
+    for (const char *p = buf; *p; ) {
+        char tok[16];
+        int n = 0;
+        while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\n' || *p == '\r') p++;
+        while (*p && *p != ' ' && *p != '\t' && *p != ',' && *p != '\n' &&
+               *p != '\r' && n < (int)sizeof(tok) - 1) {
+            char c = *p++;
+            tok[n++] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+        }
+        tok[n] = 0;
+        if (!n) continue;
+        if (!strcmp(tok, "off") || !strcmp(tok, "none")) m = 0;
+        else if (!strcmp(tok, "solver") || !strcmp(tok, "ghost")) m |= HUD_MODE_SOLVER;
+        else if (!strcmp(tok, "path") || !strcmp(tok, "preview")) m |= HUD_MODE_PATH;
+        else if (!strcmp(tok, "verdict")) m |= HUD_MODE_VERDICT;
+        else if (!strcmp(tok, "engine")) m |= HUD_MODE_ENGINE;
+        else if (!strcmp(tok, "both")) m |= HUD_MODE_ENGINE;
+        else if (!strcmp(tok, "all")) m |= HUD_MODE_SOLVER | HUD_MODE_ENGINE;
+        else if (!strcmp(tok, "fast")) ;           /* handled by hud_mode_refresh */
+        else hud_log("mode: unknown token '%s'", tok);
+    }
+    return m;
+}
+
+/* A standalone "probe" line re-arms the fork probe without touching the draw
+ * mode; it is the way to repeat M1 after the ball array has been found. */
+static int buf_is_only(const char *buf, int n, const char *word)
+{
+    int i = 0, j = 0;
+    char tmp[96];
+    while (i < n && (buf[i] == 32 || buf[i] == 9 || buf[i] == 10 || buf[i] == 13)) i++;
+    while (i < n && buf[i] && buf[i] != 10) tmp[j++] = buf[i++];
+    tmp[j] = 0;
+    return !strcmp(tmp, word);
+}
+void hud_mode_refresh(void)
+{
+    char path[224];
+    char buf[96];
+    int fd, n;
+
+    /* See hud_log.c: control files live in /data/local/tmp so root can write
+     * them (the app's data dir is not writable by root on this build). */
+    snprintf(path, sizeof(path), "/data/local/tmp/hud.mode");
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;                       /* no file: keep the mode we have */
+    n = (int)read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = 0;
+    if (buf_is_only(buf, n, "probe")) {
+        g_probe_req = 1;
+        hud_log("mode: probe re-armed");
+        unlink(path);              /* one-shot: do not re-arm every second */
+        return;
+    }
+    {
+        int m = mode_from_text(buf);
+        if (m != g_mode) {
+            g_mode = m;
+            hud_log("mode: %s%s%s", (m & HUD_MODE_SOLVER) ? "solver " : "",
+                    (m & HUD_MODE_PATH) ? "path " : "",
+                    (m & HUD_MODE_VERDICT) ? "verdict" : "");
+            if (!(m & HUD_MODE_SOLVER) && !(m & HUD_MODE_ENGINE)) hud_log("mode: rings only");
+        }
+    }
+    /* "fast" in the mode file halves the physics tick (dt=1/30).  Only enable
+     * it after the probe's P4 stage shows acceptable deviation vs 1/60. */
+    {
+        static int fast_on;
+        if (strstr(buf, "fast")) {
+            if (!fast_on) {
+                g_dt = 1.0 / 30.0;
+                fast_on = 1;
+                hud_log("mode: dt=1/30 (fast)");
+            }
+        } else if (fast_on) {
+            g_dt = 1.0 / 60.0;
+            fast_on = 0;
+            hud_log("mode: dt=1/60");
+        }
+    }
+}
+
+/* ---- helpers --------------------------------------------------------------- */
+
+static double now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static int32_t ld_i32(const unsigned char *p)
+{
+    int32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+
+static double ld_f64(const unsigned char *p)
+{
+    double v;
+    memcpy(&v, p, 8);
+    return v;
+}
+
+static void st_f64(unsigned char *p, double v) { memcpy(p, &v, 8); }
+static void st_i32(unsigned char *p, int32_t v) { memcpy(p, &v, 4); }
+
+void hud_sim_set_step(uintptr_t step) { g_step = step; }
+
+/* The engine's own prologue, as predict_shot.find_step_and_fetch scans for it.
+ * Only a fallback: the host passes the absolute address in HudCfg. */
+static uintptr_t scan_step(uintptr_t base)
+{
+    unsigned char body[0x600];
+    uintptr_t at = base + 0x3A94DD4u;
+
+    if (!base) return 0;
+    if (hud_read(at, body, sizeof(body)) != 0) return 0;
+    for (size_t off = 0; off + 4 <= sizeof(body); off += 4) {
+        uint32_t w;
+        memcpy(&w, body + off, 4);
+        if (w == 0xa9bd7bfdu) {              /* stp x29, x30, [sp, #-N]! */
+            hud_log("sim: step=%p (prologue scan)", (void *)(at + off));
+            return at + off;
+        }
+    }
+    hud_log("sim: no step prologue near %p", (void *)at);
+    return 0;
+}
+
+/* ---- the request ----------------------------------------------------------- */
+
+typedef struct {
+    uint64_t rack;
+    int32_t  kind;      /* 0 preview, 1 verdict */
+    int32_t  cand;      /* which ranked candidate (verdict only) */
+    int32_t  target;
+    int32_t  pocket;
+    int32_t  qux, quy;  /* direction, quantised to 0.0005 */
+    int32_t  qraw;      /* raw power, quantised to 0.005 */
+    int32_t  qex, qey;  /* english, quantised to 0.02 */
+    int32_t  qk;        /* k_base, quantised to 0.1 */
+} HSimKey;
+
+static int key_eq(const HSimKey *a, const HSimKey *b) { return memcmp(a, b, sizeof(*a)) == 0; }
+
+
+
+static int32_t q(double v, double scale)
+{
+    double s = v * scale;
+    return (int32_t)(s < 0 ? s - 0.5 : s + 0.5);
+}
+
+static void key_from(const HudSnap *s, int kind, int cand, const HSol *c,
+                     double ux, double uy, double raw, HSimKey *k)
+{
+    memset(k, 0, sizeof(*k));
+    k->rack = s->rack;
+    k->kind = kind;
+    k->cand = cand;
+    k->target = c ? c->target : -1;
+    k->pocket = c ? c->pocket : -1;
+    k->qux = q(ux, 700.0);                 /* ~0.08 degree steps */
+    k->quy = q(uy, 700.0);
+    k->qraw = q(raw, 100.0);               /* 0.01 power steps */
+    k->qex = q(s->ex, 50.0);
+    k->qey = q(s->ey, 50.0);
+    k->qk = q(s->k_base, 10.0);
+}
+
+/* ---- the state machine ------------------------------------------------------ */
+
+enum { S_IDLE = 0, S_RUNNING = 1 };
+
+static struct {
+    int      state;
+    HSimKey  key;
+    HSimKey  done[8];          /* completed sims: never re-run one of these.
+                                * A single slot restarts the candidate cycle
+                                * every wrap (0,1,2 -> reset -> 0 differs from
+                                * the last entry only). */
+    int      stable;            /* iterations the key has been unchanged */
+    double   t_start, t_next;
+    int      fails;
+    int      hb_last, hb_same;
+    double   t_hb;
+    int      kind, cand, target, pocket;
+    HSol     cands[3];
+    int      ncand;
+    int      parked[16], nparked;
+    uint64_t rack;
+    int      done_n;
+    double   raw_boost;        /* verdict servo: extra power on top of c->raw */
+    double   last_pull;        /* last power the player actually pulled */
+    int      predictive;       /* current sim uses an assumed power */
+} g_sim;
+
+static void sim_done_add(const HSimKey *k)
+{
+    g_sim.done[g_sim.done_n % 8] = *k;
+    g_sim.done_n++;
+}
+
+static int sim_done_has(const HSimKey *k)
+{
+    for (int i = 0; i < 8 && i < g_sim.done_n; i++)
+        if (key_eq(k, &g_sim.done[i])) return 1;
+    return 0;
+}
+
+static void sim_release(void)
+{
+    if (g_hdr[0] || g_hdr[1]) step_loop_release(g_hdr);
+    g_shm = 0;
+}
+
+void hud_sim_cancel(void)
+{
+    if (g_sim.state == S_RUNNING) {
+        sim_release();
+        g_sim.state = S_IDLE;
+        hud_log("sim: cancelled");
+    }
+}
+
+static int table_at_rest(const HudSnap *s)
+{
+    for (int i = 0; i < 16; i++) {
+        if (s->b[i].state != 1) continue;
+        if (s->b[i].vx > 0.5 || s->b[i].vx < -0.5) return 0;
+        if (s->b[i].vy > 0.5 || s->b[i].vy < -0.5) return 0;
+    }
+    return 1;
+}
+
+/* Copy the live structs and turn them into a shot: park everything off the
+ * table, force state 1, zero every velocity, then arm the cue.  Mirrors
+ * engine_verifier._build_clones and cue_writes exactly. */
+static int build(const HudSnap *s, double ux, double uy, double raw)
+{
+    uint64_t ids[16];
+    int cue_slot = -1, nparked = 0;
+    double v, vx, vy, scalar, sx, sy, sz;
+
+    int rc;
+    if (!s->array || !s->table || !g_step) return -1;
+    rc = hud_live_structs(g_block, ids, 0);
+    if (rc != 0) return rc;   /* real code: -2/-4 dead array, -5 bad halfwidth, ... */
+
+    g_sim.nparked = 0;
+    for (int i = 0; i < 16; i++) {
+        unsigned char *b = g_block + (size_t)i * SIM_BALL;
+        int32_t st = ld_i32(b + SIM_STATE_OFF);
+        int32_t one = 1;
+        double zero = 0.0, px, py;
+
+        if (st == 1) {
+            px = ld_f64(b + SIM_POS_OFF);
+            py = ld_f64(b + SIM_POS_OFF + 8);
+        } else {
+            px = HUD_HL + 12.0;
+            py = -60.0 + 10.0 * (double)nparked;
+            g_sim.parked[g_sim.nparked++] = (int)ids[i];
+            nparked++;
+        }
+        st_f64(b + SIM_POS_OFF, px);
+        st_f64(b + SIM_POS_OFF + 8, py);
+        st_f64(b + SIM_VEL_OFF, zero);
+        st_f64(b + SIM_VEL_OFF + 8, zero);
+        st_i32(b + SIM_STATE_OFF, one);
+        if (ids[i] == 0) cue_slot = i;
+    }
+    if (cue_slot < 0) return -3;
+
+    /* takeShot: v = K * (1 - sqrt(1 - raw)), spin = K_spin * v / r scaled by the
+     * english dot.  The direction is carried as a unit vector, so no atan2. */
+    if (raw < 0.0) raw = 0.0;
+    if (raw > 1.0) raw = 1.0;
+    v = s->k_base * (1.0 - __builtin_sqrt(1.0 - raw));
+    vx = v * ux;
+    vy = v * uy;
+    scalar = (s->k_spin * v) / HUD_R_BALL;
+    sx = uy * s->ey * scalar;
+    sy = -ux * s->ey * scalar;
+    sz = s->ex * scalar;
+
+    {
+        unsigned char *b = g_block + (size_t)cue_slot * SIM_BALL;
+        st_f64(b + SIM_VEL_OFF, vx);
+        st_f64(b + SIM_VEL_OFF + 8, vy);
+        st_f64(b + SIM_SPIN_OFF, sx);
+        st_f64(b + SIM_SPIN_OFF + 8, sy);
+        st_f64(b + SIM_SPIN_OFF + 16, sz);
+    }
+
+    SIM_CTX[0] = 1;                    /* the gate byte */
+    st_f64(SIM_CTX + 8, g_dt);
+    st_f64(SIM_CTX + 16, 0.0);
+
+    /* The digest of what the child is actually about to run, so a trace can be
+     * judged fresh against a live snapshot's digest. */
+    {
+        int32_t id[16], st[16];
+        double bx[16], by[16];
+        for (int i = 0; i < 16; i++) {
+            const unsigned char *b = g_block + (size_t)i * SIM_BALL;
+            id[i] = ld_i32(b + SIM_ID_OFF);
+            st[i] = ld_i32(b + SIM_STATE_OFF);
+            bx[i] = ld_f64(b + SIM_POS_OFF);
+            by[i] = ld_f64(b + SIM_POS_OFF + 8);
+        }
+        g_sim.rack = hud_digest_balls(id, st, bx, by, 16);
+    }
+    return cue_slot;
+}
+
+static int start(const HudSnap *s, const HSimKey *k, double ux, double uy, double raw)
+{
+    unsigned long dt_bits = 0;
+    int ticks, rc, cue_slot;
+    double t0;
+
+    cue_slot = build(s, ux, uy, raw);
+    if (cue_slot < 0) {
+        hud_log("sim: cannot build the clones (%d)", cue_slot);
+        return -1;
+    }
+    memcpy(&dt_bits, &g_dt, sizeof(dt_bits));
+    ticks = (int)((k->kind == 1 ? 10.0 : 6.0) / g_dt);
+    if (ticks > SIM_TRACE_TICKS - 1) ticks = SIM_TRACE_TICKS - 1;
+
+    g_sim.key = *k;
+    g_sim.kind = k->kind;
+    g_sim.cand = k->cand;
+    g_sim.target = k->target;
+    g_sim.pocket = k->pocket;
+    g_sim.hb_last = -1;
+    g_sim.hb_same = 0;
+
+    t0 = now_s();
+    rc = sim_fork_detached((unsigned long)s->table,
+                                   (void (*)(unsigned long, void *, int))g_step,
+                                   SIM_CTX, (unsigned long)g_block,
+                                   (unsigned long *)s->array, ticks, dt_bits, g_hdr);
+    if (rc != 0) {
+        hud_log("sim: detached fork refused (%d)", rc);
+        sim_release();
+        return -1;
+    }
+    g_shm = (volatile unsigned char *)g_hdr[0];
+    g_sim.state = S_RUNNING;
+    g_sim.t_start = t0;
+    g_sim.t_hb = t0;
+    return 0;
+}
+
+/* ---- harvest ---------------------------------------------------------------- */
+
+static void publish_verdict(HTrace *t, int ticks)
+{
+    const unsigned char *fin = (const unsigned char *)g_shm + 16;
+    int potted_mask = 0, scratch = 0, verdict = 0;
+
+    for (int i = 0; i < 16; i++) {
+        const unsigned char *b = fin + (size_t)i * SIM_BALL;
+        int32_t id = ld_i32(b + SIM_ID_OFF);
+        int32_t st = ld_i32(b + SIM_STATE_OFF);
+        if (st == 4 && id >= 0 && id < 16) potted_mask |= 1 << id;
+    }
+    scratch = (potted_mask & 1) ? 1 : 0;
+    if (scratch) verdict = 3;
+    else if (t->target >= 0 && (potted_mask & (1 << t->target))) verdict = 1;
+    else if (potted_mask & ~1) verdict = 2;
+    else verdict = 0;
+
+    t->verdict = verdict;
+    t->scratch = scratch;
+    t->potted_mask = potted_mask;
+    t->ticks = ticks;
+}
+
+static void build_paths(HTrace *t, int ticks, int cue_slot)
+{
+    const unsigned char *ring = (const unsigned char *)g_shm + SIM_TRACE_OFF;
+    int target_slot = -1;
+    int keep[HUD_TRACE_MAXB];
+    double dist[16];
+    int nkeep = 0;
+
+    if (ticks < 1) return;
+    if (ticks > SIM_TRACE_TICKS - 1) ticks = SIM_TRACE_TICKS - 1;
+
+    for (int i = 0; i < 16; i++) {
+        const unsigned char *p0 = ring + (size_t)i * SIM_TRACE_REC;
+        const unsigned char *p1 = ring + (size_t)ticks * SIM_NBALLS * SIM_TRACE_REC
+                                       + (size_t)i * SIM_TRACE_REC;
+        double dx = ld_f64(p1) - ld_f64(p0);
+        double dy = ld_f64(p1 + 8) - ld_f64(p0 + 8);
+        dist[i] = __builtin_sqrt(dx * dx + dy * dy);
+        {
+            int id = ld_i32(g_block + (size_t)i * SIM_BALL + SIM_ID_OFF);
+            if (id == t->target) target_slot = i;
+        }
+    }
+
+    /* The cue and the target always make the cut; the rest by displacement. */
+    if (cue_slot >= 0) keep[nkeep++] = cue_slot;
+    if (target_slot >= 0 && target_slot != cue_slot) keep[nkeep++] = target_slot;
+    while (nkeep < HUD_TRACE_MAXB) {
+        int best = -1;
+        for (int i = 0; i < 16; i++) {
+            int seen = 0, is_parked = 0, id;
+            for (int j = 0; j < nkeep; j++) if (keep[j] == i) seen = 1;
+            id = ld_i32(g_block + (size_t)i * SIM_BALL + SIM_ID_OFF);
+            for (int j = 0; j < g_sim.nparked; j++)
+                if (id == g_sim.parked[j]) is_parked = 1;
+            if (seen || is_parked) continue;
+            if (best < 0 || dist[i] > dist[best]) best = i;
+        }
+        if (best < 0 || dist[best] < 0.05) break;
+        keep[nkeep++] = best;
+    }
+
+    for (int j = 0; j < nkeep; j++) {
+        int slot = keep[j];
+        HPath *hp = &t->p[j];
+        int stride = ticks / (HUD_TRACE_MAXP - 1);
+        int n = 0;
+        if (stride < 1) stride = 1;
+        hp->id = ld_i32(g_block + (size_t)slot * SIM_BALL + SIM_ID_OFF);
+        for (int k = 0; k <= ticks && n < HUD_TRACE_MAXP; k += stride) {
+            const unsigned char *rec = ring + ((size_t)k * SIM_NBALLS + (size_t)slot) * SIM_TRACE_REC;
+            double x = ld_f64(rec), y = ld_f64(rec + 8);
+            /* A potted clone travels down the chute forever; a parked one starts
+             * outside the rail. Stop the path at the table edge. */
+            if (x > HUD_HL + 8.0 || x < -HUD_HL - 8.0 ||
+                y > HUD_HW + 8.0 || y < -HUD_HW - 8.0) break;
+            hp->xy[n * 2] = (float)x;
+            hp->xy[n * 2 + 1] = (float)y;
+            n++;
+        }
+        if (n < 2) { hp->n = 0; hp->id = -1; continue; }
+        hp->n = n;
+    }
+    t->npaths = nkeep;
+}
+
+static void harvest(int ticks)
+{
+    HTrace t;
+    int cue_slot = -1;
+
+    memset(&t, 0, sizeof(t));
+    t.key = g_sim.key.rack ^ ((uint64_t)g_sim.kind << 56) ^ ((uint64_t)g_sim.cand << 48);
+    t.rack = g_sim.rack;
+    t.kind = g_sim.kind;
+    t.predictive = g_sim.predictive;
+    t.target = g_sim.target;
+    t.pocket = g_sim.pocket;
+
+    for (int i = 0; i < 16; i++)
+        if (ld_i32(g_block + (size_t)i * SIM_BALL + SIM_ID_OFF) == 0) cue_slot = i;
+
+    build_paths(&t, ticks, cue_slot);
+    publish_verdict(&t, ticks);
+    trace_publish(&t);
+
+    if (g_sim.kind == 1) {
+        hud_log("verdict: cand=%d target=%d pocket=%d engine=%s potted=%x ticks=%d",
+                g_sim.cand, t.target, t.pocket,
+                t.verdict == 1 ? "pot" : t.verdict == 2 ? "other-pot" :
+                t.verdict == 3 ? "scratch" : "miss",
+                (unsigned)t.potted_mask, ticks);
+    }
+}
+
+/* ---- polling ---------------------------------------------------------------- */
+
+int hud_sim_poll(const HudSnap *s)
+{
+    double now = now_s();
+    HSimKey pending;
+
+    if (g_probe_req) {
+        g_probe_req = 0;
+        if (s->array) hud_sim_probe_run();
+        else g_probe_req = 1;   /* retry once the ball array is discovered */
+    }
+    int kind, cand = 0;
+    const HSol *c = 0;
+    double ux = 0.0, uy = 0.0, raw = 0.0;
+    int st, hb;
+
+    {
+        static int dbg = 0;
+        dbg++;
+        if (dbg < 4 || (dbg % 200) == 0) {
+            hud_log("sim: dbg have_gm=%d have_arr=%d cue_ok=%d table=%llx "
+                    "is_table=%d rest=%d step=%llx mode=%d grp=%d "
+                    "aim=%d pw=%.3f",
+                    s->have_gm, s->have_array, s->cue_ok,
+                    (unsigned long long)s->table,
+                    hud_is_table((uintptr_t)s->table), table_at_rest(s),
+                    (unsigned long long)g_step, g_mode, s->my_group,
+                    s->have_aim, s->power_raw);
+        }
+    }
+
+    if (!g_step) g_step = scan_step((uintptr_t)hud_engine_base());
+    if (!(g_mode & HUD_MODE_ENGINE) || !g_step) {
+        hud_sim_cancel();
+        g_sim.stable = 0;
+        return 0;
+    }
+    if (!s->have_gm || !s->have_array || !s->cue_ok || !hud_is_table((uintptr_t)s->table)) {
+        hud_sim_cancel();
+        g_sim.stable = 0;
+        return 0;
+    }
+    if (!table_at_rest(s)) {
+        hud_sim_cancel();
+        g_sim.stable = 0;
+        return 0;
+    }
+
+    /* The player's own aim wins: while the stick is pulled, the preview is what
+     * must be on screen.  The verdict layer answers when the stick is idle.
+     * (Verdict priority here is what made "both" show the solver's shot while
+     * the player was aiming something else.) */
+    if ((g_mode & HUD_MODE_PATH) && s->have_aim) {
+        kind = 0;
+        ux = hud_cos(s->aim_rad);
+        uy = hud_sin(s->aim_rad);
+        raw = s->power_raw;
+        if (raw <= 0.02) {
+            /* Aim-only preview: the stick is not pulled, so there is no real
+             * power.  Use the player's last pull (or half) and mark the trace
+             * predictive -- hud_gl draws it dimmer so the assumed part is
+             * visually distinct.  The moment real power arrives the key
+             * changes and this is replaced by the true path. */
+            raw = g_sim.last_pull > 0.02 ? g_sim.last_pull : 0.5;
+            g_sim.predictive = 1;
+        } else {
+            g_sim.predictive = 0;
+            g_sim.last_pull = raw;
+        }
+    } else if (g_mode & HUD_MODE_VERDICT) {
+        int n = hud_solve_rank(s, -1, 3, g_sim.cands);
+        if (n <= 0) {
+            static int lz;
+            if (lz++ < 3 || (lz % 600) == 0)
+                hud_log("sim: verdict no candidates (grp=%d)", s->my_group);
+            g_sim.stable = 0;
+            return 0;
+        }
+        g_sim.ncand = n;
+        cand = g_sim.cand < n ? g_sim.cand : 0;
+        c = &g_sim.cands[cand];
+        kind = 1;
+        ux = c->dx;
+        uy = c->dy;
+        /* Power servo: the solver's raw is a geometric guess that regularly
+         * dies short of the pocket (cue travel + thin-cut transfer loss).
+         * Instead of modelling friction, re-sim the same aim with more power
+         * until the engine itself says pot. */
+        raw = c->raw + g_sim.raw_boost;
+        if (raw > 1.0) raw = 1.0;
+    } else {
+        g_sim.stable = 0;
+        return 0;
+    }
+
+    key_from(s, kind, cand, c, ux, uy, raw, &pending);
+    if (g_sim.state == S_IDLE && key_eq(&pending, &g_sim.key)) g_sim.stable++;
+    else if (!key_eq(&pending, &g_sim.key)) {
+        g_sim.key = pending;
+        g_sim.stable = 0;
+    }
+
+    if (g_sim.state == S_RUNNING) {
+        st = *(volatile int *)g_shm;
+        hb = *(volatile int *)(g_shm + 4);
+        if (hb != g_sim.hb_last) {
+            g_sim.hb_last = hb;
+            g_sim.hb_same = 0;
+            g_sim.t_hb = now;
+        }
+        if (st >= 0) {
+            harvest(st);
+            sim_done_add(&g_sim.key);  /* answered: do not re-run this key */
+            sim_release();
+            g_sim.state = S_IDLE;
+            g_sim.fails = 0;
+            g_sim.t_next = now + 0.25;
+            if (g_sim.kind == 1) {
+                int v = g_trace.verdict;
+                if (v == 1 || v == 3) {
+                    /* pot (done -- done-cache keeps this answer) or scratch:
+                     * move to the next candidate at base power */
+                    g_sim.raw_boost = 0.0;
+                    g_sim.cand = g_sim.cand + 1 < g_sim.ncand ? g_sim.cand + 1 : 0;
+                    g_sim.key.rack = 0;
+                } else if (c && c->raw + g_sim.raw_boost < 0.95) {
+                    /* missed short or unspecified: same aim, more power */
+                    g_sim.raw_boost += 0.3;
+                } else {
+                    /* maxed out and still no pot: next candidate */
+                    g_sim.raw_boost = 0.0;
+                    g_sim.cand = g_sim.cand + 1 < g_sim.ncand ? g_sim.cand + 1 : 0;
+                    g_sim.key.rack = 0;
+                }
+            }
+            return 0;
+        }
+        if ((now - g_sim.t_hb > 0.25 && now - g_sim.t_start > 0.4) ||
+            now - g_sim.t_start > 4.0) {
+            hud_log("sim: child stalled (hb=%d after %.1fs)", hb, now - g_sim.t_start);
+            sim_release();
+            g_sim.state = S_IDLE;
+            g_sim.fails++;
+            g_sim.t_next = now + (g_sim.fails >= 5 ? 4.0 : 0.5);
+            if (g_sim.fails >= 5) {
+                g_mode &= ~HUD_MODE_ENGINE;
+                hud_log("sim: engine disabled after %d failures", g_sim.fails);
+            }
+        } else if (pending.rack != g_sim.key.rack && now - g_sim.t_start > 0.5) {
+            /* Only a new rack invalidates a running sim.  Cancelling on aim
+             * drag meant the path NEVER appeared while the player dragged. */
+            hud_sim_cancel();
+            g_sim.t_next = now + 0.2;
+        }
+        return 0;
+    }
+
+    /* Already simulated exactly this shot: the published trace is still the
+     * answer.  Re-running would flicker between candidates and burn a core. */
+    if (sim_done_has(&pending)) return 0;
+    if (g_sim.stable < 8) return 0;            /* 160 ms of a steady key */
+    if (now < g_sim.t_next) return 0;
+    if (start(s, &pending, ux, uy, raw) != 0) {
+        g_sim.fails++;
+        g_sim.t_next = now + 0.5;
+        if (g_sim.fails >= 5) {
+            g_mode &= ~HUD_MODE_ENGINE;
+            hud_log("sim: engine disabled after %d failures", g_sim.fails);
+        }
+        return 0;
+    }
+    {
+        double cue_x = 0.0, cue_y = 0.0;
+        for (int i = 0; i < 16; i++)
+            if (s->b[i].id == 0 && s->b[i].state == 1) {
+                cue_x = s->b[i].x; cue_y = s->b[i].y; break;
+            }
+        hud_log("sim: start kind=%s cand=%d target=%d raw=%.3f ticks<=%d "
+                "rack=%08x ex=%.2f ey=%.2f dir=%.4f,%.4f cue=%.2f,%.2f k=%.1f",
+                kind == 1 ? "verdict" : "preview", cand, pending.target, raw,
+                (int)((kind == 1 ? 12.0 : 8.0) / g_dt),
+                (unsigned)(pending.rack & 0xffffffffu), s->ex, s->ey,
+                ux, uy, cue_x, cue_y, s->k_base);
+    }
+    return 0;
+}
+
+/* ---- probe ------------------------------------------------------------------ */
+
+void hud_sim_probe(void) { g_probe_req = 1; }
+int  hud_sim_probe_render_pending(void) { return g_probe_render; }
+
+/* Called from draw_frame only while the probe asks for it: one clone from the
+ * render thread, measured, so the discovery-thread choice can be justified with
+ * a number instead of an argument. */
+void hud_sim_probe_render_once(void)
+{
+    HudSnap s;
+    double t0, t1;
+    int ticks, rc;
+    unsigned long dt_bits = 0;
+
+    g_probe_render = 0;
+    if (hud_snapshot_read(&s) != 0) { hud_log("sim: probe P3 no snapshot"); return; }
+    if (build(&s, 1.0, 0.0, 0.0) < 0) { hud_log("sim: probe P3 no clones"); return; }
+    memcpy(&dt_bits, &g_dt, sizeof(dt_bits));
+    ticks = 1;
+    t0 = now_s();
+    rc = sim_fork_detached((unsigned long)s.table,
+                                   (void (*)(unsigned long, void *, int))g_step,
+                                   SIM_CTX, (unsigned long)g_block,
+                                   (unsigned long *)s.array, ticks, dt_bits, g_hdr);
+    t1 = now_s();
+    if (rc != 0) { hud_log("sim: probe P3 refused (%d)", rc); return; }
+    {
+        volatile unsigned char *shm = (volatile unsigned char *)g_hdr[0];
+        int tries = 0;
+        while (*(volatile int *)shm < 0 && tries++ < 50) {
+            struct timespec ts = { 0, 5000000 };
+            nanosleep(&ts, 0);
+        }
+        hud_log("sim: probe P3 clone_ms=%.1f status=%d", (t1 - t0) * 1000.0,
+                *(volatile int *)shm);
+    }
+    step_loop_release(g_hdr);
+}
+
+/* Run the matrix on the discovery thread: P0/P1 (a frozen rack must not move),
+ * P2 (a real shot twice: determinism and the pot path), then hand P3 to the
+ * render thread once. */
+void hud_sim_probe_run(void)
+{
+    HudSnap s;
+    double t0, t1;
+    int rc, i;
+    unsigned long dt_bits = 0;
+
+    if (!g_step) g_step = scan_step((uintptr_t)hud_engine_base());
+    if (!g_step) { hud_log("sim: probe: no step"); return; }
+    if (hud_snapshot_read(&s) != 0) { hud_log("sim: probe: no snapshot"); return; }
+
+    /* P0/P1: one tick, no velocity, no spin -- nothing may move. */
+    if (build(&s, 1.0, 0.0, 0.0) < 0) { hud_log("sim: probe P0 no clones"); return; }
+    memcpy(&dt_bits, &g_dt, sizeof(dt_bits));
+    t0 = now_s();
+    rc = sim_fork_detached((unsigned long)s.table,
+                                   (void (*)(unsigned long, void *, int))g_step,
+                                   SIM_CTX, (unsigned long)g_block,
+                                   (unsigned long *)s.array, 1, dt_bits, g_hdr);
+    t1 = now_s();
+    if (rc != 0) { hud_log("sim: probe P0 refused (%d)", rc); return; }
+    {
+        volatile unsigned char *shm = (volatile unsigned char *)g_hdr[0];
+        int tries = 0, st = -1;
+        while (tries++ < 100) {
+            st = *(volatile int *)shm;
+            if (st >= 0) break;
+            { struct timespec ts = { 0, 5000000 }; nanosleep(&ts, 0); }
+        }
+        hud_log("sim: probe P0 clone_ms=%.1f status=%d", (t1 - t0) * 1000.0, st);
+        step_loop_release(g_hdr);
+    }
+
+    /* P2: a real shot, twice, and the two runs must agree bit for bit. */
+    double ref_x[16], ref_y[16];               /* run=1 finals, dt=1/60 */
+    {
+        int runs;
+        uint64_t dig[2] = { 0, 0 };
+        int pot[2] = { 0, 0 };
+        int tks[2] = { 0, 0 };
+        for (runs = 0; runs < 2; runs++) {
+            int32_t id[16], stt[16];
+            double bx[16], by[16];
+            double t2, t3;
+            volatile unsigned char *shm;
+
+            if (build(&s, 1.0, 0.0, 0.5) < 0) { hud_log("sim: probe P2 no clones"); return; }
+            t2 = now_s();
+            rc = sim_fork_detached((unsigned long)s.table,
+                                           (void (*)(unsigned long, void *, int))g_step,
+                                           SIM_CTX, (unsigned long)g_block,
+                                           (unsigned long *)s.array, 600, dt_bits, g_hdr);
+            t3 = now_s();
+            if (rc != 0) { hud_log("sim: probe P2 refused (%d)", rc); return; }
+            shm = (volatile unsigned char *)g_hdr[0];
+            {
+                int tries = 0, st = -1;
+                while (tries++ < 400) {
+                    st = *(volatile int *)shm;
+                    if (st >= 0) break;
+                    { struct timespec ts = { 0, 5000000 }; nanosleep(&ts, 0); }
+                }
+                tks[runs] = st;
+            }
+            for (i = 0; i < 16; i++) {
+                const unsigned char *b = (const unsigned char *)shm + 16 + (size_t)i * SIM_BALL;
+                id[i] = ld_i32(b + SIM_ID_OFF);
+                stt[i] = ld_i32(b + SIM_STATE_OFF);
+                bx[i] = ld_f64(b + SIM_POS_OFF);
+                by[i] = ld_f64(b + SIM_POS_OFF + 8);
+                if (stt[i] == 4 && id[i] != 0) pot[runs]++;
+            }
+            dig[runs] = hud_digest_balls(id, stt, bx, by, 16);
+            if (runs == 1) {
+                memcpy(ref_x, bx, sizeof(ref_x));
+                memcpy(ref_y, by, sizeof(ref_y));
+            }
+            hud_log("sim: probe P2 run=%d clone_ms=%.1f ticks=%d potted=%d",
+                    runs, (t3 - t2) * 1000.0, tks[runs], pot[runs]);
+            step_loop_release(g_hdr);
+        }
+        hud_log("sim: probe P2 det=%d", dig[0] == dig[1] ? 1 : 0);
+    }
+
+    /* P4: the same shot at dt=1/30.  If the engine sub-steps internally the
+     * finals match dt=1/60 exactly and half-speed sims are free; if not, the
+     * deviation tells us what dt=1/30 costs. */
+    {
+        double dt30 = 1.0 / 30.0;
+        unsigned long dt30_bits = 0;
+        double t2, t3;
+        volatile unsigned char *shm;
+        double dev_max = 0.0;
+
+        if (build(&s, 1.0, 0.0, 0.5) < 0) { hud_log("sim: probe P4 no clones"); return; }
+        memcpy(&dt30_bits, &dt30, sizeof(dt30_bits));
+        t2 = now_s();
+        rc = sim_fork_detached((unsigned long)s.table,
+                                       (void (*)(unsigned long, void *, int))g_step,
+                                       SIM_CTX, (unsigned long)g_block,
+                                       (unsigned long *)s.array, 600, dt30_bits, g_hdr);
+        t3 = now_s();
+        if (rc != 0) { hud_log("sim: probe P4 refused (%d)", rc); return; }
+        shm = (volatile unsigned char *)g_hdr[0];
+        {
+            int tries = 0, stx = -1;
+            while (tries++ < 400) {
+                stx = *(volatile int *)shm;
+                if (stx >= 0) break;
+                { struct timespec ts = { 0, 5000000 }; nanosleep(&ts, 0); }
+            }
+            hud_log("sim: probe P4 dt30 ticks=%d clone_ms=%.1f",
+                    stx, (t3 - t2) * 1000.0);
+        }
+        for (i = 0; i < 16; i++) {
+            const unsigned char *b = (const unsigned char *)shm + 16 + (size_t)i * SIM_BALL;
+            double dx = ld_f64(b + SIM_POS_OFF) - ref_x[i];
+            double dy = ld_f64(b + SIM_POS_OFF + 8) - ref_y[i];
+            double d = __builtin_sqrt(dx * dx + dy * dy);
+            if (d > dev_max) dev_max = d;
+        }
+        hud_log("sim: probe P4 dev_max=%.3f units vs dt60%s", dev_max,
+                dev_max < 0.001 ? " (identical)" : "");
+        step_loop_release(g_hdr);
+    }
+    g_probe_render = 1;
+    hud_log("sim: probe verdict caller=discovery (P3 requested from the render thread)");
+}

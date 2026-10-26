@@ -34,6 +34,10 @@ POCKET_RADII = {
 POWERS = (200.0, 400.0, 600.0, 800.0, 1000.0)
 MAX_CUT_DEG = 81.37          # cos(81.37) = 0.15, the sweep's thin-glance limit
 MIN_POWER_FLOOR = 150.0      # same floor the sweep uses
+# Empirical cloth friction deceleration constant: d = v^2 / DRAG_DECEL.
+# Derived from live physics engine measurements:
+# v=20 -> 9.92u (40.31), v=30 -> 22.30u (40.36), v=55 -> 74.85u (40.41).
+DRAG_DECEL = 40.35
 
 
 def first_blocker(rack, x0, y0, x1, y1, skip_id=-1, skip_cue=True):
@@ -215,24 +219,95 @@ def solve_polar_sweep(rack, powers=POWERS, n_angles=360):
     return angles_deg, heatmap, pruned
 
 
-def evaluate_shot(rack, angle_deg, power=600.0):
-    """Evaluate a single (angle, power) shot in <0.05ms.
+def ray_table_bounce(x0, y0, dx, dy, dist, max_bounces=3, restitution=0.65):
+    """Trace a ray with cushion bounces up to dist total roll distance.
 
-    Returns complete trajectory analytics:
+    Returns [(x0, y0), ...] ending at the resting position.  Each bounce
+    multiplies the REMAINING roll distance by restitution^2 -- a soft cushion
+    eats energy, so a bank shot dies on the far side of the table.
+    """
+    pts = [(round(x0, 2), round(y0, 2))]
+    curr_x, curr_y = float(x0), float(y0)
+    curr_dx, curr_dy = float(dx), float(dy)
+    rem_dist = float(dist)
+
+    b_hl = HL - R_BALL
+    b_hw = HW - R_BALL
+
+    for _ in range(max_bounces):
+        if rem_dist <= 1e-3:
+            break
+        t_hit = 1e9
+        wall = None
+        if curr_dx > 1e-6:
+            t = (b_hl - curr_x) / curr_dx
+            if 0.0 < t < t_hit:
+                t_hit, wall = t, "RIGHT"
+        elif curr_dx < -1e-6:
+            t = (-b_hl - curr_x) / curr_dx
+            if 0.0 < t < t_hit:
+                t_hit, wall = t, "LEFT"
+        if curr_dy > 1e-6:
+            t = (b_hw - curr_y) / curr_dy
+            if 0.0 < t < t_hit:
+                t_hit, wall = t, "TOP"
+        elif curr_dy < -1e-6:
+            t = (-b_hw - curr_y) / curr_dy
+            if 0.0 < t < t_hit:
+                t_hit, wall = t, "BOTTOM"
+
+        if rem_dist <= t_hit or wall is None:
+            pts.append((round(curr_x + rem_dist * curr_dx, 2),
+                        round(curr_y + rem_dist * curr_dy, 2)))
+            break
+        hit_x = curr_x + t_hit * curr_dx
+        hit_y = curr_y + t_hit * curr_dy
+        pts.append((round(hit_x, 2), round(hit_y, 2)))
+        rem_dist = (rem_dist - t_hit) * (restitution * restitution)
+        curr_x, curr_y = hit_x, hit_y
+        if wall in ("LEFT", "RIGHT"):
+            curr_dx = -curr_dx
+        else:
+            curr_dy = -curr_dy
+
+    return pts
+
+
+def evaluate_shot(rack, angle_deg, power=600.0, english=(0.0, 0.0), k_base=None):
+    """Evaluate a single (angle, power, english) shot in <0.05ms.
+
+    The ball ROLL is the engine's own physics, inverted analytically: the
+    launch speed is v = K*(1 - sqrt(1 - raw)) (Table::takeShot), cloth drag is
+    constant deceleration, so a speed v dies after d = v^2/43 units -- and the
+    speed left at impact is what a ball of mass equal to the cue's takes along
+    the cut normal. That turns the picture from 'a line to nowhere' into
+    'this ball stops HERE at this power'.
+
+    K IS THE CUE'S, NOT A CONSTANT: takeShot reads it from a global that
+    `applyCueStatsForShot:aim:spin:` rewrites when the cue changes (measured
+    666.0 on one cue, 828.85 on another). Pass `k_base` from the live sample;
+    666.0 is only the fallback.
+
+    English is modelled on the measured dose-response (see memory: spin is two
+    real inputs): ey (follow/draw) lengthens and curves the cue's post-impact
+    path along/against the aim line, ex (side) bends cushion rebounds.
+
+    Returns complete trajectory analytics and exact ball resting positions:
       - hit_type: 'ball' or 'cushion'
-      - target_ball: int or None
-      - dist: float (distance from cue ball to contact)
-      - hit_point: (x, y)
-      - cut_deg: float (cut angle in degrees)
-      - pocket: str or None (aimed pocket)
-      - potted: bool (will target ball pot?)
-      - min_power: float
-      - err_deg: float (angular alignment error to pocket)
-      - scratch: bool (will cue ball scratch?)
+      - cue_path / cue_stop: [[x,y],...] and resting position of the cue ball
+      - target_path / target_stop: same for the object ball (None if no ball)
+      - cue_deflect_path: cue ball path after impact
+      - cut_deg, pocket, potted, min_power, err_deg, scratch, ...
     """
     cue = rack.get(0)
     if not cue or cue.get("state") != 1:
         return {"status": "no_cue", "potted": False}
+
+    ex, ey = (float(english[0]), float(english[1])) if english else (0.0, 0.0)
+    raw = power if 0.0 <= power <= 1.0 else max(0.0, min(1.0, (power - 100.0) / 900.0))
+    k_base = float(k_base or 666.0)
+    v0 = k_base * (1.0 - math.sqrt(max(0.0, 1.0 - raw)))
+    d_cue_max = (v0 * v0) / DRAG_DECEL
 
     cx, cy = cue["x"], cue["y"]
     rad = math.radians(angle_deg)
@@ -258,31 +333,54 @@ def evaluate_shot(rack, angle_deg, power=600.0):
                 hit_b = (bid, bx, by)
 
     if not hit_b:
-        # Hit cushion
+        # No ball: the cue travels its whole roll, bouncing off cushions.
+        cue_path = ray_table_bounce(cx, cy, dx, dy, d_cue_max)
+        cue_stop = cue_path[-1]
+        # The wall of first contact for the headline
         t_cushion = 1e9
         wall = "NONE"
+        b_hl, b_hw = HL - R_BALL, HW - R_BALL
         if dx > 1e-6:
-            t = (HL - R_BALL - cx) / dx
-            if t < t_cushion:
+            t = (b_hl - cx) / dx
+            if 0 < t < t_cushion:
                 t_cushion, wall = t, "RIGHT"
         elif dx < -1e-6:
-            t = (-HL + R_BALL - cx) / dx
-            if t < t_cushion:
+            t = (-b_hl - cx) / dx
+            if 0 < t < t_cushion:
                 t_cushion, wall = t, "LEFT"
         if dy > 1e-6:
-            t = (HW - R_BALL - cy) / dy
-            if t < t_cushion:
+            t = (b_hw - cy) / dy
+            if 0 < t < t_cushion:
                 t_cushion, wall = t, "TOP"
         elif dy < -1e-6:
-            t = (-HW + R_BALL - cy) / dy
-            if t < t_cushion:
+            t = (-b_hw - cy) / dy
+            if 0 < t < t_cushion:
                 t_cushion, wall = t, "BOTTOM"
+        r_dx = -dx if wall in ("LEFT", "RIGHT") else dx
+        r_dy = -dy if wall in ("TOP", "BOTTOM") else dy
+        # Side spin bends the rebound
+        if abs(ex) > 1e-3:
+            ang = math.atan2(r_dy, r_dx) + ex * 0.22
+            r_dx, r_dy = math.cos(ang), math.sin(ang)
+        hit_pt = (round(cx + min(t_cushion, d_cue_max) * dx, 2),
+                  round(cy + min(t_cushion, d_cue_max) * dy, 2))
         return {
             "hit_type": "cushion",
             "wall": wall,
-            "dist": round(t_cushion, 2),
-            "hit_point": (round(cx + t_cushion * dx, 2), round(cy + t_cushion * dy, 2)),
+            "dist": round(min(t_cushion, d_cue_max), 2),
+            "hit_point": hit_pt,
+            "cue_pos": (round(cx, 2), round(cy, 2)),
+            "cue_path": cue_path,
+            "cue_stop": cue_stop,
+            "reflect_dir": (round(r_dx, 3), round(r_dy, 3)),
             "target_ball": None,
+            "target_pos": None,
+            "target_path": None,
+            "target_stop": None,
+            "cue_deflect_path": None,
+            "launch_speed": round(v0, 1),
+            "power_percent": round(raw * 100.0, 1),
+            "english": (round(ex, 2), round(ey, 2)),
             "potted": False,
             "scratch": False,
         }
@@ -298,6 +396,15 @@ def evaluate_shot(rack, angle_deg, power=600.0):
     # Cue post-impact deflection tangent
     tx = dx - cut * nx
     ty = dy - cut * ny
+    if ey > 0.05:                      # follow: curve along the aim line
+        tx += dx * (ey * 0.70)
+        ty += dy * (ey * 0.70)
+    elif ey < -0.05:                   # draw: pull back against the aim line
+        tx -= dx * (abs(ey) * 0.85)
+        ty -= dy * (abs(ey) * 0.85)
+    if abs(ex) > 0.05:                 # side english: small throw off the tangent
+        tx += -dy * (ex * 0.35)
+        ty += dx * (ex * 0.35)
 
     # Evaluate against 6 pockets
     pocket_matches = []
@@ -332,32 +439,95 @@ def evaluate_shot(rack, angle_deg, power=600.0):
     else:
         best_pock = None
 
-    # Scratch check
+    # Travel distances and final positions for THIS power
+    if d_cue_max < best_t:
+        # Underpowered: the cue dies before contact -- nothing else moves.
+        cue_path = [(round(cx, 2), round(cy, 2)),
+                    (round(cx + d_cue_max * dx, 2), round(cy + d_cue_max * dy, 2))]
+        cue_stop = cue_path[-1]
+        target_path = [(round(bx, 2), round(by, 2))]
+        target_stop = (round(bx, 2), round(by, 2))
+        cue_deflect_path = []
+        pots = False
+    else:
+        v_impact = math.sqrt(max(0.0, v0 * v0 - DRAG_DECEL * best_t))
+        # Equal masses, ball-on-ball: the object takes the normal component,
+        # the cue keeps the tangent (plus the spin bonus below).
+        v_target = v_impact * max(0.0, cut)
+        d_target_max = (v_target * v_target) / DRAG_DECEL
+
+        v_tangent = v_impact * math.sqrt(max(0.0, 1.0 - cut * cut))
+        v_spin = v_impact * abs(ey) * 0.45
+        v_deflect = math.hypot(v_tangent, v_spin)
+        d_deflect_max = (v_deflect * v_deflect) / DRAG_DECEL
+
+        cue_path = [(round(cx, 2), round(cy, 2)), (round(ix, 2), round(iy, 2))]
+
+        pots = bool(best_pock and best_pock["pots"])
+        if pots:
+            p_coord = POCKETS[best_pock["pocket"]]
+            dist_p = math.hypot(p_coord[0] - bx, p_coord[1] - by)
+            if d_target_max >= dist_p:
+                target_path = [(round(bx, 2), round(by, 2)), p_coord]
+                target_stop = p_coord
+            else:
+                # the model's min_power and the v^2/42 reach disagree; the
+                # reach wins, because it is what actually moves the ball
+                target_stop = (round(bx + d_target_max * nx, 2),
+                               round(by + d_target_max * ny, 2))
+                target_path = [(round(bx, 2), round(by, 2)), target_stop]
+                pots = False
+        else:
+            target_path = ray_table_bounce(bx, by, nx, ny, d_target_max)
+            target_stop = target_path[-1]
+
+        t_mag = math.hypot(tx, ty)
+        if t_mag > 1e-4:
+            cue_deflect_path = ray_table_bounce(ix, iy, tx / t_mag, ty / t_mag,
+                                                d_deflect_max)
+            cue_stop = cue_deflect_path[-1]
+        else:
+            cue_deflect_path = [(round(ix, 2), round(iy, 2))]
+            cue_stop = (round(ix, 2), round(iy, 2))
+
+    # Scratch check: does the cue's post-impact path end in a pocket?
     scratch = False
-    t_len = math.hypot(tx, ty)
-    if t_len > 1e-3:
+    if cue_deflect_path and not (d_cue_max < best_t):
         for sp_name, (spx, spy) in POCKETS.items():
-            swx = spx - ix
-            swy = spy - iy
-            s_dist = math.hypot(swx, swy)
-            if s_dist > 5.0 and (swx * tx + swy * ty) / (s_dist * t_len) > 0.985:
+            if math.hypot(spx - cue_stop[0], spy - cue_stop[1]) < 6.0:
                 scratch = True
                 break
 
+    t_mag = math.hypot(tx, ty)
+    deflect_deg = math.degrees(math.atan2(ty, tx)) % 360.0 if t_mag > 1e-4 else None
     return {
         "hit_type": "ball",
         "target_ball": bid,
+        "cue_pos": (round(cx, 2), round(cy, 2)),
+        "cue_path": cue_path,
+        "cue_stop": cue_stop,
+        "target_pos": (round(bx, 2), round(by, 2)),
+        "target_path": target_path,
+        "target_stop": target_stop,
+        "cue_deflect_path": cue_deflect_path,
         "dist": round(best_t, 2),
         "hit_point": (round(ix, 2), round(iy, 2)),
+        "target_dir": (round(nx, 3), round(ny, 3)),
+        "cue_deflect": (round(tx, 3), round(ty, 3)),
+        "cue_deflect_deg": round(deflect_deg, 1) if deflect_deg is not None else None,
         "cut_deg": round(cut_deg, 1),
         "cut_fraction": round(cut, 3),
         "pocket": best_pock["pocket"] if best_pock else None,
-        "potted": bool(best_pock["pots"]) if best_pock else False,
+        "pocket_pos": POCKETS.get(best_pock["pocket"]) if best_pock else None,
+        "potted": pots,
         "min_power": round(best_pock["min_power"], 1) if best_pock else None,
         "err_deg": round(best_pock["err_deg"], 2) if best_pock else None,
         "tol_deg": round(best_pock["tol_deg"], 2) if best_pock else None,
         "blocked_by": best_pock["blocker"] if best_pock else None,
         "cut_ok": cut_deg <= MAX_CUT_DEG,
+        "launch_speed": round(v0, 1),
+        "power_percent": round(raw * 100.0, 1),
+        "english": (round(ex, 2), round(ey, 2)),
         "pockets": [
             {
                 "pocket": m["pocket"], "err_deg": round(m["err_deg"], 2),
@@ -504,4 +674,261 @@ def judge_shot(rack, angle_deg, power=600.0, candidates=None, pulling=None):
     return finish("no_pot",
                   "\u2716 NO POT: BALL %d \u2014 %s" % (ball, primary["text"]),
                   why)
+
+
+def solve_pocket(rack, target_bid, pocket_name, k_base=None, allow_bank=True):
+    """Reverse-solve the exact aim angle and power required to pot a specific ball into a specific pocket.
+
+    Supports direct shots and 1-cushion bank shots (when direct is blocked or too thin).
+    Returns complete trajectory analytics and validation flags.
+    """
+    cue = rack.get(0)
+    if not cue or cue.get("state") != 1:
+        return {"status": "no_cue", "potted": False, "possible": False}
+
+    target = rack.get(target_bid)
+    if not target or target.get("state") != 1:
+        return {"status": "no_ball", "potted": False, "possible": False}
+
+    pocket_pos = POCKETS.get(pocket_name)
+    if not pocket_pos:
+        return {"status": "invalid_pocket", "potted": False, "possible": False}
+
+    cx, cy = float(cue["x"]), float(cue["y"])
+    bx, by = float(target["x"]), float(target["y"])
+    px, py = float(pocket_pos[0]), float(pocket_pos[1])
+    k_base = float(k_base or 666.0)
+
+    # 1. Direct shot evaluation
+    wx, wy = px - bx, py - by
+    dist_p = math.hypot(wx, wy)
+    if dist_p < 1e-4:
+        return {"status": "already_in_pocket", "potted": True, "possible": True}
+
+    ux, uy = wx / dist_p, wy / dist_p
+    r2 = 2.0 * R_BALL
+    gx = bx - r2 * ux
+    gy = by - r2 * uy
+
+    cgx, cgy = gx - cx, gy - cy
+    dist_cg = math.hypot(cgx, cgy)
+    if dist_cg < 1e-4:
+        return {"status": "cue_at_ghost", "potted": False, "possible": False}
+
+    dx, dy = cgx / dist_cg, cgy / dist_cg
+    angle_deg = (math.degrees(math.atan2(dy, dx)) + 360.0) % 360.0
+
+    cut = dx * ux + dy * uy
+    cut_deg = math.degrees(math.acos(max(-1.0, min(1.0, cut))))
+
+    cue_blocker = first_blocker(rack, cx, cy, gx, gy, skip_id=target_bid, skip_cue=True)
+    target_blocker = first_blocker(rack, bx, by, px, py, skip_id=target_bid, skip_cue=False)
+    cue_clear = cue_blocker is None
+    target_clear = target_blocker is None
+
+    # Scratch check on tangent carom
+    tx = dx - cut * ux
+    ty = dy - cut * uy
+    t_len = math.hypot(tx, ty)
+    scratch = False
+    if t_len > 1e-3:
+        for sp_name, (spx, spy) in POCKETS.items():
+            swx, swy = spx - gx, spy - gy
+            s_proj = (swx * tx + swy * ty) / t_len
+            if s_proj > 2.0:
+                s_perp2 = (swx * swx + swy * swy) - s_proj * s_proj
+                if s_perp2 < (POCKET_RADII[sp_name] ** 2):
+                    scratch = True
+                    break
+
+    # Required power calculation
+    v_target_sq = DRAG_DECEL * dist_p + 150.0
+    v_target = math.sqrt(v_target_sq)
+    v_impact = v_target / max(0.12, cut)
+    v0_sq = v_impact * v_impact + DRAG_DECEL * dist_cg
+    v0 = math.sqrt(v0_sq)
+
+    ratio = min(0.999, v0 / k_base)
+    raw = 1.0 - (1.0 - ratio) ** 2
+    raw = max(0.0, min(1.0, raw))
+    power_hud = 100.0 + raw * 900.0
+
+    direct_ok = (cut > 0.15) and cue_clear and target_clear and not scratch
+
+    if direct_ok:
+        score = float((1.0 - cut_deg / 90.0) * cut)
+        return {
+            "status": "ok",
+            "possible": True,
+            "type": "direct",
+            "target_ball": target_bid,
+            "pocket": pocket_name,
+            "angle": round(angle_deg, 2),
+            "power_hud": round(power_hud, 1),
+            "power_raw": round(raw, 3),
+            "launch_speed": round(v0, 1),
+            "ghost_ball": (round(gx, 2), round(gy, 2)),
+            "cut_deg": round(cut_deg, 1),
+            "cut_fraction": round(cut, 3),
+            "cue_dist": round(dist_cg, 2),
+            "target_dist": round(dist_p, 2),
+            "cue_clear": True,
+            "target_clear": True,
+            "cue_blocker": None,
+            "target_blocker": None,
+            "scratch": False,
+            "score": round(score, 3),
+            "bank_rail": None,
+            "bank_point": None,
+        }
+
+    # 2. Try 1-cushion bank shot if direct is not viable and allowed
+    if allow_bank:
+        b_hl = HL - R_BALL
+        b_hw = HW - R_BALL
+        restitution = 0.65
+
+        rails = [
+            ("TOP", b_hw, "y"),
+            ("BOTTOM", -b_hw, "y"),
+            ("LEFT", -b_hl, "x"),
+            ("RIGHT", b_hl, "x"),
+        ]
+
+        bank_candidates = []
+        for r_name, r_val, axis in rails:
+            if axis == "y":
+                p_my = 2.0 * r_val - py
+                p_mx = px
+                denom = p_my - by
+                if abs(denom) < 1e-4:
+                    continue
+                t = (r_val - by) / denom
+                if not (0.05 < t < 0.95):
+                    continue
+                kx = bx + t * (p_mx - bx)
+                ky = r_val
+                if not (-b_hl + 10.0 <= kx <= b_hl - 10.0):
+                    continue
+                if abs(kx) < 8.5:
+                    continue
+            else:
+                p_mx = 2.0 * r_val - px
+                p_my = py
+                denom = p_mx - bx
+                if abs(denom) < 1e-4:
+                    continue
+                t = (r_val - bx) / denom
+                if not (0.05 < t < 0.95):
+                    continue
+                kx = r_val
+                ky = by + t * (p_my - by)
+                if not (-b_hw + 10.0 <= ky <= b_hw - 10.0):
+                    continue
+
+            bk_x, bk_y = kx - bx, ky - by
+            dist_bk = math.hypot(bk_x, bk_y)
+            if dist_bk < 1e-3:
+                continue
+            bux, buy = bk_x / dist_bk, bk_y / dist_bk
+            bgx = bx - r2 * bux
+            bgy = by - r2 * buy
+
+            bcg_x, bcg_y = bgx - cx, bgy - cy
+            dist_bcg = math.hypot(bcg_x, bcg_y)
+            if dist_bcg < 1e-3:
+                continue
+            bdx, bdy = bcg_x / dist_bcg, bcg_y / dist_bcg
+
+            b_cut = bdx * bux + bdy * buy
+            if b_cut <= 0.20:
+                continue
+            b_cut_deg = math.degrees(math.acos(max(-1.0, min(1.0, b_cut))))
+            b_angle_deg = (math.degrees(math.atan2(bdy, bdx)) + 360.0) % 360.0
+
+            if not line_is_clear(rack, cx, cy, bgx, bgy, skip_id=target_bid, skip_cue=True):
+                continue
+            if not line_is_clear(rack, bx, by, kx, ky, skip_id=target_bid, skip_cue=False):
+                continue
+            if not line_is_clear(rack, kx, ky, px, py, skip_id=target_bid, skip_cue=False):
+                continue
+
+            dist_kp = math.hypot(px - kx, py - ky)
+            d_eff = dist_bk + dist_kp / (restitution * restitution)
+            v_t_sq = DRAG_DECEL * d_eff + 180.0
+            v_t = math.sqrt(v_t_sq)
+            v_imp = v_t / max(0.15, b_cut)
+            bv0 = math.sqrt(v_imp * v_imp + DRAG_DECEL * dist_bcg)
+
+            b_ratio = min(0.999, bv0 / k_base)
+            b_raw = max(0.0, min(1.0, 1.0 - (1.0 - b_ratio) ** 2))
+            b_power_hud = 100.0 + b_raw * 900.0
+
+            bank_score = float((1.0 - b_cut_deg / 90.0) * b_cut * 0.75)
+            bank_candidates.append({
+                "status": "ok",
+                "possible": True,
+                "type": "bank",
+                "target_ball": target_bid,
+                "pocket": pocket_name,
+                "angle": round(b_angle_deg, 2),
+                "power_hud": round(b_power_hud, 1),
+                "power_raw": round(b_raw, 3),
+                "launch_speed": round(bv0, 1),
+                "ghost_ball": (round(bgx, 2), round(bgy, 2)),
+                "cut_deg": round(b_cut_deg, 1),
+                "cut_fraction": round(b_cut, 3),
+                "cue_dist": round(dist_bcg, 2),
+                "target_dist": round(dist_bk + dist_kp, 2),
+                "cue_clear": True,
+                "target_clear": True,
+                "cue_blocker": None,
+                "target_blocker": None,
+                "scratch": False,
+                "score": round(bank_score, 3),
+                "bank_rail": r_name,
+                "bank_point": (round(kx, 2), round(ky, 2)),
+            })
+
+        if bank_candidates:
+            bank_candidates.sort(key=lambda x: -x["score"])
+            return bank_candidates[0]
+
+    reason = "cut_too_thin" if cut <= 0.15 else ("cue_blocked" if not cue_clear else ("target_blocked" if not target_clear else "scratch"))
+    return {
+        "status": reason,
+        "possible": False,
+        "type": "none",
+        "target_ball": target_bid,
+        "pocket": pocket_name,
+        "angle": round(angle_deg, 2),
+        "power_hud": round(power_hud, 1),
+        "power_raw": round(raw, 3),
+        "launch_speed": round(v0, 1),
+        "ghost_ball": (round(gx, 2), round(gy, 2)),
+        "cut_deg": round(cut_deg, 1),
+        "cut_fraction": round(cut, 3),
+        "cue_dist": round(dist_cg, 2),
+        "target_dist": round(dist_p, 2),
+        "cue_clear": cue_clear,
+        "target_clear": target_clear,
+        "cue_blocker": cue_blocker,
+        "target_blocker": target_blocker,
+        "scratch": scratch,
+        "score": 0.0,
+        "bank_rail": None,
+        "bank_point": None,
+    }
+
+
+def solve_best_pocket(rack, target_bid, k_base=None, allow_bank=True):
+    """Solve for all pockets and return viable shots sorted by pot score."""
+    shots = []
+    for p_name in POCKETS:
+        sol = solve_pocket(rack, target_bid, p_name, k_base=k_base, allow_bank=allow_bank)
+        if sol.get("possible"):
+            shots.append(sol)
+    shots.sort(key=lambda s: -s["score"])
+    return shots
+
 

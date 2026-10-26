@@ -21,6 +21,23 @@
 #define BALL 0x180
 #define STATE_OFF 0xa4
 #define VEL_OFF 0x30
+#define POS_OFF 0x20
+
+/* Per-tick trajectory recording.
+ *
+ * The host used to draw the shot as three analytic straight segments, because
+ * nothing ever told it where the balls actually went.  The child runs the real
+ * integrator, so it can just record each tick's positions and hand back the
+ * curve the engine produced -- cushion bounces, cut-induced curvature, spin
+ * bend and all.
+ *
+ * One record per tick per ball: two doubles.  A full-power break settles in
+ * ~150 ticks, so 512 slots is generous, and the child stops early on rest.
+ */
+#define TRACE_TICKS 1024
+#define TRACE_REC (2 * sizeof(double))
+#define TRACE_OFF (16 + NBALLS * BALL)
+#define TRACE_BYTES (TRACE_TICKS * NBALLS * TRACE_REC)
 
 static int ball_moving(const unsigned char *b)
 {
@@ -28,6 +45,25 @@ static int ball_moving(const unsigned char *b)
         return 0;
     volatile double *v = (volatile double *)(b + VEL_OFF);
     return v[0] > 0.5 || v[0] < -0.5 || v[1] > 0.5 || v[1] < -0.5;
+}
+
+static void trace_tick(unsigned char *shm, int tick, const unsigned char *clones)
+{
+    unsigned char *rec;
+    if (tick < 0 || tick >= TRACE_TICKS)
+        return;
+    rec = shm + TRACE_OFF + (unsigned long)tick * NBALLS * TRACE_REC;
+    for (int i = 0; i < NBALLS; i++) {
+        const unsigned char *b = clones + (unsigned long)i * BALL;
+        volatile double *p = (volatile double *)(b + POS_OFF);
+        double x = p[0], y = p[1];
+        unsigned long off = (unsigned long)i * TRACE_REC;
+        /* copy by hand: this object imports nothing. */
+        for (int k = 0; k < 8; k++) {
+            rec[off + k] = ((unsigned char *)&x)[k];
+            rec[off + 8 + k] = ((unsigned char *)&y)[k];
+        }
+    }
 }
 
 int step_loop(unsigned long table,
@@ -112,7 +148,7 @@ int step_loop(unsigned long table,
 #define PROT_RW     3
 #define MAP_SHARED_ANON 0x21
 
-#define SHM_SIZE (NBALLS * BALL + 16)
+#define SHM_SIZE (TRACE_OFF + TRACE_BYTES)
 #define WAIT_TRIES 10000          /* 10 s at 1 ms */
 
 static long syscall6(long n, long a, long b, long c, long d, long e, long f)
@@ -155,11 +191,19 @@ static int child_step(unsigned long table,
     for (i = 0; i < NBALLS; i++)
         array[i] = (unsigned long)clones + (unsigned long)i * BALL;
 
+    /* Tick 0 is the pre-shot rack: it shows where everything started, so the
+     * drawn curve begins at the ball rather than one step after it. */
+    trace_tick((unsigned char *)shm, 0, clones);
+
     for (int t = 0; t < ticks; t++) {
         *gate = 1;
         *dtp = conv.d;
         step(table, ctx, 0);
         ran++;
+        trace_tick((unsigned char *)shm, ran, clones);
+        /* Heartbeat for the in-HUD stall detector (hud_sim.c polls shm+4).
+         * Unused by the host verifier, which only reads shm+0. */
+        *(volatile int *)(shm + 4) = ran;
         if (t >= 4) {
             int moving = 0;
             for (i = 0; i < NBALLS; i++) {

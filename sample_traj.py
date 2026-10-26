@@ -59,6 +59,11 @@ HL, HW = 127.0, 63.5                 # the table's half-length / half-width
 POCKETS = [[-HL, -HW], [HL, -HW], [-HL, HW], [HL, HW], [0.0, -HW], [0.0, HW]]
 REST_V = 0.5                         # |v| under this counts as "at rest"
 MOVE_EPS = 0.05                      # a ball must move this far to earn a sample row
+# The step() timestep.  NOT a free choice: step() substeps internally, so a
+# coarse dt runs a slightly different game and the balls rest elsewhere.
+# probes/dt_sensitivity.py measured 0.05 settling ~0.5 s early vs 1/30 and
+# 1/60, which agree with each other -- so 1/60 is the converged default.
+DT = 1.0 / 60.0
 DEFAULT_OUT = "/home/bld/.claude/jobs/0042286c/tmp/traj.json"
 READSNAP = "/data/local/tmp/readsnap"
 STEP_LOOP_SRC = os.path.join(HERE, "src", "step_loop_payload.c")
@@ -948,7 +953,7 @@ def run(args):
     if native:
         # pt_call reads this ctx; the fork loop re-arms gate and dt itself, but
         # the block has to exist at SHOT_OFF either way.
-        shot_data = struct.pack("<B7xdd", 1, 0.05, 0.0)
+        shot_data = struct.pack("<B7xdd", 1, DT, 0.0)
         writes.append((blk + SHOT_OFF, shot_data.hex()))
 
     # ---- fire: a velocity at +0x30, with the state left at 1 ----
@@ -1079,7 +1084,7 @@ def run(args):
         if zero_write["on"]:
             # Zero-write: direct native step() invocation via pt_call.
             # No game memory writes: no gate byte, no array, no structs.
-            ticks = int(args.timeout / 0.05)
+            ticks = int(args.timeout / DT)
             eng = resolve_engine()
             if not eng:
                 raise SystemExit("could not read engine argument (x20 at step+0x7c)")
@@ -1111,7 +1116,7 @@ def run(args):
             else:
                 slow.append((0.0, final))
             fast_mode = True
-            rate = ((len(fast), len(fast) * 0.05, 20.0) if fast else None)
+            rate = ((len(fast), len(fast) * DT, 1.0 / DT) if fast else None)
             if final is None:
                 data, clock = fresh_read(pid, dev, blk, BLOCK, with_clock=True)
                 cur_balls = unpack_block(data) if data else None
@@ -1129,11 +1134,11 @@ def run(args):
             # microseconds rather than the whole integration.  The header lives in
             # the block's unused pointer-array slot; the shm page must be read
             # BEFORE the release, because the release unmaps it.
-            ticks = int(args.timeout / 0.05)
+            ticks = int(args.timeout / DT)
             eng = resolve_engine()
             if not eng:
                 raise SystemExit("could not read engine argument (x20 at step+0x7c)")
-            dt_bits = struct.unpack("<Q", struct.pack("<d", 0.05))[0]
+            dt_bits = struct.unpack("<Q", struct.pack("<d", DT))[0]
             detach = forked["detach"]
             hdr = blk + PTRS_OFF
             log("  forked: driving the engine's step() loop on clones inside a "

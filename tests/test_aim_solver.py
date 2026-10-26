@@ -92,3 +92,71 @@ def test_polar_sweep_benchmark_under_15ms():
         solve_polar_sweep(rack, n_angles=360)
     avg_ms = (time.time() - t0) / iters * 1000.0
     assert avg_ms < 15.0, f"Polar sweep too slow: {avg_ms:.2f}ms (must be <15ms)"
+
+
+def test_solve_pocket_direct_reproduces_pot():
+    from game.aim_solver import solve_pocket
+
+    rack = {
+        0: {"x": -60.0, "y": 0.0, "state": 1},
+        1: {"x": 20.0, "y": 15.0, "state": 1},
+    }
+    sol = solve_pocket(rack, 1, "TR")
+    assert sol["possible"] is True
+    assert sol["type"] == "direct"
+    assert sol["target_ball"] == 1
+    assert sol["pocket"] == "TR"
+    assert sol["cut_deg"] < 45.0
+    assert sol["power_hud"] >= 150.0
+
+    # Feeding the solved angle and power into evaluate_shot MUST confirm the pot
+    ev = evaluate_shot(rack, sol["angle"], sol["power_hud"])
+    assert ev["potted"] is True
+    assert ev["pocket"] == "TR"
+    assert ev["err_deg"] <= ev["tol_deg"]
+
+
+def test_solve_pocket_blocked_detection():
+    from game.aim_solver import solve_pocket
+
+    rack = {
+        0: {"x": -60.0, "y": 0.0, "state": 1},
+        1: {"x": 20.0, "y": 15.0, "state": 1},
+        2: {"x": -20.0, "y": 6.0, "state": 1},  # Sits right on cue -> ghost ball line
+    }
+    # With bank disabled, direct shot MUST report cue_blocked
+    sol = solve_pocket(rack, 1, "TR", allow_bank=False)
+    assert sol["possible"] is False
+    assert sol["status"] == "cue_blocked"
+    assert sol["cue_blocker"] == 2
+
+
+def test_solve_pocket_bank_shot():
+    from game.aim_solver import solve_pocket
+
+    # Cue at (-50, 0), ball 1 at (0, 20), banking into BR across TOP rail
+    rack = {
+        0: {"x": -50.0, "y": 0.0, "state": 1},
+        1: {"x": 0.0, "y": 20.0, "state": 1},
+        2: {"x": 60.0, "y": -20.0, "state": 1},  # Blocks direct line to BR
+    }
+    sol = solve_pocket(rack, 1, "BR", allow_bank=True)
+    assert sol["possible"] is True
+    assert sol["type"] == "bank"
+    assert sol["bank_rail"] in ("TOP", "LEFT", "RIGHT")
+    assert sol["power_hud"] > 200.0
+
+
+def test_solve_best_pocket_ranking():
+    from game.aim_solver import solve_best_pocket
+
+    rack = {
+        0: {"x": -60.0, "y": 0.0, "state": 1},
+        1: {"x": 20.0, "y": 15.0, "state": 1},
+    }
+    best = solve_best_pocket(rack, 1)
+    assert len(best) > 0
+    # First option should be highest score
+    assert best[0]["score"] >= best[-1]["score"]
+    assert best[0]["pocket"] in POCKETS
+

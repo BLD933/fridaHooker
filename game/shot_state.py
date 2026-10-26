@@ -54,12 +54,14 @@ CUE_CLASS_OFF = 0x4E66670       # VisualCue
 # The object graph and fields, from the live game (see the module docstring).
 GM_TABLE = 0x400
 GM_SHOT = 0x4D0
+GM_ENGLISH = 0x4E0              # VisualEnglishControl (owns the cue spin dot)
 SHOT_AIM_HOLDER = 0x3B8
 SHOT_POWER_RAW = 0x3C0
 SHOT_POWER_SCALED = 0x428
 SHOT_POWER_SCALE = 0x488
 HOLDER_BACKREF = 0x00
 HOLDER_AIM = 0x28
+ENGLISH_VAL = 0x3C8             # two doubles: english_x, english_y (each in [-1, 1])
 
 PULL_EPS = 0.02                 # raw power above this means "the stick is back"
 HUD_POWER_MIN = 100.0
@@ -84,6 +86,102 @@ def _f64(blob, off):
 def _ptr(w):
     """A plausible user-space, 8-aligned pointer."""
     return 0x100000000 <= w < 0x1000000000000 and (w & 7) == 0
+
+
+# The engine's exact launch speed multiplier and curve (disassembled from
+# Table::takeShot eng+0x3a93720 / 0x7825f15720).
+#
+# THESE ARE NOT CONSTANTS.  takeShot reads the multiplier out of a live global
+# (a pointer at eng+0x4389170), and that global is rewritten whenever the cue
+# changes -- `applyCueStatsForShot:aim:spin:` sets it from the selected cue's
+# POWER and SPIN stats.  Measured on this device: a different cue moved the
+# launch multiplier from 666.0 to 828.85 and the spin multiplier from 0.379 to
+# 0.883.  A hardcoded value is only correct for the cue it was read from, so
+# the defaults below are a last-resort fallback and every caller should pass
+# the live reading from CueStats.
+CUE_POWER_MULT = 0x4389170      # eng+ -> ptr -> double (launch speed scale)
+CUE_SPIN_MULT = 0x43895B0       # eng+ -> ptr -> double (spin scale)
+CUE_AIM_STAT = 0x43895B8        # eng+ -> ptr -> double (aim assist stat)
+
+DEFAULT_K_BASE = 666.0          # fallback only: reads 828.85 on the live cue
+DEFAULT_K_SPIN = 0.3793103530489165
+
+
+def read_cue_stats(pid, base):
+    """The live cue's shot multipliers, straight from the engine's globals.
+
+    Returns {"k_base", "k_spin", "aim"} or None if any pointer is not readable.
+    Called once per sample so a cue change is picked up without a restart.
+    """
+    out = {}
+    for key, off in (("k_base", CUE_POWER_MULT),
+                     ("k_spin", CUE_SPIN_MULT),
+                     ("aim", CUE_AIM_STAT)):
+        blob = P.read_mem(pid, base + off, 8)
+        if not blob or len(blob) != 8:
+            return None
+        ptr = _u64(blob, 0)
+        if not _ptr(ptr):
+            return None
+        val = P.read_mem(pid, ptr, 8)
+        if not val or len(val) != 8:
+            return None
+        v = _f64(val, 0)
+        if not (math.isfinite(v) and 0.0 < abs(v) < 1e6):
+            return None
+        out[key] = v
+    return out
+
+
+def raw_to_launch_speed(raw, k_base=None):
+    """The game's exact launch velocity scalar: v = K * (1 - sqrt(1 - p)).
+
+    `k_base` comes from the LIVE cue (see read_cue_stats); the default is the
+    value one measured cue happened to have.
+    """
+    p = max(0.0, min(1.0, float(raw)))
+    return float(k_base or DEFAULT_K_BASE) * (1.0 - math.sqrt(max(0.0, 1.0 - p)))
+
+
+def hud_to_raw_power(power_hud):
+    """HUD/solver scale (100..1000) -> engine raw power (0..1)."""
+    p = float(power_hud)
+    return max(0.0, min(1.0, (p - HUD_POWER_MIN) / (HUD_POWER_MAX - HUD_POWER_MIN)))
+
+
+def power_to_launch_velocity(angle_deg, power, raw=None, k_base=None):
+    """Compute exact (vx, vy) for the cue ball given aim and power.
+
+    `k_base` must be the LIVE cue's multiplier (read_cue_stats); the default is
+    only what one measured cue happened to have.
+    """
+    if raw is None:
+        raw = power if 0.0 <= float(power) <= 1.0 else hud_to_raw_power(power)
+    speed = raw_to_launch_speed(raw, k_base=k_base or DEFAULT_K_BASE)
+    rad = math.radians(float(angle_deg))
+    cos_a = round(math.cos(rad) * 10000.0) / 10000.0
+    sin_a = round(math.sin(rad) * 10000.0) / 10000.0
+    return speed * cos_a, speed * sin_a
+
+
+def english_to_spin(english, v_cue, angle_deg, k_spin=DEFAULT_K_SPIN,
+                    r_ball=3.80048):
+    """The ball struct's spin vector from (english_x, english_y), as takeShot sets it.
+
+    Derived byte-for-byte from Table::takeShot (0x7825f15720): the engine
+    scales (english, spin-perpendicular) by K_spin*v/R and stores three
+    doubles at ball+0x48/0x50/0x58.  Returns (spin_x, spin_y, spin_z).
+    """
+    if not english:
+        return 0.0, 0.0, 0.0
+    ex, ey = float(english[0]), float(english[1])
+    rad = math.radians(float(angle_deg))
+    cos_a = round(math.cos(rad) * 10000.0) / 10000.0
+    sin_a = round(math.sin(rad) * 10000.0) / 10000.0
+    scalar = (float(k_spin) * float(v_cue)) / float(r_ball)
+    return (round(sin_a * ey * scalar, 3),
+            round(-cos_a * ey * scalar, 3),
+            round(ex * scalar, 3))
 
 
 def power_to_hud(raw):
@@ -166,6 +264,8 @@ class ShotStateReader:
         self.table = None
         self.shot = None
         self.holder = None
+        self.english_ctrl = None
+        self.cue_stats = None
         self.ready = False
         self.last_error = None
         self._started = False
@@ -212,6 +312,7 @@ class ShotStateReader:
             self.table = v["table"]
             self.shot = v["shot"]
             self.holder = v.get("holder")
+            self.english_ctrl = v.get("english_ctrl")
             self.ready = True
             self.last_error = None
             self._bad = 0
@@ -234,8 +335,13 @@ class ShotStateReader:
             return None
         holder_blob = P.read_mem(pid, shot + SHOT_AIM_HOLDER, 8)
         holder = _u64(holder_blob, 0) if holder_blob else 0
-        return {"gm": gm, "table": table, "shot": shot,
-                "holder": holder if _ptr(holder) else None}
+        out = {"gm": gm, "table": table, "shot": shot,
+               "holder": holder if _ptr(holder) else None}
+        eng_blob = P.read_mem(pid, gm + GM_ENGLISH, 8)
+        eng_ctrl = _u64(eng_blob, 0) if eng_blob else 0
+        if _ptr(eng_ctrl):
+            out["english_ctrl"] = eng_ctrl
+        return out
 
     def _class_of(self, obj):
         blob = P.read_mem(self.pid, obj, 8)
@@ -336,8 +442,25 @@ class ShotStateReader:
         if not (math.isfinite(aim) and abs(aim) < 1e4):
             return self._fail("aim out of range: %r" % aim)
 
+        english = (0.0, 0.0)
+        eng_ctrl = getattr(self, "english_ctrl", None)
+        if eng_ctrl:
+            eb = P.read_mem(pid, eng_ctrl + ENGLISH_VAL, 16)
+            if eb and len(eb) == 16:
+                ex, ey = struct.unpack("<2d", eb)
+                if math.isfinite(ex) and math.isfinite(ey):
+                    english = (round(max(-1.0, min(1.0, ex)), 3),
+                               round(max(-1.0, min(1.0, ey)), 3))
+
+        # The cue's own power/spin multipliers, re-read every sample: switching
+        # cue rewrites these globals, and a stale multiplier makes every launch
+        # speed and every spin wrong by whatever the two cues differ by.
+        cue = read_cue_stats(pid, self.base)
+
         with self._lock:
             self.holder = holder
+            if cue:
+                self.cue_stats = cue
             self._bad = 0
             self.last_error = None
         return {
@@ -348,6 +471,8 @@ class ShotStateReader:
             "power_hud": power_to_hud(raw),
             "power_percent": raw * 100.0,
             "pulling": raw > PULL_EPS,
+            "english": english,
+            "cue_stats": cue or getattr(self, "cue_stats", None),
             "gm": gm,
             "table": table,
             "shot": shot,

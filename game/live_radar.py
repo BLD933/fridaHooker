@@ -38,8 +38,10 @@ sys.path.insert(0, HERE)
 import predict_shot as P
 import sample_traj as ST
 import game.engine_verifier as EV
-from game.aim_solver import solve_polar_sweep, evaluate_shot, judge_shot, POWERS
-from game.shot_state import ShotStateReader
+from game.aim_solver import solve_polar_sweep, evaluate_shot, judge_shot, POWERS, POCKETS
+from game.shot_state import (
+    ShotStateReader, raw_to_launch_speed, power_to_launch_velocity, DEFAULT_K_BASE
+)
 
 EXACT_SOCKET = "/tmp/fridahooker_verify.sock"
 EXACT_LOG = "/tmp/fridahooker_verify.log"
@@ -195,8 +197,8 @@ def rack_ok(rack):
     return bool(rack) and 0 in rack and len(rack) >= 2
 
 
-def exact_shot_key(angle, power, rack):
-    """What a verdict is a verdict ABOUT: the aim, the power and the rack.
+def exact_shot_key(angle, power, rack, english=None, k_base=None):
+    """What a verdict is a verdict ABOUT: the aim, the power, the spin, the cue, the rack.
 
     Quantised, because the engine's aim jitters in the last decimals while the
     stick is merely held; the exact angle and power are still what is sent for
@@ -206,8 +208,13 @@ def exact_shot_key(angle, power, rack):
         return None
     rows = ((int(bid), float(b.get("x", 0.0)), float(b.get("y", 0.0)),
              int(b.get("state", 0))) for bid, b in rack.items())
+    ex = round(float(english[0]), 2) if english else 0.0
+    ey = round(float(english[1]), 2) if english else 0.0
+    kb = round(float(k_base or 666.0), 1)
     return (round(float(angle) % 360.0, 1) % 360.0,
             round(float(power), 0),
+            (ex, ey),
+            kb,
             EV.rack_digest(rows))
 
 
@@ -287,6 +294,219 @@ def render_ascii_radar(heatmap, current_angle=None):
         "180°                  225°                 270°                 315°                 360°\n"
         f"  ├─────────────────────┴────────────────────┼─────────────────────┴────────────────────┤\n"
         f"  {line2}"
+    )
+
+
+def render_ascii_table(rack, eval_res, trace=None, width=65, height=11):
+    """Top-down ASCII table: active balls, and the shot's path.
+
+    When the forked engine has answered, `trace` is its own recorded per-tick
+    positions ({ball id: [[t, x, y], ...]}) and the path drawn is the real one --
+    cushion bounces and all.  Without it the analytic aim/impact/pocket segments
+    stand in, which is instant but only approximate.
+    """
+    grid = [[" " for _ in range(width)] for _ in range(height)]
+    color_grid = [[None for _ in range(width)] for _ in range(height)]
+
+    for x in range(width):
+        grid[0][x] = "═"
+        grid[height - 1][x] = "═"
+    for y in range(height):
+        grid[y][0] = "║"
+        grid[y][width - 1] = "║"
+
+    grid[0][0] = "╔"; grid[0][width - 1] = "╗"
+    grid[height - 1][0] = "╚"; grid[height - 1][width - 1] = "╝"
+
+    grid[0][1:5] = list("[TL]")
+    grid[0][width // 2 - 2:width // 2 + 2] = list("[TM]")
+    grid[0][width - 5:width - 1] = list("[TR]")
+    grid[height - 1][1:5] = list("[BL]")
+    grid[height - 1][width // 2 - 2:width // 2 + 2] = list("[BM]")
+    grid[height - 1][width - 5:width - 1] = list("[BR]")
+
+    def w2g(wx, wy):
+        gx = int(round((wx + 127.0) / 254.0 * (width - 3))) + 1
+        gy = int(round((63.5 - wy) / 127.0 * (height - 3))) + 1
+        return max(1, min(width - 2, gx)), max(1, min(height - 2, gy))
+
+    def draw_line(p1, p2, ch, col):
+        x1, y1 = p1
+        x2, y2 = p2
+        dx = x2 - x1
+        dy = y2 - y1
+        steps = max(abs(dx), abs(dy))
+        if steps == 0:
+            return
+        for i in range(1, steps):
+            rx = x1 + int(round(dx * i / steps))
+            ry = y1 + int(round(dy * i / steps))
+            if 0 < rx < width - 1 and 0 < ry < height - 1 and grid[ry][rx] == " ":
+                grid[ry][rx] = ch
+                color_grid[ry][rx] = col
+
+    for bid, b in rack.items():
+        if bid == 0 or b.get("state") != 1:
+            continue
+        gx, gy = w2g(b["x"], b["y"])
+        grid[gy][gx] = str(bid % 10)
+        color_grid[gy][gx] = "\033[0;90m"
+
+    # The engine's recorded path, when there is one: it replaces the analytic
+    # rays entirely, because it IS what will happen.
+    if trace:
+        for bid, path in trace.items():
+            if not path or len(path) < 2:
+                continue
+            pts = [w2g(p[1], p[2]) for p in path]
+            col = "\033[1;37m" if bid == 0 else "\033[1;35m"
+            for i in range(len(pts) - 1):
+                draw_line(pts[i], pts[i + 1], "·", col)
+
+    cue = rack.get(0)
+    if cue and eval_res and not trace:
+        cgx, cgy = w2g(cue["x"], cue["y"])
+        hx, hy = eval_res.get("hit_point", (0.0, 0.0))
+        hgx, hgy = w2g(hx, hy)
+        draw_line((cgx, cgy), (hgx, hgy), "·", "\033[1;36m")
+
+        if eval_res.get("hit_type") == "ball":
+            # Target ball future direction
+            if eval_res.get("pocket"):
+                p_name = eval_res["pocket"]
+                px, py = POCKETS[p_name]
+                pgx, pgy = w2g(px, py)
+                p_col = "\033[1;32m" if eval_res.get("potted") else "\033[1;33m"
+                draw_line((hgx, hgy), (pgx, pgy), "·", p_col)
+            elif eval_res.get("target_dir"):
+                tdx, tdy = eval_res["target_dir"]
+                tgx_end, tgy_end = w2g(hx + tdx * 45.0, hy + tdy * 45.0)
+                draw_line((hgx, hgy), (tgx_end, tgy_end), "·", "\033[1;33m")
+
+            # Cue post-impact deflection ray (carom path)
+            c_def = eval_res.get("cue_deflect")
+            if c_def and (c_def[0] != 0.0 or c_def[1] != 0.0):
+                mag = math.hypot(c_def[0], c_def[1])
+                if mag > 1e-4:
+                    ndx, ndy = c_def[0] / mag, c_def[1] / mag
+                    dgx, dgy = w2g(hx + ndx * 35.0, hy + ndy * 35.0)
+                    draw_line((hgx, hgy), (dgx, dgy), "x", "\033[0;35m")
+
+        elif eval_res.get("hit_type") == "cushion" and eval_res.get("reflect_dir"):
+            rdx, rdy = eval_res["reflect_dir"]
+            rgx, rgy = w2g(hx + rdx * 35.0, hy + rdy * 35.0)
+            draw_line((hgx, hgy), (rgx, rgy), "·", "\033[0;34m")
+
+    # The cue and its marked target are drawn last and on top, in both modes, so
+    # a path crossing a ball never hides it.
+    if cue:
+        cgx, cgy = w2g(cue["x"], cue["y"])
+        grid[cgy][cgx] = "○"
+        color_grid[cgy][cgx] = "\033[1;37m"
+    if eval_res and eval_res.get("hit_type") == "ball":
+        tb = eval_res.get("target_ball")
+        if tb is not None and tb in rack:
+            tgx, tgy = w2g(rack[tb]["x"], rack[tb]["y"])
+            grid[tgy][tgx] = "●"
+            color_grid[tgy][tgx] = ("\033[1;32m" if eval_res.get("potted")
+                                    else "\033[1;33m")
+
+    lines = []
+    for y in range(height):
+        row = []
+        for x in range(width):
+            ch = grid[y][x]
+            col = color_grid[y][x]
+            row.append(f"{col}{ch}\033[0m" if col else ch)
+        lines.append("  " + "".join(row))
+    return "\n".join(lines)
+
+
+def format_trajectory_path(eval_res):
+    """Format the multi-segment shot path and cue deflection."""
+    if not eval_res or eval_res.get("status") == "no_cue":
+        return "No trajectory available", ""
+
+    c_pos = eval_res.get("cue_pos", (0.0, 0.0))
+    h_pos = eval_res.get("hit_point", (0.0, 0.0))
+    dist = eval_res.get("dist", 0.0)
+
+    if eval_res.get("hit_type") == "ball":
+        bid = eval_res.get("target_ball")
+        b_pos = eval_res.get("target_pos", (0.0, 0.0))
+        pock = eval_res.get("pocket")
+        if pock and eval_res.get("potted"):
+            tail = f"──> \033[1;32mPocket {pock} [DIRECT POT ★]\033[0m"
+        elif pock:
+            err = eval_res.get("err_deg", 0.0)
+            tail = f"──> Pocket {pock} (\033[1;33mErr: {err:.1f}°\033[0m)"
+        else:
+            tail = "──> [Thin Glance / No Pocket Target]"
+        stop = eval_res.get("target_stop")
+        stop_s = "" if eval_res.get("potted") or not stop else \
+            f" → stops ({stop[0]:.0f}, {stop[1]:.0f})"
+        path_line = (f"Cue ({c_pos[0]:.1f},{c_pos[1]:.1f}) ──[{dist:.1f}u]──> "
+                     f"Ball {bid} ({b_pos[0]:.1f},{b_pos[1]:.1f}) {tail}{stop_s}")
+
+        cue_def = eval_res.get("cue_deflect")
+        cue_deg = eval_res.get("cue_deflect_deg")
+        cue_stop = eval_res.get("cue_stop")
+        hzd = " \033[1;31m[SCRATCH HAZARD]\033[0m" if eval_res.get("scratch") else ""
+        cs = "" if not cue_stop else f" → rests ({cue_stop[0]:.0f}, {cue_stop[1]:.0f})"
+        if cue_def and cue_deg is not None:
+            deflect_line = f"Cue deflects @ {cue_deg:5.1f}°{cs}{hzd}"
+        else:
+            deflect_line = f"Stun / Direct inline collision{cs}{hzd}"
+        return path_line, deflect_line
+
+    if eval_res.get("hit_type") == "cushion":
+        wall = eval_res.get("wall", "WALL")
+        rdx, rdy = eval_res.get("reflect_dir", (0.0, 0.0))
+        cue_stop = eval_res.get("cue_stop")
+        cs = f" → rests ({cue_stop[0]:.0f}, {cue_stop[1]:.0f})" if cue_stop else ""
+        path_line = (f"Cue ({c_pos[0]:.1f},{c_pos[1]:.1f}) ──[{dist:.1f}u]──> "
+                     f"{wall} Rail ({h_pos[0]:.1f},{h_pos[1]:.1f}) "
+                     f"──[bounce {rdx:+.2f},{rdy:+.2f}]──>{cs}")
+        deflect_line = "Bank shot: cue reflects off the cushion"
+        return path_line, deflect_line
+
+    return "Aim open table", ""
+
+
+def format_english_art(english):
+    """Render a 3x3 ASCII cue ball spin contact diagram and English label."""
+    if not english:
+        english = (0.0, 0.0)
+    ex, ey = float(english[0]), float(english[1])
+    col = 1 if abs(ex) <= 0.25 else (2 if ex > 0.25 else 0)
+    row = 1 if abs(ey) <= 0.25 else (0 if ey > 0.25 else 2)
+
+    tags = []
+    if ey > 0.2:
+        tags.append("FOLLOW / TOPSPIN")
+    elif ey < -0.2:
+        tags.append("DRAW / BACKSPIN")
+    if ex > 0.2:
+        tags.append("RIGHT ENGLISH")
+    elif ex < -0.2:
+        tags.append("LEFT ENGLISH")
+    tag_str = " + ".join(tags) if tags else "CENTER (NO SPIN)"
+
+    dot = "\033[1;31m●\033[0m"
+    cells = [["·" for _ in range(3)] for _ in range(3)]
+    cells[row][col] = dot
+
+    return (
+        f"  ENGLISH (SPIN)  : \033[1;37m(X: {ex:+.2f}, Y: {ey:+.2f})\033[0m"
+        f"  [\033[1;33m{tag_str}\033[0m]\n"
+        f"                    ╭───────╮\n"
+        f"                    │ {cells[0][0]} {cells[0][1]} {cells[0][2]} │  "
+        "[I/K]: Top/Backspin\n"
+        f"                    │ {cells[1][0]} {cells[1][1]} {cells[1][2]} │  "
+        "[J/L]: Left/Right Spin\n"
+        f"                    │ {cells[2][0]} {cells[2][1]} {cells[2][2]} │  "
+        "[O]  : Reset Spin\n"
+        f"                    ╰───────╯"
     )
 
 
@@ -530,6 +750,7 @@ class EngineSampler(threading.Thread):
                         if now >= hud.manual_until:
                             hud.angle = engine["angle_deg"]
                             hud.power = engine["power_hud"]
+                            hud.english = engine.get("english", (0.0, 0.0))
                         if engine["pulling"]:
                             hud.pulled = engine
             except Exception as exc:        # noqa: BLE001 - keep the HUD alive
@@ -574,6 +795,8 @@ class ExactVerifier(threading.Thread):
         self._retry_at = 0.0
         self._backoff = 2.0
         self._log = None
+        self._cache = {}
+        self._last_speculative_ts = 0.0
 
     def force(self):
         """Verify the current aim on the next tick, settled or not (SPACE)."""
@@ -602,6 +825,60 @@ class ExactVerifier(threading.Thread):
             time.sleep(max(0.02, self.interval - (time.time() - t0)))
         self._stop_daemon()
 
+    def _find_tolerance_hit(self, snap):
+        """Check if snap falls inside a verified pot's tolerance cone."""
+        if not self._cache:
+            return None
+        key = snap["key"]
+        rack_digest = key[4]
+        english = key[2]
+        k_base = key[3]
+        angle = snap["angle"]
+        power = snap["power"]
+
+        for c_key, c_resp in reversed(list(self._cache.items())):
+            if c_key[4] != rack_digest or c_key[2] != english or c_key[3] != k_base:
+                continue
+            if not c_resp.get("potted"):
+                continue
+            req = c_resp.get("requested")
+            if not req:
+                continue
+            c_angle, c_pwr = req
+            if abs(power - c_pwr) > 35.0:
+                continue
+            tol_deg = float(c_resp.get("tol_deg") or 1.2)
+            safe_margin = max(0.25, min(1.2, tol_deg * 0.4))
+            d_angle = abs((angle - c_angle + 180.0) % 360.0 - 180.0)
+            if d_angle <= safe_margin:
+                hit = dict(c_resp)
+                hit["tolerance_hit"] = True
+                return hit
+        return None
+
+    def _speculative_check(self, snap):
+        """Pre-verify top pot candidates while the user is idle on aim."""
+        candidates = getattr(self.hud, "candidates", None) or []
+        if not candidates or not self.proc or self.proc.poll() is not None:
+            return
+        now = time.time()
+        self._last_speculative_ts = now
+
+        for cand in candidates[:3]:
+            c_ang = float(cand.get("angle", 0.0))
+            c_pwr = float(cand.get("min_power", 500.0))
+            cand_key = exact_shot_key(c_ang, c_pwr, snap["rack"],
+                                      english=snap.get("english"),
+                                      k_base=snap.get("k_base"))
+            if cand_key not in self._cache:
+                spec_snap = dict(snap)
+                spec_snap["angle"] = c_ang
+                spec_snap["power"] = c_pwr
+                spec_snap["raw"] = max(0.0, min(1.0, (c_pwr - 100.0) / 900.0))
+                spec_snap["key"] = cand_key
+                self._verify(spec_snap, speculative=True)
+                break
+
     def _tick(self):
         snap = self._snapshot()
         if snap is None:
@@ -616,6 +893,24 @@ class ExactVerifier(threading.Thread):
         forced = self.force_now
         if forced:
             self.force_now = False
+
+        # Instant exact cache hit
+        cached = self._cache.get(key)
+        # Tolerance cone cache hit (<1ms)
+        if cached is None:
+            cached = self._find_tolerance_hit(snap)
+
+        if cached is not None:
+            if key != self._last_verified:
+                self._last_verified = key
+                cached_resp = dict(cached)
+                cached_resp["requested"] = (snap["angle"], snap["power"])
+                self._publish(pending=False, result=cached_resp, key=key)
+
+            if not forced and now - self._last_speculative_ts >= 1.5:
+                self._speculative_check(snap)
+            return
+
         settled = now - self._stable_since >= self.settle
         if not (forced or settled):
             return
@@ -633,6 +928,7 @@ class ExactVerifier(threading.Thread):
             if not rack_ok(rack) or rack[0].get("state") != 1:
                 return None
             angle, power = hud.angle, hud.power
+            english = hud.english
             engine = dict(hud.engine_state) if hud.engine_state else None
             pid, tid, step, fetch = hud.pid, hud.tid, hud.step, hud.fetch
         if not (pid and tid and step):
@@ -646,18 +942,34 @@ class ExactVerifier(threading.Thread):
         array = P.cached_array(pid, step)
         if not array:
             return None
+        raw = engine.get("power_raw") if engine else (power - 100.0) / 900.0
+        cue = (engine or {}).get("cue_stats") or {}
+        k = exact_shot_key(angle, power, rack, english=english,
+                           k_base=cue.get("k_base"))
+        # Prune stale rack entries from cache
+        if self._cache and k:
+            cur_digest = k[4]
+            stale = [ck for ck in self._cache if ck[4] != cur_digest]
+            for ck in stale:
+                del self._cache[ck]
+
         return {"pid": pid, "tid": tid, "step": step, "fetch": fetch,
                 "array": array, "table": engine["table"], "rack": rack,
-                "angle": angle, "power": power,
-                "key": exact_shot_key(angle, power, rack)}
+                "angle": angle, "power": power, "raw": raw, "english": english,
+                "k_base": cue.get("k_base"), "k_spin": cue.get("k_spin"),
+                "key": k}
 
     # ---------------------------------------------------------------- request
 
-    def _verify(self, snap):
-        self._publish(pending=True, error=None)
+    def _verify(self, snap, speculative=False):
+        if not speculative:
+            self._publish(pending=True, error=None)
         try:
             if not self._ensure_daemon(snap):
                 raise EV.VerifyError("the verifier did not come up")
+            vx, vy = power_to_launch_velocity(snap["angle"], snap["power"],
+                                              raw=snap.get("raw"),
+                                              k_base=snap.get("k_base"))
             req = {
                 "op": "verify",
                 "pid": snap["pid"],
@@ -668,6 +980,13 @@ class ExactVerifier(threading.Thread):
                          for bid, b in snap["rack"].items()},
                 "angle": float(snap["angle"]),
                 "power": float(snap["power"]),
+                "vx": float(vx),
+                "vy": float(vy),
+                "english": list(snap.get("english") or (0.0, 0.0)),
+                "k_spin": snap.get("k_spin"),
+                # The detailed path: the child records every tick's positions,
+                # so the drawn curve is the engine's own integration.
+                "trace": True,
             }
             resp = EV.request(self.socket, req, timeout=30.0)
             if not resp.get("ok"):
@@ -676,17 +995,32 @@ class ExactVerifier(threading.Thread):
             msg = str(exc) or exc.__class__.__name__
             if isinstance(exc, OSError) or "pid changed" in msg:
                 self._stop_daemon()         # a fresh process answers a fresh pid
-            self._last_verified = None
-            self._retry_at = time.time() + self._backoff
-            self._backoff = min(30.0, self._backoff * 2.0)
-            self._publish(pending=False, error=msg)
+            if not speculative:
+                self._last_verified = None
+                self._retry_at = time.time() + self._backoff
+                self._backoff = min(30.0, self._backoff * 2.0)
+                self._publish(pending=False, error=msg)
             return
         resp = dict(resp)
         resp["requested"] = (snap["angle"], snap["power"])
-        self._last_verified = snap["key"]
-        self._retry_at = 0.0
-        self._backoff = 2.0
-        self._publish(pending=False, result=resp, key=snap["key"])
+        try:
+            eval_res = evaluate_shot(snap["rack"], snap["angle"], snap["power"],
+                                     english=snap.get("english"),
+                                     k_base=snap.get("k_base"))
+            resp["tol_deg"] = eval_res.get("tol_deg")
+            resp["err_deg"] = eval_res.get("err_deg")
+        except Exception:
+            pass
+
+        if len(self._cache) >= 128:
+            self._cache.pop(next(iter(self._cache)))
+        self._cache[snap["key"]] = resp
+
+        if not speculative:
+            self._last_verified = snap["key"]
+            self._retry_at = 0.0
+            self._backoff = 2.0
+            self._publish(pending=False, result=resp, key=snap["key"])
 
     def _ensure_daemon(self, snap):
         ids = (snap["pid"], snap["tid"], snap["step"], snap["fetch"])
@@ -802,6 +1136,8 @@ class LiveHUD:
         self.engine_error = None
         self.pulled = None              # last engine sample taken while pulled
         self.manual_until = 0.0         # keyboard test override window
+        self.english = (0.0, 0.0)       # cue-ball contact point (ex, ey), -1..1
+        self.candidates = []
 
     def sample_engine(self):
         reader = self.engine
@@ -843,6 +1179,17 @@ class LiveHUD:
             self.angle = (self.angle + d_angle) % 360.0
             self.power = max(100.0, min(1000.0, self.power + d_power))
 
+    def nudge_english(self, d_ex=0.0, d_ey=0.0, reset=False):
+        """Shift the cue-ball contact point (English spin), overriding the engine."""
+        with self.lock:
+            self.manual_until = time.time() + 3.0
+            if reset:
+                self.english = (0.0, 0.0)
+                return
+            ex, ey = self.english
+            self.english = (round(max(-1.0, min(1.0, ex + d_ex)), 2),
+                            round(max(-1.0, min(1.0, ey + d_ey)), 2))
+
     def trigger_exact_verify(self):
         """SPACE: ask for the exact verdict now, without waiting to settle."""
         if self.exact:
@@ -850,8 +1197,10 @@ class LiveHUD:
 
     def draw_hud(self, heatmap, candidates):
         with self.lock:
+            self.candidates = candidates or []
             angle = self.angle
             power = self.power
+            english = self.english
             rack = dict(self.rack) if self.rack else {}
             outcome = self.tracker.outcome
             in_shot = self.tracker.in_shot
@@ -888,9 +1237,17 @@ class LiveHUD:
                                "object... (touch/kb fallback)\033[0m\n")
             pull_tag = ""
 
-        eval_res = evaluate_shot(rack, angle, power)
         verdict = judge_shot(rack, angle, power, candidates, pulling=pulling)
         cue = rack.get(0, {})
+
+        raw_power = engine["power_raw"] if (engine and not manual) else (power - 100.0) / 900.0
+        raw_power = max(0.0, min(1.0, float(raw_power)))
+        cue_stats = (engine or {}).get("cue_stats") or {}
+        k_base = cue_stats.get("k_base")
+        launch_speed = raw_to_launch_speed(raw_power, k_base)
+        eval_res = evaluate_shot(rack, angle, power, english=english, k_base=k_base)
+        path_line, deflect_line = format_trajectory_path(eval_res)
+        english_art = format_english_art(english)
 
         # Power meter ASCII bar
         p_bars = int(power / 1000.0 * 25)
@@ -911,13 +1268,12 @@ class LiveHUD:
                            % (sug["angle"], sug["ball"], sug["pocket"])
                            if sug else "")
 
-        # Trajectory status display
+        # Trajectory status display.  The per-segment numbers live in
+        # TRAJECTORY PATH / CUE AFTER IMPACT below, so this carries the headline.
         if eval_res.get("status") == "no_cue":
             hit_line = "\033[1;31mCUE BALL OFF TABLE (scratch / ball in hand)\033[0m"
-            detail_line = "No aim prediction until the cue is back in play"
         elif eval_res.get("hit_type") == "ball":
             bid = eval_res["target_ball"]
-            cut = eval_res["cut_deg"]
             pock = eval_res.get("pocket")
             potted = eval_res.get("potted")
             scratch = eval_res.get("scratch")
@@ -935,15 +1291,17 @@ class LiveHUD:
 
             hzd = " \033[1;31m[SCRATCH HAZARD!]\033[0m" if scratch else ""
             hit_line = f"{status_color}{status_text}\033[0m{hzd}"
-            detail_line = (
-                f"Target: Ball {bid:2d} | Cut: {cut:4.1f}° | Hit Point: ({eval_res['hit_point'][0]:.1f}, {eval_res['hit_point'][1]:.1f})"
-            )
         else:
             hit_line = f"\033[0;34mCUSHION BOUNCE ({eval_res.get('wall', 'NONE')})\033[0m"
-            detail_line = f"Hit Cushion at ({eval_res.get('hit_point', (0,0))[0]:.1f}, {eval_res.get('hit_point', (0,0))[1]:.1f})"
 
         key_matches = (exact_key is not None
-                       and exact_key == exact_shot_key(angle, power, rack))
+                       and exact_key == exact_shot_key(angle, power, rack,
+                                                        english=english,
+                                                        k_base=k_base))
+        table_ascii = render_ascii_table(rack, eval_res,
+                                         trace=(exact_result.get("trace")
+                                                if key_matches and exact_result
+                                                else None))
         gt_line = exact_hud_value(
             exact_result, exact_pending, exact_error, exact_msg, key_matches,
             time.time() - exact_ts if exact_ts else 0.0)
@@ -989,6 +1347,9 @@ class LiveHUD:
             f" ─────────────────────────────────────────────────────────────────────────────\n"
             f"  STICK DIRECTION : \033[1;32m{angle:5.1f}°\033[0m  [{source_tag}]\n"
             f"  PULL-BACK POWER : \033[1;33m{p_bar_str}\033[0m\n"
+            f"  LAUNCH VELOCITY : \033[1;36m{launch_speed:5.1f} u/s\033[0m  "
+            f"(exact: v = 666*(1-√(1-p)), raw {raw_power*100.0:4.1f}%)\n"
+            f"{english_art}\n"
             f"{engine_line}"
             f" ─────────────────────────────────────────────────────────────────────────────\n"
             f"  VERDICT         : {verdict_line}\n"
@@ -996,8 +1357,12 @@ class LiveHUD:
             f"{suggestion_line}"
             f" ─────────────────────────────────────────────────────────────────────────────\n"
             f"  PREDICTED IMPACT: {hit_line}\n"
-            f"  TRAJECTORY DATA : {detail_line}\n"
+            f"  TRAJECTORY PATH : {path_line}\n"
+            f"  CUE AFTER IMPACT: {deflect_line}\n"
             f"  EXACT ENGINE    : {gt_line}\n"
+            f" ─────────────────────────────────────────────────────────────────────────────\n"
+            f"  [TABLE MAP] (○ Cue  ● Target  · Path  x Cue Deflect  stops marked ●/○ at rest):\n"
+            f"{table_ascii}\n"
             f" ─────────────────────────────────────────────────────────────────────────────\n"
             f"  LAST SHOT       : {shot_line}\n"
             f"  SHOT DETAIL     : {shot_detail}\n"
@@ -1005,16 +1370,22 @@ class LiveHUD:
             f"  [360° POLAR RADAR BAND] (▲ = Your Aim Direction):\n"
             f"{render_ascii_radar(heatmap, angle)}\n"
             f" ─────────────────────────────────────────────────────────────────────────────\n"
-            f"  KEY CONTROLS: [←/→] Aim Angle  [↑/↓] Power  [SPACE] Exact Verify Now  [Q] Exit\n"
+            f"  KEYS: [←/→] Angle  [↑/↓] Power  [W/S] Power x10  [I/K] Top/Draw  "
+            f"[J/L] Left/Right Spin\n"
+            f"        [O] Reset spin  [SPACE] Verify now  [Q] Exit\n"
         )
         sys.stdout.flush()
 
 
-def run_interactive_dashboard():
+def run_interactive_dashboard(web_port=None):
     hud = LiveHUD()
     if not hud.rack:
         print("Error: Could not read table rack from game. Is Eight Ball Pool running on a table?")
         sys.exit(1)
+
+    if web_port:
+        from game.web_radar import WebRadarServer
+        WebRadarServer(hud, port=web_port).start_background()
 
     watcher = RackWatcher(hud)
     watcher.start()
@@ -1074,6 +1445,16 @@ def run_interactive_dashboard():
                     hud.nudge(d_power=50.0)
                 elif ch in ("s", "S"):
                     hud.nudge(d_power=-50.0)
+                elif ch in ("i", "I"):
+                    hud.nudge_english(d_ey=0.25)
+                elif ch in ("k", "K"):
+                    hud.nudge_english(d_ey=-0.25)
+                elif ch in ("j", "J"):
+                    hud.nudge_english(d_ex=-0.25)
+                elif ch in ("l", "L"):
+                    hud.nudge_english(d_ex=0.25)
+                elif ch in ("o", "O"):
+                    hud.nudge_english(reset=True)
 
     finally:
         watcher.stop()
@@ -1094,6 +1475,8 @@ def main():
     ap.add_argument("--sweep", action="store_true", help="output single 360-degree sweep radar")
     ap.add_argument("--angle", type=float, default=None, help="evaluate specific stick angle")
     ap.add_argument("--power", type=float, default=600.0, help="cue power")
+    ap.add_argument("--web", nargs="?", const=8080, type=int, default=None,
+                    help="also serve the web canvas dashboard on this port")
     args = ap.parse_args()
 
     if args.sweep:
@@ -1119,7 +1502,7 @@ def main():
         print(f"Potted: {res.get('potted')} | Cut: {res.get('cut_deg')}° | Scratch: {res.get('scratch')}")
         return
 
-    run_interactive_dashboard()
+    run_interactive_dashboard(web_port=args.web)
 
 
 if __name__ == "__main__":

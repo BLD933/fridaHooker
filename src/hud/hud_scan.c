@@ -1,0 +1,816 @@
+/* hud_scan.c -- find the game objects and publish an immutable snapshot.
+ *
+ * Runs on its own thread. Every read goes through process_vm_readv so a stale
+ * pointer is an EFAULT, not a SIGSEGV in the render thread.
+ */
+#define _GNU_SOURCE
+#include "hud.h"
+
+#include <pthread.h>
+#include <string.h>
+#include <sys/uio.h>
+#include <time.h>
+#include <unistd.h>
+
+static HudCfg    g_cfg;
+static int       g_started;
+static volatile int g_stop;
+
+static HudSnap   g_snap;
+static volatile uint32_t g_seq;
+
+static uintptr_t g_base;
+static uintptr_t g_gm, g_table, g_shot, g_holder, g_english;
+static int       g_last_group = -1;
+static uintptr_t g_array;
+static int       g_have_gm, g_have_array;
+
+/* Several 16-slot arrays of ball pointers can exist: the engine keeps the live
+ * one, and renderer/serialiser copies come and go. A copy validates once and is
+ * gone a frame later, so a candidate is remembered and re-tested instead of
+ * being thrown away -- otherwise the sweep keeps finding a fresh copy, failing
+ * to read it back, and never settles on the real array. */
+#define MAX_CAND 8
+static uintptr_t g_cand[MAX_CAND];
+static int       g_ncand;
+static uintptr_t g_lo, g_hi;   /* address window of the process */
+
+static unsigned char g_scratch[1 << 20];
+
+static double now_s(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static ssize_t read_some(uintptr_t addr, void *dst, size_t len)
+{
+    struct iovec local = { dst, len };
+    struct iovec remote = { (void *)addr, len };
+    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+}
+
+static void publish(const HudSnap *s)
+{
+    uint32_t seq = g_seq;
+    __atomic_store_n(&g_seq, seq + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    memcpy(&g_snap, s, sizeof(*s));
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&g_seq, seq + 2, __ATOMIC_RELAXED);
+}
+
+int hud_snapshot_read(HudSnap *out)
+{
+    for (int i = 0; i < 4; i++) {
+        uint32_t s1 = __atomic_load_n(&g_seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1) continue;
+        memcpy(out, &g_snap, sizeof(*out));
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g_seq, __ATOMIC_RELAXED) == s1)
+            return out->have_gm ? 0 : -1;
+    }
+    return -1;
+}
+
+static void update_window(void)
+{
+    HudMapPub m;
+    g_lo = ~(uintptr_t)0;
+    g_hi = 0;
+    for (int i = 0; hud_maps_iter(i, &m) == 0; i++) {
+        if (m.start < g_lo) g_lo = m.start;
+        if (m.end > g_hi) g_hi = m.end;
+    }
+}
+
+static int heap_ptr(uintptr_t v)
+{
+    return v >= g_lo && v < g_hi && (v & 7) == 0;
+}
+
+static int derives_from(uintptr_t cls, uintptr_t want)
+{
+    for (int i = 0; i < 8 && cls; i++) {
+        uint64_t parent = 0;
+        if (cls == want) return 1;
+        if (hud_read(cls + 8, &parent, 8) != 0) return 0;
+        cls = (uintptr_t)parent;
+    }
+    return 0;
+}
+
+int hud_is_table(uintptr_t addr)
+{
+    uint64_t cls = 0;
+
+    if (!addr || !g_base) return 0;
+    if (hud_read(addr, &cls, 8) != 0) return 0;
+    return derives_from((uintptr_t)cls, g_base + HUD_TABLE_CLASS_OFF);
+}
+
+/* ---- the clone source ----------------------------------------------------- */
+
+/* Copy the 16 live ball structs, whole, into the caller's block.
+ *
+ * The engine's step() needs the real 384 bytes -- not a struct rebuilt from the
+ * fields the overlay parses -- because a pot re-parents ball+0x18 and edits the
+ * scene graph. Every check below rejects a block that would fault the child or
+ * silently simulate the wrong rack. */
+int hud_live_structs(unsigned char *dst, uint64_t ids[16], int *n_out)
+{
+    uint64_t ptrs[16];
+    int seen[16];
+
+    if (!dst) return -1;
+    if (!g_have_array || !g_array) return -1;
+    if (hud_read(g_array, ptrs, sizeof(ptrs)) != 0) {
+        /* The array died under us -- the match ended.  Force a re-scan so the
+         * next match is picked up automatically instead of failing forever. */
+        g_have_array = 0;
+        hud_log("live: array unreadable, re-scanning");
+        return -2;
+    }
+
+    memset(seen, 0, sizeof(seen));
+    for (int i = 0; i < 16; i++) {
+        unsigned char *b = dst + (size_t)i * HUD_BALL_SIZE;
+        double hw = 0.0;
+        uint64_t inst = 0;
+        int32_t id = -1;
+
+        if (!ptrs[i]) { g_have_array = 0; return -3; }   /* step() would deref NULL */
+        if (hud_read((uintptr_t)ptrs[i], b, HUD_BALL_SIZE) != 0) {
+            g_have_array = 0;
+            hud_log("live: ball slot %d unreadable, re-scanning", i);
+            return -4;
+        }
+        memcpy(&hw, b + HUD_BALL_HALFWIDTH, 8);
+        /* Wide sanity band: rejects stale/garbage arrays while tolerating
+         * other table sizes (the exact 136.0 only holds on one table). */
+        if (!(hw > 50.0 && hw < 500.0)) { g_have_array = 0; return -5; }
+        memcpy(&inst, b + HUD_BALL_INSTANCE, 8);
+        if (!inst) { g_have_array = 0; return -6; }      /* freed: the child faults */
+        memcpy(&id, b + HUD_BALL_ID, 4);
+        if (id < 0 || id > 15 || seen[id]) { g_have_array = 0; return -7; }
+        seen[id] = 1;
+        if (ids) ids[i] = (uint64_t)id;
+    }
+    if (n_out) *n_out = 16;
+    return 0;
+}
+
+/* A digest both sides can compute: the overlay from a HudSnap, the simulator
+ * from the bytes it is about to hand the child. Quantised so float noise from a
+ * re-read does not look like a new rack. */
+uint64_t hud_digest_balls(const int32_t *id, const int32_t *st,
+                          const double *x, const double *y, int n)
+{
+    uint64_t h = 1469598103934665603ull;      /* FNV-1a 64 */
+
+    for (int i = 0; i < n; i++) {
+        long long qx = (long long)(x[i] * 100.0 + (x[i] < 0 ? -0.5 : 0.5));
+        long long qy = (long long)(y[i] * 100.0 + (y[i] < 0 ? -0.5 : 0.5));
+        uint32_t row[4];
+        row[0] = (uint32_t)id[i];
+        row[1] = (uint32_t)st[i];
+        row[2] = (uint32_t)qx;
+        row[3] = (uint32_t)qy;
+        for (int k = 0; k < 4; k++) {
+            h ^= (uint64_t)row[k];
+            h *= 1099511628211ull;
+        }
+    }
+    return h;
+}
+
+/* ---- gm ------------------------------------------------------------------ */
+
+static int validate_gm(uintptr_t gm, uintptr_t base)
+{
+    uint64_t cls = 0, table = 0, shot = 0, tcls = 0, scls = 0;
+    if (!hud_addr_ok(gm, 0x500, 0)) return 0;
+    if (hud_read(gm, &cls, 8) != 0) return 0;
+    if (!derives_from((uintptr_t)cls, base + HUD_GM_CLASS_OFF)) return 0;
+    if (hud_read(gm + HUD_GM_TABLE, &table, 8) != 0 || !table) return 0;
+    if (hud_read((uintptr_t)table, &tcls, 8) != 0) return 0;
+    if (!derives_from((uintptr_t)tcls, base + HUD_TABLE_CLASS_OFF)) return 0;
+    if (hud_read(gm + HUD_GM_SHOT, &shot, 8) != 0 || !shot) return 0;
+    if (hud_read((uintptr_t)shot, &scls, 8) != 0) return 0;
+    if (!derives_from((uintptr_t)scls, base + HUD_CUE_CLASS_OFF)) return 0;
+    return 1;
+}
+
+static uintptr_t scan_gm(uintptr_t base)
+{
+    uintptr_t want = base + HUD_GM_CLASS_OFF;
+    HudMapPub m;
+    double t0 = now_s();
+
+    for (int i = 0; hud_maps_iter(i, &m) == 0; i++) {
+        if (!(m.prot & 2)) continue;
+        if (m.path && m.path[0] == '/') continue;      /* anon malloc arenas only */
+        if (m.end - m.start < 0x1000) continue;
+        for (uintptr_t a = m.start; a + 8 <= m.end; a += sizeof(g_scratch)) {
+            size_t n = (size_t)(m.end - a);
+            ssize_t got;
+            if (n > sizeof(g_scratch)) n = sizeof(g_scratch);
+            got = read_some(a, g_scratch, n);
+            if (got <= 0) continue;
+            for (size_t o = 0; o + 8 <= (size_t)got; o += 8) {
+                uintptr_t v;
+                memcpy(&v, g_scratch + o, 8);
+                if (v != want) continue;
+                if (validate_gm(a + o, base)) {
+                    hud_log("scan: gm=%p in %.2fs", (void *)(a + o), now_s() - t0);
+                    return a + o;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* ---- balls --------------------------------------------------------------- */
+
+static int ball_ok(uintptr_t p, HBall *out)
+{
+    unsigned char buf[0xB0];
+    double x, y, vx, vy;
+    int32_t state, id;
+    if (!heap_ptr(p)) return 0;
+    if (hud_read(p, buf, sizeof(buf)) != 0) return 0;
+    memcpy(&x, buf + HUD_BALL_POS, 8);
+    memcpy(&y, buf + HUD_BALL_POS + 8, 8);
+    memcpy(&vx, buf + HUD_BALL_VEL, 8);
+    memcpy(&vy, buf + HUD_BALL_VEL + 8, 8);
+    memcpy(&state, buf + HUD_BALL_STATE, 4);
+    memcpy(&id, buf + HUD_BALL_ID, 4);
+    if (!(x > -400.0 && x < 400.0)) return 0;
+    if (!(y > -400.0 && y < 400.0)) return 0;
+    if (state != 1 && state != 2 && state != 4) return 0;
+    if (id < 0 || id > 15) return 0;
+    if (out) {
+        out->x = x; out->y = y;
+        out->vx = vx; out->vy = vy;
+        out->state = state; out->id = id;
+    }
+    return 1;
+}
+
+static int read_balls(uintptr_t arr, HudSnap *s)
+{
+    uint64_t ptrs[16];
+    int n = 0;
+    if (!heap_ptr(arr)) return -1;
+    if (hud_read(arr, ptrs, sizeof(ptrs)) != 0) return -1;
+    for (int i = 0; i < 16; i++) {
+        /* -1, not i: an empty slot must never look like ball 0. The rack array
+         * is not indexed by ball id -- slot 0 is often NULL while the cue ball
+         * sits in slot 1 -- and a zeroed slot with id 0 made find_ball(0)
+         * return the dead entry, so the solver thought the cue was missing. */
+        s->b[i].id = -1;
+        s->b[i].state = 4;
+        s->b[i].x = s->b[i].y = 0.0;
+        if (!ptrs[i]) continue;
+        if (ball_ok((uintptr_t)ptrs[i], &s->b[i])) n++;
+    }
+    s->n = n;
+    return n >= 1 ? 0 : -1;
+}
+
+/* A candidate array: 16 slots, each NULL or a plausible ball pointer. */
+static int array_ok(uintptr_t arr, int *count_out)
+{
+    uint64_t ptrs[16];
+    int n = 0, seen[16];
+    if (!heap_ptr(arr)) return 0;
+    if (hud_read(arr, ptrs, sizeof(ptrs)) != 0) return 0;
+    memset(seen, 0, sizeof(seen));
+    for (int i = 0; i < 16; i++) {
+        HBall b;
+        if (!ptrs[i]) continue;
+        if (!ball_ok((uintptr_t)ptrs[i], &b)) return 0;
+        if (b.id < 0 || b.id > 15 || seen[b.id]) return 0;
+        seen[b.id] = 1;
+        n++;
+    }
+    if (n < 3) return 0;   /* potted balls are NULL slots */
+    *count_out = n;
+    return 1;
+}
+
+/* Stops at the deadline (checked once per MB) and reports the resume address
+ * in *cursor, so a multi-GB sweep can be spread over many loop iterations and
+ * the discovery thread keeps publishing and logging while it runs. */
+static uintptr_t scan_array_range(uintptr_t lo, uintptr_t hi, const char *tag,
+                                  double deadline, uintptr_t *cursor)
+{
+    double t0 = now_s();
+    uintptr_t a;
+    unsigned it = 0;
+    *cursor = lo;
+    for (a = lo; a + 128 <= hi; a += sizeof(g_scratch)) {
+        size_t n = (size_t)(hi - a);
+        ssize_t got;
+        /* Check by iteration count, not by address: lo is not page-aligned, so
+         * an address test would never fire and this would scan the whole heap
+         * in one call, stalling the discovery thread. */
+        if ((++it & 15u) == 0 && now_s() > deadline) break;
+        if (n > sizeof(g_scratch)) n = sizeof(g_scratch);
+        got = read_some(a, g_scratch, n);
+        if (got < 128) continue;
+        for (size_t o = 0; o + 128 <= (size_t)got; o += 8) {
+            int nz = 0, ok = 1;
+            for (int k = 0; k < 16; k++) {
+                uintptr_t v;
+                memcpy(&v, g_scratch + o + k * 8, 8);
+                if (!v) continue;
+                if (!heap_ptr(v)) { ok = 0; break; }
+                nz++;
+            }
+            if (!ok || nz < 6) continue;
+            {
+                int cnt = 0;
+                uintptr_t cand = a + o;
+                if (array_ok(cand, &cnt)) {
+                    hud_log("scan: array=%p (%d balls, %s, %.2fs)",
+                            (void *)cand, cnt, tag, now_s() - t0);
+                    *cursor = hi;
+                    return cand;
+                }
+            }
+        }
+    }
+    *cursor = a;
+    return 0;
+}
+
+/* ---- whose balls are whose ------------------------------------------------ */
+
+/* Eight-ball is not "pot anything": a legal shot hits your own group first and
+ * the 8 goes last. The engine does not publish the assignment anywhere we can
+ * reach (no per-ball owner field, no player record with a group), so it is
+ * inferred from the table the same way game/clear_table.py does it: the group
+ * with fewer balls left is the one being cleared. An open or undecidable table
+ * (7-7 after the break, or an exact tie) keeps every ball eligible, because
+ * either group is legal then. --group overrides the guess. */
+static int group_of_id(int id)
+{
+    if (id >= 1 && id <= 7) return 1;
+    if (id >= 9 && id <= 15) return 2;
+    return 0;
+}
+
+static int g_sticky_group;   /* last strict inference, kept through ties */
+
+static int pick_group(const HudSnap *s)
+{
+    int solids = 0, stripes = 0;
+
+    if (g_cfg.group == 1 || g_cfg.group == 2) return (int)g_cfg.group;
+    if (g_cfg.group == 3) return 0;
+    for (int i = 0; i < 16; i++) {
+        if (s->b[i].state != 1) continue;
+        if (group_of_id(s->b[i].id) == 1) solids++;
+        else if (group_of_id(s->b[i].id) == 2) stripes++;
+    }
+    /* A strict difference is the only trustworthy reading: the side with fewer
+     * balls on the table is the one being cleared. Equal counts (7-7 after the
+     * break, or 6-6) and a cleared group are ambiguous, so the previous answer
+     * is kept instead of flipping the overlay from frame to frame. */
+    if (solids == 7 && stripes == 7) return 0;       /* open table: anything */
+    if (solids > 0 && stripes > 0 && solids != stripes) {
+        g_sticky_group = solids < stripes ? 1 : 2;
+        return g_sticky_group;
+    }
+    /* Balls have been potted, so the group is assigned, but the counts cannot
+     * tell us which side is ours. -1 makes the solver draw nothing. */
+    return -1;
+}
+
+/* Re-read the 16 ball objects on the render thread. The snapshot only refreshes
+ * at the discovery loop's rate, which is far too coarse for a 60 Hz overlay:
+ * rings lag behind the balls and step. Sixteen small reads per frame are
+ * nothing, and every double is 8-byte aligned so a concurrent physics update
+ * cannot tear one. */
+void hud_refresh_balls(HudSnap *s)
+{
+    uintptr_t arr;
+
+    if (!__atomic_load_n(&g_have_array, __ATOMIC_ACQUIRE)) return;
+    arr = __atomic_load_n(&g_array, __ATOMIC_ACQUIRE);
+    if (!arr) return;
+    read_balls(arr, s);
+}
+
+/* ---- value hunt ---------------------------------------------------------- */
+
+static volatile int g_hunt_on;
+static double g_hunt_lo, g_hunt_hi;
+static int    g_hunt_mode, g_hunt_max;
+static int    g_hunt_map, g_hunt_hits;
+static uintptr_t g_hunt_at;
+
+void hud_hunt(HudHunt *req)
+{
+    if (!req || req->magic != HUD_HUNT_MAGIC) return;
+    g_hunt_lo = req->lo;
+    g_hunt_hi = req->hi;
+    g_hunt_mode = (int)req->mode;
+    g_hunt_max = (int)(req->max_hits ? req->max_hits : 64);
+    if (g_hunt_max > 2048) g_hunt_max = 2048;
+    g_hunt_map = 0;
+    g_hunt_at = 0;
+    g_hunt_hits = 0;
+    __atomic_store_n(&g_hunt_on, 1, __ATOMIC_RELEASE);
+    hud_log("hunt: start mode=%d range=[%.9f,%.9f] max=%d", g_hunt_mode,
+            g_hunt_lo, g_hunt_hi, g_hunt_max);
+}
+
+/* One time slice of the hunt. Returns 1 while a hunt is in progress. */
+static int hunt_poll(double deadline)
+{
+    HudMapPub m;
+
+    if (!__atomic_load_n(&g_hunt_on, __ATOMIC_ACQUIRE)) return 0;
+    while (hud_maps_iter(g_hunt_map, &m) == 0) {
+        uintptr_t a;
+        if (!(m.prot & 2) || (m.path && m.path[0] == '/') ||
+            (m.end - m.start) < 0x1000) {
+            g_hunt_map++;
+            g_hunt_at = 0;
+            continue;
+        }
+        for (a = g_hunt_at > m.start ? g_hunt_at : m.start; a + 8 <= m.end;
+             a += sizeof(g_scratch)) {
+            size_t n = (size_t)(m.end - a);
+            ssize_t got;
+            if (n > sizeof(g_scratch)) n = sizeof(g_scratch);
+            got = read_some(a, g_scratch, n);
+            if (got >= 8) {
+                for (ssize_t o = 0; o + 8 <= got; o += 8) {
+                    int hit = 0;
+                    double v = 0.0;
+                    if (g_hunt_mode == 1) {
+                        float f;
+                        memcpy(&f, g_scratch + o, 4);
+                        v = (double)f;
+                        hit = (v >= g_hunt_lo && v <= g_hunt_hi);
+                    } else if (g_hunt_mode == 2) {
+                        int32_t i32;
+                        memcpy(&i32, g_scratch + o, 4);
+                        v = (double)i32;
+                        hit = (v >= g_hunt_lo && v <= g_hunt_hi);
+                    } else {
+                        memcpy(&v, g_scratch + o, 8);
+                        hit = (v >= g_hunt_lo && v <= g_hunt_hi);
+                    }
+                    if (!hit) continue;
+                    if (g_hunt_hits < g_hunt_max)
+                        hud_log("hunt: %p = %.9f", (void *)(a + (uintptr_t)o), v);
+                    g_hunt_hits++;
+                }
+            }
+            if (now_s() > deadline) {
+                g_hunt_at = a + (got > 0 ? (uintptr_t)got : sizeof(g_scratch));
+                return 1;
+            }
+        }
+        g_hunt_map++;
+        g_hunt_at = 0;
+    }
+    hud_log("hunt: done hits=%d", g_hunt_hits);
+    __atomic_store_n(&g_hunt_on, 0, __ATOMIC_RELEASE);
+    return 1;
+}
+
+/* Resumable full-heap sweep. Budget is ~0.4 s per call so the discovery loop
+ * keeps publishing the snapshot and writing status lines. */
+static int       g_sweep_map = -1;   /* -1 = sweep not started */
+static uintptr_t g_sweep_at;
+static uintptr_t g_sweep_bytes;
+
+/* Where the rack array lived last time. Every match allocates it from the same
+ * arena, so the containing mapping is the first place worth looking and the
+ * whole heap only has to be swept when that misses. */
+static uintptr_t g_arena_lo, g_arena_hi;
+
+static void note_arena(uintptr_t arr)
+{
+    HudMapPub m;
+    for (int i = 0; hud_maps_iter(i, &m) == 0; i++) {
+        if (arr >= m.start && arr < m.end) {
+            g_arena_lo = m.start;
+            g_arena_hi = m.end;
+            return;
+        }
+    }
+}
+
+/* Walk the maps from the TOP down. The heap grows upwards, so the objects a new
+ * match allocates -- the rack -- sit in the newest mappings. Going down finds it
+ * after a few MB instead of after a gigabyte, which also keeps the sweep from
+ * paging the whole heap in (that pressure is what got the process killed). */
+static uintptr_t find_array(void)
+{
+    HudMapPub m;
+    uintptr_t arr, cur;
+    double deadline = now_s() + 0.4;
+    static int announced, table_done;
+
+    if (!announced) {
+        announced = 1;
+        hud_log("scan: heap sweep start (%d maps)", hud_maps_count());
+    }
+
+    if (!table_done) {
+        table_done = 1;
+        if (g_arena_lo && g_arena_hi > g_arena_lo) {
+            arr = scan_array_range(g_arena_lo, g_arena_hi, "arena", deadline, &cur);
+            if (arr) return arr;
+        }
+        if (g_table) {
+            uintptr_t lo = g_table > (32u << 20) ? g_table - (32u << 20) : g_lo;
+            uintptr_t hi = g_table + (32u << 20);
+            arr = scan_array_range(lo, hi, "near table", deadline, &cur);
+            if (arr) return arr;
+        }
+    }
+
+    if (g_sweep_map < 0) g_sweep_map = hud_maps_count() - 1;
+    while (g_sweep_map >= 0) {
+        uintptr_t lo;
+        if (hud_maps_iter(g_sweep_map, &m) != 0 ||
+            !(m.prot & 2) || (m.path && m.path[0] == '/') ||
+            (m.end - m.start) < 0x1000) {
+            g_sweep_map--;
+            g_sweep_at = 0;
+            continue;
+        }
+        lo = g_sweep_at > m.start ? g_sweep_at : m.start;
+        arr = scan_array_range(lo, m.end, "heap", deadline, &cur);
+        if (arr) {
+            g_sweep_map = -1;
+            g_sweep_at = 0;
+            return arr;
+        }
+        if (cur < m.end) {
+            g_sweep_at = cur;
+            g_sweep_bytes += cur - lo;
+            if (g_sweep_bytes > (256u << 20)) {
+                hud_log("scan: array sweep %luMB...", (unsigned long)(g_sweep_bytes >> 20));
+                g_sweep_bytes = 0;
+            }
+            return 0;
+        }
+        g_sweep_map--;
+        g_sweep_at = 0;
+        if (now_s() > deadline) return 0;
+    }
+    hud_log("scan: array sweep done, no rack found");
+    g_sweep_map = -1;
+    g_sweep_at = 0;
+    return 0;
+}
+
+/* ---- aim ----------------------------------------------------------------- */
+
+/* The cue's multipliers live behind a pointer in the engine's globals, and
+ * applyCueStatsForShot:aim:spin: rewrites them when the cue changes (measured:
+ * 666 -> 828.85), so this is re-read every iteration rather than cached. */
+static double read_mult(uintptr_t at, double fallback)
+{
+    uint64_t p = 0;
+    double v = 0.0;
+
+    if (!at) return fallback;
+    if (hud_read(at, &p, 8) != 0 || !p) return fallback;
+    if (hud_read((uintptr_t)p, &v, 8) != 0) return fallback;
+    if (!(v > 0.0 && v < 1e6)) return fallback;      /* also rejects NaN */
+    return v;
+}
+
+static int read_aim(HudSnap *s)
+{
+    uint64_t table = 0, shot = 0, english = 0, holder = 0, backref = 0;
+    double power = 0.0, aim = 0.0, ex = 0.0, ey = 0.0;
+    double k = 0.0, ks = 0.0;
+
+    if (!g_have_gm) return -1;
+    if (hud_read(g_gm + HUD_GM_TABLE, &table, 8) != 0) return -1;
+    if (hud_read(g_gm + HUD_GM_SHOT, &shot, 8) != 0) return -1;
+    if (hud_read(g_gm + HUD_GM_ENGLISH, &english, 8) != 0) english = 0;
+    if (!shot) return -1;
+    if (hud_read(shot + HUD_SHOT_HOLDER, &holder, 8) != 0) return -1;
+    if (hud_read(shot + HUD_SHOT_POWER_RAW, &power, 8) != 0) return -1;
+    if (holder && hud_read(holder + HUD_HOLDER_AIM, &aim, 8) != 0) aim = 0.0;
+    /* The holder names the Table it belongs to; a holder that does not point
+     * back at this Table is a different (stale) shot object. */
+    if (holder) (void)hud_read(holder + HUD_HOLDER_BACKREF, &backref, 8);
+    if (english) {
+        double ev[2];
+        if (hud_read(english + HUD_ENGLISH_VAL, ev, 16) == 0) { ex = ev[0]; ey = ev[1]; }
+    }
+    k = read_mult(g_base + HUD_K_BASE_OFF, 0.0);
+    ks = read_mult(g_base + HUD_K_SPIN_OFF, 0.0);
+
+    g_table = (uintptr_t)table;
+    g_shot = (uintptr_t)shot;
+    g_holder = (uintptr_t)holder;
+    g_english = (uintptr_t)english;
+
+    if (!(power >= 0.0 && power <= 1.5)) power = 0.0;
+    /* A 0-rad aim is legal (straight along +x), so the test is a range test on
+     * a holder that belongs to this table -- not "aim != 0". */
+    s->have_aim = (holder && backref == table && aim > -7.0 && aim < 7.0) ? 1 : 0;
+    if (!s->have_aim) aim = 0.0;
+    s->aim_rad = aim;
+    s->power_raw = power;
+    s->ex = ex;
+    s->ey = ey;
+    s->k_base = (k > 100.0 && k < 5000.0) ? k : 666.0;
+    s->k_spin = (ks > 0.0 && ks < 100.0) ? ks : 0.3793103530489165;
+    s->table = table;
+    return 0;
+}
+
+/* ---- thread -------------------------------------------------------------- */
+
+static void *discovery(void *arg)
+{
+    double t_verify = 0.0, t_kill = 0.0, t_stat = 0.0;
+    (void)arg;
+
+    hud_maps_refresh();
+    update_window();
+    g_base = hud_engine_base();
+    hud_log("scan: base=%p", (void *)g_base);
+    if (!g_base) g_base = (uintptr_t)g_cfg.engine_base;
+
+    if (g_cfg.gm && validate_gm((uintptr_t)g_cfg.gm, g_base)) {
+        g_gm = (uintptr_t)g_cfg.gm;
+        g_have_gm = 1;
+        hud_log("scan: gm=%p (from host)", (void *)g_gm);
+    }
+    if (g_cfg.array && array_ok((uintptr_t)g_cfg.array, &(int){0})) {
+        g_array = (uintptr_t)g_cfg.array;
+        g_have_array = 1;
+        hud_log("scan: array=%p (from host)", (void *)g_array);
+    }
+
+    t_verify = now_s();
+    while (!g_stop) {
+        HudSnap s;
+        memset(&s, 0, sizeof(s));
+
+        /* A hunt owns the thread while it runs: it is a debug aid and the game
+         * state it is looking for must not be disturbed by our own scanning. */
+        if (hunt_poll(now_s() + 0.4)) {
+            usleep(20 * 1000);
+            continue;
+        }
+
+        /* Retry at most every 5 s: a miss walks the whole heap. */
+        if (hud_hook_tier() == 0 && now_s() - t_verify > 5.0) {
+            hud_hook_install();
+            t_verify = now_s();
+        }
+
+        if (!g_have_gm && g_base) {
+            g_gm = scan_gm(g_base);
+            if (g_gm) {
+                g_have_gm = 1;
+                g_cfg.gm = g_gm;
+            }
+        }
+        if (g_have_gm) {
+            if (read_aim(&s) != 0) {
+                g_have_gm = 0;
+                g_gm = 0;
+            } else {
+                s.gm = g_gm;
+                s.have_gm = 1;
+            }
+        }
+        if (g_have_gm) {
+            if (!g_have_array) {
+                int i;
+                for (i = 0; i < g_ncand; i++) {
+                    if (read_balls(g_cand[i], &s) == 0) {
+                        g_array = g_cand[i];
+                        g_have_array = 1;
+                        hud_log("scan: array=%p (candidate %d live)", (void *)g_array, i);
+                        break;
+                    }
+                }
+                if (!g_have_array) {
+                    uintptr_t a = find_array();
+                    if (a) {
+                        int seen = 0;
+                        for (i = 0; i < g_ncand; i++) if (g_cand[i] == a) seen = 1;
+                        if (!seen) {
+                            if (g_ncand < MAX_CAND) g_cand[g_ncand++] = a;
+                            else g_cand[MAX_CAND - 1] = a;
+                        }
+                        if (read_balls(a, &s) == 0) {
+                            g_array = a;
+                            g_have_array = 1;
+                            note_arena(a);
+                        } else {
+                            hud_log("scan: array=%p vanished before use (cand=%d)",
+                                    (void *)a, g_ncand);
+                        }
+                    }
+                }
+                if (g_have_array) g_cfg.array = g_array;
+            }
+            if (g_have_array) {
+                if (read_balls(g_array, &s) != 0) {
+                    hud_log("scan: array=%p stale, retrying candidates", (void *)g_array);
+                    g_have_array = 0;
+                    g_array = 0;
+                }
+            }
+            s.array = g_array;
+            s.have_array = g_have_array;
+            s.my_group = g_have_array ? pick_group(&s) : 0;
+            if (g_have_array && s.my_group != g_last_group) {
+                int solids = 0, stripes = 0;
+                for (int i = 0; i < 16; i++) {
+                    if (s.b[i].state != 1) continue;
+                    if (group_of_id(s.b[i].id) == 1) solids++;
+                    else if (group_of_id(s.b[i].id) == 2) stripes++;
+                }
+                g_last_group = s.my_group;
+                hud_log("group: %s (solids %d stripes %d, cfg %u)",
+                        s.my_group == 1 ? "solids" :
+                        s.my_group == 2 ? "stripes" :
+                        s.my_group == 0 ? "all/open" : "unknown -> no ghost line",
+                        solids, stripes, g_cfg.group);
+            }
+            s.cue_ok = 0;
+            for (int i = 0; i < 16; i++)
+                if (s.b[i].id == 0 && s.b[i].state == 1) s.cue_ok = 1;
+            {
+                int32_t id[16], st[16];
+                double bx[16], by[16];
+                for (int i = 0; i < 16; i++) {
+                    id[i] = s.b[i].id;
+                    st[i] = s.b[i].state;
+                    bx[i] = s.b[i].x;
+                    by[i] = s.b[i].y;
+                }
+                s.rack = hud_digest_balls(id, st, bx, by, 16);
+            }
+            publish(&s);
+            /* One sim at a time, on this thread: the render thread holds GL
+             * state and must never be the one that forks. */
+            hud_sim_poll(&s);
+        }
+
+        /* Give a fresh hook a long grace period: the game spends ~20 s on its
+         * splash and only then creates the GL context that swaps. */
+        if (hud_frame_count() == 0 && now_s() - t_verify > 20.0 && hud_hook_tier() == 1) {
+            hud_log("scan: tier A never fired, escalating");
+            hud_hook_escalate();
+            t_verify = now_s();
+        }
+        if (now_s() - t_kill > 1.0) {
+            hud_hook_set_enabled(!hud_kill_switch());
+            hud_mode_refresh();
+            t_kill = now_s();
+        }
+        if (now_s() - t_stat > 5.0) {
+            HudSnap pv;
+            int ok = hud_snapshot_read(&pv);
+            hud_log("scan: tier=%d frames=%u gm=%p array=%p slots=%d slot0=%p",
+                    hud_hook_tier(), hud_frame_count(), (void *)g_gm,
+                    (void *)g_array, hud_hook_slots(), hud_hook_slot0());
+            hud_log("snap: ok=%d havegm=%d havearr=%d n=%d b0=%.2f,%.2f,s%d "
+                    "aim=%.3f pw=%.3f", ok, pv.have_gm, pv.have_array, pv.n,
+                    pv.b[0].x, pv.b[0].y, pv.b[0].state, pv.aim_rad, pv.power_raw);
+            t_stat = now_s();
+        }
+        /* The render thread reads ball positions itself now; this loop only
+         * refreshes the slow state (gm, aim, group), so it can be brisk. */
+        usleep(20 * 1000);
+    }
+    return NULL;
+}
+
+void hud_scan_start(const HudCfg *cfg)
+{
+    pthread_t th;
+    if (g_started) return;
+    g_started = 1;
+    if (cfg) g_cfg = *cfg;
+    if (pthread_create(&th, NULL, discovery, NULL) == 0) {
+        pthread_detach(th);
+    } else {
+        hud_log("scan: pthread_create failed");
+    }
+}
+
+void hud_scan_stop(void) { g_stop = 1; }

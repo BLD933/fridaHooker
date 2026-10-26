@@ -32,6 +32,7 @@ spin, because the child's integration never writes back into our block.
 import argparse
 import hashlib
 import json
+import math
 import os
 import socket
 import struct
@@ -52,7 +53,31 @@ SHOT_OFF = PTRS_OFF + N * 8                     # 0x1880
 TOTAL = SHOT_OFF + 0x20                         # 0x18a0
 HDR_OFF = PTRS_OFF                              # [shm, child pid]
 MOVE_EPS = ST.MOVE_EPS
-DT = 0.05
+
+# THE TIMESTEP IS AN INPUT, NOT A CONSTANT.
+#
+# step() takes a dt and drives its own substep loop, so dt chooses how finely
+# the integrator slices the shot.  probes/dt_sensitivity.py measured what that
+# costs (one shot, same rack, only dt changed):
+#
+#     dt=0.05      84 ticks   = 4.20 s simulated
+#     dt=0.0333   140 ticks   = 4.67 s
+#     dt=0.0167   280 ticks   = 4.67 s   <- agrees with 0.0333
+#     dt=0.0100   800 ticks   = 8.00 s   <- hit the sim cap, not a settle
+#
+# 0.0333 and 0.0167 agree, so the physics has converged by 0.0333; 0.05 had
+# NOT, and settled half a second early.  The old hardcoded 0.05 was therefore
+# simulating a slightly different game.  1/60 is used because it is converged
+# AND is a real frame time, and it costs ~2x the ticks of 0.05.
+DT = 1.0 / 60.0
+
+# A second, halved timestep used by dt_is_converged(): if the endpoint does not
+# move when dt halves, the integrator has converged and dt is no longer an
+# error source.  This is what makes the verdict trustworthy rather than merely
+# reproducible.
+DT_FINE = 1.0 / 120.0
+CONVERGE_EPS = 0.05            # world units a rest position may drift
+MAX_SIM_SECS = 20.0            # simulated seconds budget (enough for full-power break)
 
 DEFAULT_SOCKET = "/tmp/fridahooker_verify.sock"
 
@@ -88,7 +113,11 @@ def blobs_digest(blobs):
 
 
 def velocity_from(req):
-    """The shot velocity: explicit vx/vy, or the stick angle and solver power."""
+    """The shot velocity: explicit vx/vy, or the stick angle and solver power.
+
+    Uses the engine's exact launch speed formula: v = K * (1 - sqrt(1 - p))
+    derived byte-for-byte from Table::takeShot (0x7825f15720).
+    """
     if req.get("vx") is not None or req.get("vy") is not None:
         return float(req.get("vx") or 0.0), float(req.get("vy") or 0.0)
     angle = req.get("angle")
@@ -98,7 +127,116 @@ def velocity_from(req):
     import math
     a = math.radians(float(angle))
     p = float(power)
-    return p * math.cos(a), p * math.sin(a)
+    raw = max(0.0, min(1.0, (p - 100.0) / 900.0)) if p > 1.0 else max(0.0, min(1.0, p))
+    k_base = float(req.get("k_base") or 666.0)
+    speed = k_base * (1.0 - math.sqrt(max(0.0, 1.0 - raw)))
+    cos_a = round(math.cos(a) * 10000.0) / 10000.0
+    sin_a = round(math.sin(a) * 10000.0) / 10000.0
+    return speed * cos_a, speed * sin_a
+
+
+def spin_from(req, vx, vy):
+    """The cue's spin vector for this shot, always three doubles.
+
+    Resolution order: an explicit `spin`, else the shot's `english` converted
+    with the live cue's k_spin, else zero.  The result is LEFT-PADDED WITH
+    ZEROS rather than truncated, so the vector written to the ball is always the
+    three-double shape takeShot uses.
+    """
+    spin = req.get("spin")
+    if not spin and req.get("english"):
+        from game.shot_state import english_to_spin
+        spin = english_to_spin(req["english"], math.hypot(vx, vy),
+                               float(req.get("angle") or 0.0),
+                               k_spin=float(req.get("k_spin")
+                                            or 0.3793103530489165))
+    spin = tuple(float(s) for s in (spin or ()))[:3]
+    return spin + (0.0,) * (3 - len(spin))
+
+
+def cue_writes(blk, cue_slot, cue, vx, vy, spin):
+    """The per-shot writes that place the cue ball, without touching the target.
+
+    THE SPIN IS ALWAYS WRITTEN, even when it is zero.  The clone block lives in
+    the target across requests, so skipping the write would leave the PREVIOUS
+    shot's spin on the cue -- a no-spin shot after a spin shot was silently
+    simulated with the old spin, which bends the path and changes the distance.
+    +0x48 bends, +0x50 changes distance, +0x58 is dead (measured), but takeShot
+    writes the whole three-double vector, so this does too.
+
+    The padding is done HERE as well as in spin_from, so a caller that passes a
+    short tuple cannot make this function emit a malformed write.
+    """
+    spin = tuple(float(s) for s in (spin or ()))[:3]
+    spin = spin + (0.0,) * (3 - len(spin))
+    return [
+        (blk + cue_slot * BALL + P.BALL_POS,
+         struct.pack("<dd", cue["x"], cue["y"]).hex()),
+        (blk + cue_slot * BALL + P.BALL_VEL,
+         struct.pack("<dd", vx, vy).hex()),
+        (blk + cue_slot * BALL + P.BALL_SPIN,
+         struct.pack("<ddd", *spin).hex()),
+    ]
+
+
+# Trajectory recording, mirroring src/step_loop_payload.c: one [x, y] pair per
+# ball per tick, at TRACE_OFF in the child's shared page.
+#
+# The ring MUST cover the worst-case tick count, or the child silently stops
+# recording partway and the last stretch of the shot is missing.  At dt=1/60 a
+# 15 s cap is 900 ticks, so 512 was too small; 1024 leaves headroom for a
+# finer dt or a longer cap.
+TRACE_TICKS = 1024
+TRACE_REC = 16                                  # 2 doubles
+TRACE_OFF = 16 + N * BALL                       # 6160
+TRACE_STRIDE = N * TRACE_REC                    # bytes per tick
+TRACE_BYTES = TRACE_TICKS * TRACE_STRIDE
+
+# What the socket carries.  512 points x 16 balls of JSON is ~200 KB per verdict
+# at 10 Hz; a moved ball's curve is legible at ~1 point per 2.2 units, so cap
+# the count and let the renderer interpolate.
+TRACE_SEND_MAX = 160
+
+
+def trace_from(raw, ticks, max_points=TRACE_SEND_MAX):
+    """The child's recorded per-tick positions -> {slot: [[t, x, y], ...]}.
+
+    `raw` is (ticks+1) records of 16 [x, y] pairs, the first being the pre-shot
+    rack.  Balls that never moved are dropped: they are noise on a picture, and
+    the renderer only draws curves it is given.  Decimation is by stride, so the
+    endpoints are always kept and the curve's shape survives at any cap.
+    """
+    trace = {}
+    if not raw:
+        return trace
+    # What the child should have recorded: one record for the pre-shot rack plus
+    # one per tick, capped by the payload's own ring.  A buffer that does not
+    # cover it means the read came back short, and drawing the part that did
+    # arrive would show a path that stops mid-table -- a wrong answer dressed as
+    # a partial one.
+    want = min(ticks + 1, TRACE_TICKS)
+    if len(raw) < want * TRACE_STRIDE:
+        return trace
+    n_rec = want
+    stride = max(1, (n_rec - 1) // max(1, max_points - 1))
+    idxs = list(range(0, n_rec, stride))
+    if idxs[-1] != n_rec - 1:
+        idxs.append(n_rec - 1)
+    for slot in range(N):
+        series = []
+        bx = by = None
+        moved = False
+        for k in idxs:
+            off = k * TRACE_STRIDE + slot * TRACE_REC
+            x, y = struct.unpack_from("<dd", raw, off)
+            if bx is None:
+                bx, by = x, y
+            elif abs(x - bx) > MOVE_EPS or abs(y - by) > MOVE_EPS:
+                moved = True
+            series.append([k, round(x, 3), round(y, 3)])
+        if moved:
+            trace[slot] = series
+    return trace
 
 
 def verdict_from(pre, finals):
@@ -125,7 +263,7 @@ class Verifier:
     """Everything discovered once, plus one shot at a time on the copies."""
 
     def __init__(self, pid, tid, step, fetch, array, engine, dev=None,
-                 timeout_s=8.0):
+                 timeout_s=MAX_SIM_SECS):
         self.pid = int(pid)
         self.tid = int(tid)
         self.step = int(step)
@@ -262,20 +400,22 @@ class Verifier:
         cue_slot = next(i for i, b in enumerate(parsed) if b["id"] == 0)
 
         vx, vy = velocity_from(req)
-        spin = req.get("spin") or (0.0, 0.0)
-        writes = [
-            (self.blk + cue_slot * BALL + P.BALL_POS,
-             struct.pack("<dd", cue["x"], cue["y"]).hex()),
-            (self.blk + cue_slot * BALL + P.BALL_VEL,
-             struct.pack("<dd", vx, vy).hex()),
-        ]
-        if spin[0] or spin[1]:
-            writes.append((self.blk + cue_slot * BALL + P.BALL_SPIN,
-                           struct.pack("<dd", float(spin[0]), float(spin[1])).hex()))
+        spin = spin_from(req, vx, vy)
+        writes = cue_writes(self.blk, cue_slot, cue, vx, vy, spin)
         self._write(writes)
 
-        ticks = int(self.timeout_s / DT)
-        dt_bits = struct.unpack("<Q", struct.pack("<d", DT))[0]
+        # A caller may override dt (the convergence check below does, and the
+        # probe scripts do).  Absent an override, use the converged default
+        # rather than a per-request constant.
+        dt = float(req.get("dt") or DT)
+        # The tick budget, in simulated seconds.  The child stops EARLY at rest,
+        # so a generous budget costs nothing for a normal shot -- but a budget
+        # that is too small silently truncates a long one.  Measured: a power-400
+        # spin shot needs 539 ticks = 8.98 s, so the old 8 s default cut it off
+        # at 480 and the verdict reported wherever the balls happened to be.
+        max_secs = float(req.get("max_secs") or MAX_SIM_SECS)
+        ticks = max(1, int(max_secs / dt))
+        dt_bits = struct.unpack("<Q", struct.pack("<d", dt))[0]
         hdr = self.blk + HDR_OFF
         t1 = time.time()
         ran = self.call.call(
@@ -325,6 +465,9 @@ class Verifier:
         out.update({
             "ok": True,
             "ticks": state,
+            "dt": dt,
+            "sim_secs": round(state * dt, 3),
+            "finals": {bid: [b["x"], b["y"]] for bid, b in finals.items()},
             "call_ms": round(call_s * 1000.0, 1),
             "wait_ms": round(wait_s * 1000.0, 1),
             "total_ms": round((time.time() - t0) * 1000.0, 1),
@@ -333,7 +476,77 @@ class Verifier:
             "shooter": [cue["x"], cue["y"]],
             "velocity": [vx, vy],
         })
+
+        # The recorded path is the whole point of the detailed view, but it is
+        # also the largest thing on the wire, so a caller that only wants the
+        # verdict (play_game, tests) asks for it not to be read at all.
+        if req.get("trace", True):
+            want = min(int(req.get("trace_points") or TRACE_SEND_MAX), TRACE_TICKS)
+            # The child's ring is finite.  Reading past it would run off the end
+            # of the shared page, and asking trace_from() for more records than
+            # exist makes it return nothing at all -- the curve would vanish
+            # rather than be short.  Report the truncation instead.
+            if state >= TRACE_TICKS:
+                out["trace_truncated"] = True
+            need = (min(state, TRACE_TICKS - 1) + 1) * TRACE_STRIDE
+            raw = self._read_chunked(shm + TRACE_OFF, need)
+            if raw and len(raw) == need and "trace_truncated" not in out:
+                slots = trace_from(raw, state, max_points=want)
+                # A parked ball is a clone the verifier stood outside the rail so
+                # it cannot take part. It still settles ~0.7 units into its spot,
+                # which reads as motion -- drawing that would put a phantom path
+                # beside the table, so parked balls are dropped.
+                parked = set(self.parked)
+                out["trace"] = {parsed[j]["id"]: path
+                                for j, path in slots.items()
+                                if j < len(parsed) and parsed[j]["id"] not in parked}
+                out["trace_dt"] = dt
+            else:
+                out["trace"] = None
+
+        # Convergence: re-run the same shot at half the step and compare where
+        # every ball ends up.  If the answer does not move, dt is no longer an
+        # error source and the verdict is converged rather than merely
+        # reproducible.  This is opt-in because it doubles the cost.
+        if req.get("converge"):
+            try:
+                fine = self.verify(dict(req, dt=dt / 2.0, converge=False,
+                                        trace=False))
+                drift = 0.0
+                worst = None
+                for bid, pos in (out.get("finals") or {}).items():
+                    fp = (fine.get("finals") or {}).get(bid)
+                    if not fp:
+                        continue
+                    d = math.hypot(pos[0] - fp[0], pos[1] - fp[1])
+                    if d > drift:
+                        drift, worst = d, bid
+                out["converged"] = drift <= CONVERGE_EPS
+                out["drift"] = round(drift, 4)
+                out["drift_ball"] = worst
+            except Exception as exc:            # noqa: BLE001 - keep the verdict
+                out["converged"] = None
+                out["converge_error"] = str(exc) or exc.__class__.__name__
         return out
+
+    def _read_chunked(self, addr, n, chunk=0x4000):
+        """n bytes as several bounded reads.
+
+        A short read here would silently truncate the trajectory into a curve
+        that stops mid-table, so every chunk must arrive whole or the whole read
+        is reported as absent.  16 KB per request keeps the daemon's single
+        payload well inside what the socket path has carried for racks.
+        """
+        parts = []
+        off = 0
+        while off < n:
+            take = min(chunk, n - off)
+            got = ST.mem_read(self.pid, self.dev, addr + off, take)
+            if got is None or len(got) != take:
+                return None
+            parts.append(got)
+            off += take
+        return b"".join(parts)
 
     # ---------------------------------------------------------------- lifetime
 
