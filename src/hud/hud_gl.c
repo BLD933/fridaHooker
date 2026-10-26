@@ -53,16 +53,18 @@ static void path_lerp(HPath *hp, const HPath *op, float m)
     }
 }
 
-/* dst := b, with b's paths blended toward a's (matched by ball id). */
-static void blend_into(HTrace *dst, const HTrace *a, const HTrace *b, float m)
+/* dst := b, with b's paths blended from what dst showed before (matched by
+ * ball id).  dst may alias the previously displayed trace. */
+static void blend_into(HTrace *dst, const HTrace *b, float m)
 {
+    HTrace old = *dst;                  /* what was on screen */
     *dst = *b;
     if (m >= 1.0f) return;
     for (int j = 0; j < dst->npaths; j++) {
         HPath *bp = &dst->p[j];
-        for (int i = 0; i < a->npaths; i++)
-            if (a->p[i].id == bp->id && a->p[i].n >= 2) {
-                path_lerp(bp, &a->p[i], m);
+        for (int i = 0; i < old.npaths; i++)
+            if (old.p[i].id == bp->id && old.p[i].n >= 2) {
+                path_lerp(bp, &old.p[i], m);
                 break;
             }
     }
@@ -572,9 +574,8 @@ static void draw_snap(const HudSnap *s, const HSol *sol, const HTrace *tr)
     /* engine trajectory -- the real path the game's step() produced.
      * tr is the fresh sample; what is drawn is the morphing display copy. */
     if (tr && tr->key && tr->key != g_m_key) {
-        float m = (g_m_key && g_m_cur.key) ? morph_m() : 1.0f;
-        blend_into(&g_m_from, &g_m_from, &g_m_cur,
-                   (g_m_key && g_m_cur.key) ? m : 1.0f);
+        float m = g_m_key ? morph_m() : 1.0f;
+        blend_into(&g_m_from, &g_m_cur, m);
         g_m_cur = *tr;
         g_m_key = tr->key;
         g_m_t0 = mono_s();

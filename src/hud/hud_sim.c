@@ -723,7 +723,21 @@ static void harvest(int ticks)
     int cue_slot = -1;
 
     memset(&t, 0, sizeof(t));
-    t.key = g_sim.key.rack ^ ((uint64_t)g_sim.kind << 56) ^ ((uint64_t)g_sim.cand << 48);
+    {
+        /* The trace identity must include THE SHOT ITSELF.  rack^kind^cand is
+         * not enough: every preview in the same rack shares cand=0, so the
+         * display would treat each new direction/power as the same trace and
+         * freeze on the first one. */
+        uint64_t h = g_sim.key.rack;
+        h ^= (uint64_t)g_sim.kind << 56;
+        h ^= (uint64_t)g_sim.cand << 48;
+        h ^= (uint64_t)(uint32_t)g_sim.key.qux * 0x9e3779b97f4a7c15ull;
+        h ^= (uint64_t)(uint32_t)g_sim.key.quy * 0xc2b2ae3d27d4eb4full;
+        h ^= (uint64_t)(uint32_t)g_sim.key.qraw * 0x165667b19e3779f9ull;
+        h ^= (uint64_t)(uint32_t)g_sim.key.qex << 32;
+        h ^= (uint64_t)(uint32_t)g_sim.key.qey << 24;
+        t.key = h;
+    }
     t.rack = g_sim.rack;
     t.kind = g_sim.kind;
     t.predictive = g_sim.predictive;
