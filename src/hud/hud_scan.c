@@ -349,6 +349,16 @@ static int ball_ok(uintptr_t p, HBall *out)
     memcpy(&vy, buf + HUD_BALL_VEL + 8, 8);
     memcpy(&state, buf + HUD_BALL_STATE, 4);
     memcpy(&id, buf + HUD_BALL_ID, 4);
+    /* The engine's own discriminator: +0x10 is the table halfwidth, 136.0 on
+     * this table for every ball (docs/CONSOLIDATED.md section 3).  Same wide
+     * band as ball_block_read() so a different table size still passes; the
+     * job here is to reject NaN, zero and garbage, which is every pointer
+     * that is not a ball. */
+    {
+        double hw;
+        memcpy(&hw, buf + HUD_BALL_HALFWIDTH, 8);
+        if (!(hw > 50.0 && hw < 500.0)) return 0;
+    }
     if (!(x > -400.0 && x < 400.0)) return 0;
     if (!(y > -400.0 && y < 400.0)) return 0;
     if (state != 1 && state != 2 && state != 4) return 0;
