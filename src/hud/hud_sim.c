@@ -825,6 +825,8 @@ static void trace_fill(HTrace *t, const HSimKey *k, uint64_t rack, int kind,
     t->pocket = pocket;
 }
 
+static void audit_capture(const HTrace *t);   /* defined with the lanes below */
+
 static void harvest(int ticks)
 {
     /* 33 KB now that every ball gets a path: keep it off the stack.  harvest()
@@ -840,6 +842,7 @@ static void harvest(int ticks)
     publish_verdict(&t, ticks, g_sim.pv_cue_slot, (const unsigned char *)g_shm,
                     g_sim.cand, g_sim.cur_raw);
     trace_publish(&t);
+    if (g_sim.kind == 0) audit_capture(&t);
 
     {
         static int nlog;
@@ -855,6 +858,76 @@ static void harvest(int ticks)
                 t.verdict == 3 ? "scratch" : "miss",
                 (unsigned)t.potted_mask, ticks);
     }
+}
+
+/* ---- shot audit -------------------------------------------------------------
+ * The preview is only worth drawing if it matches what the game then does.
+ * Record the predicted finals of every preview, and when the game's own shot
+ * comes back to rest, compare ball by ball.  Decomposing the cue error into
+ * along-track and cross-track separates the two ways a prediction can be
+ * wrong: along-track = the speed (power mapping / friction) is off,
+ * cross-track = the direction (collision resolution) is off.  Both are logged
+ * with the power that produced them, which is the only way to answer "is it
+ * the power?" without guessing.
+ */
+static struct {
+    float    x[16], y[16];
+    int      have[16];
+    uint32_t potted;
+    double   raw, ux, uy;
+    int      predictive;
+    int      armed, was_rest;
+} g_audit;
+
+static void audit_capture(const HTrace *t)
+{
+    const unsigned char *fin = (const unsigned char *)g_shm + 16;
+
+    memset(g_audit.have, 0, sizeof(g_audit.have));
+    for (int i = 0; i < 16; i++) {
+        const unsigned char *b = fin + (size_t)i * SIM_BALL;
+        int32_t id = ld_i32(b + SIM_ID_OFF);
+        if (id < 0 || id > 15) continue;
+        g_audit.have[id] = 1;
+        g_audit.x[id] = (float)ld_f64(b + SIM_POS_OFF);
+        g_audit.y[id] = (float)ld_f64(b + SIM_POS_OFF + 8);
+    }
+    g_audit.potted = (uint32_t)t->potted_mask;
+    g_audit.raw = g_sim.cur_raw;
+    g_audit.ux = (double)(int32_t)g_sim.key.qux / 700.0;
+    g_audit.uy = (double)(int32_t)g_sim.key.quy / 700.0;
+    g_audit.predictive = g_sim.predictive;
+}
+
+static void audit_report(const HudSnap *s)
+{
+    double maxerr = 0.0, along = 0.0, cross = 0.0;
+    int n = 0, gone = 0, cue = 0;
+
+    for (int id = 0; id < 16; id++) {
+        int j;
+        if (!g_audit.have[id]) continue;
+        if (g_audit.potted & (1u << id)) { gone++; continue; }
+        for (j = 0; j < 16; j++)
+            if (s->b[j].id == id && s->b[j].state == 1) break;
+        if (j == 16) { gone++; continue; }
+        {
+            double dx = s->b[j].x - g_audit.x[id];
+            double dy = s->b[j].y - g_audit.y[id];
+            double d = __builtin_sqrt(dx * dx + dy * dy);
+            if (d > maxerr) maxerr = d;
+            if (id == 0) {
+                along = dx * g_audit.ux + dy * g_audit.uy;
+                cross = -dx * g_audit.uy + dy * g_audit.ux;
+                cue = 1;
+            }
+        }
+        n++;
+    }
+    hud_log("audit: raw=%.2f pred=%d balls=%d gone=%d maxerr=%.2f "
+            "cue_along=%.2f cue_cross=%.2f",
+            g_audit.raw, g_audit.predictive ? 0 : 1, n, gone, maxerr,
+            cue ? along : 0.0, cue ? cross : 0.0);
 }
 
 /* ---- parallel verdict lanes -------------------------------------------------
@@ -1245,6 +1318,20 @@ int hud_sim_poll(const HudSnap *s)
         }
     }
 
+    /* A shot was fired when the table starts moving, and it is over when the
+     * table comes back to rest: that is the window in which the preview can be
+     * judged against what the game actually did. */
+    {
+        int rest = table_at_rest(s);
+        if (!rest && g_audit.was_rest && g_audit.have[0] && !g_audit.armed)
+            g_audit.armed = 1;
+        else if (rest && g_audit.armed) {
+            audit_report(s);
+            g_audit.armed = 0;
+        }
+        g_audit.was_rest = rest;
+    }
+
     if (!g_step) g_step = scan_step((uintptr_t)hud_engine_base());
     if (!(g_mode & HUD_MODE_ENGINE) || !g_step) {
         hud_sim_cancel();
@@ -1558,6 +1645,72 @@ void hud_sim_probe_run(void)
         hud_log("sim: probe P4 dev_max=%.3f units vs dt60%s", dev_max,
                 dev_max < 0.001 ? " (identical)" : "");
         step_loop_release(probe_hdr);
+    }
+    /* P6: P4 proved the half-rate tick exact at raw=0.5.  The preview runs at
+     * dt=1/30, so if that equivalence breaks as the cue gets faster, the
+     * preview is the layer that goes wrong first -- and the answer is a
+     * speed-dependent tick rate, not the power mapping.  One build, two runs. */
+    {
+        static const double raws[2] = { 0.80, 1.00 };
+        for (int k = 0; k < 2; k++) {
+            double a_x[16], a_y[16], b_x[16], b_y[16];
+            double d60 = 1.0 / 60.0, d30 = 1.0 / 30.0, dev = 0.0;
+            unsigned long bits60 = 0, bits30 = 0;
+            volatile unsigned char *shm;
+            int tks60 = -1, tks30 = -1;
+
+            memcpy(&bits60, &d60, sizeof(bits60));
+            memcpy(&bits30, &d30, sizeof(bits30));
+            if (build(&s, 1.0, 0.0, raws[k]) < 0) {
+                hud_log("sim: probe P6 no clones");
+                break;
+            }
+            for (int half = 0; half < 2; half++) {
+                int tries = 0, stx = -1;
+                unsigned long bits = half ? bits30 : bits60;
+                if (sim_fork_detached((unsigned long)s.table,
+                                      (void (*)(unsigned long, void *, int))g_step,
+                                      SIM_CTX, (unsigned long)g_block,
+                                      (unsigned long *)s.array, 900, bits,
+                                      probe_hdr) != 0) {
+                    hud_log("sim: probe P6 refused");
+                    break;
+                }
+                shm = (volatile unsigned char *)probe_hdr[0];
+                while (tries++ < 400) {
+                    stx = *(volatile int *)shm;
+                    if (stx >= 0) break;
+                    { struct timespec ts = { 0, 5000000 }; nanosleep(&ts, 0); }
+                }
+                if (half) {
+                    tks30 = stx;
+                    for (i = 0; i < 16; i++) {
+                        const unsigned char *b = (const unsigned char *)shm + 16
+                                                 + (size_t)i * SIM_BALL;
+                        b_x[i] = ld_f64(b + SIM_POS_OFF);
+                        b_y[i] = ld_f64(b + SIM_POS_OFF + 8);
+                    }
+                } else {
+                    tks60 = stx;
+                    for (i = 0; i < 16; i++) {
+                        const unsigned char *b = (const unsigned char *)shm + 16
+                                                 + (size_t)i * SIM_BALL;
+                        a_x[i] = ld_f64(b + SIM_POS_OFF);
+                        a_y[i] = ld_f64(b + SIM_POS_OFF + 8);
+                    }
+                }
+                step_loop_release(probe_hdr);
+            }
+            for (i = 0; i < 16; i++) {
+                double dx = b_x[i] - a_x[i];
+                double dy = b_y[i] - a_y[i];
+                double d = __builtin_sqrt(dx * dx + dy * dy);
+                if (d > dev) dev = d;
+            }
+            hud_log("sim: probe P6 raw=%.2f ticks=%d/%d dev=%.3f%s",
+                    raws[k], tks60, tks30, dev,
+                    dev < 0.001 ? " (identical)" : " DIVERGES");
+        }
     }
     /* P5: persistent-server fidelity.  The same shot fresh-forked and then
      * run twice through ONE reused child; the server is only trusted when
