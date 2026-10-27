@@ -438,6 +438,11 @@ static struct {
     int      pv_ids[16], pv_parked[16], pv_nparked, pv_cue_slot;
     uint64_t rack;
     int      done_n;
+    /* Keys whose run wedged inside the engine.  A wedged child is abandoned,
+     * never killed, and the same shot would wedge the next child at the same
+     * tick, so the key is retired instead of retried. */
+    HSimKey  bad[4];
+    int      bad_n;
     double   raw_boost;        /* verdict servo: extra power on top of c->raw */
     double   last_pull;        /* last power the player actually pulled */
     int      predictive;       /* current sim uses an assumed power */
@@ -453,6 +458,19 @@ static int sim_done_has(const HSimKey *k)
 {
     for (int i = 0; i < 8 && i < g_sim.done_n; i++)
         if (key_eq(k, &g_sim.done[i])) return 1;
+    return 0;
+}
+
+static void sim_bad_add(const HSimKey *k)
+{
+    g_sim.bad[g_sim.bad_n % 4] = *k;
+    g_sim.bad_n++;
+}
+
+static int sim_bad_has(const HSimKey *k)
+{
+    for (int i = 0; i < 4 && i < g_sim.bad_n; i++)
+        if (key_eq(k, &g_sim.bad[i])) return 1;
     return 0;
 }
 
@@ -473,11 +491,17 @@ static void sim_release(void)
     g_shm = 0;
 }
 
+/* Drop the server child.  step_loop_release asks it to stop at its next tick
+ * and abandons it when it does not come back; it never SIGKILLs a child that
+ * may be inside step().  The next start forks a fresh one. */
 static void sim_server_stop(void)
 {
     if (!g_srv_alive) return;
     g_srv_alive = 0;
-    if (g_hdr[0] || g_hdr[1]) step_loop_release(g_hdr);
+    if (g_hdr[0] || g_hdr[1]) {
+        if (step_loop_release(g_hdr) == 1)
+            hud_log("sim: server child parked (wedged, left alive)");
+    }
     g_shm = 0;
 }
 
@@ -498,10 +522,11 @@ void hud_sim_cancel(void)
             }
             if (*(volatile int *)g_shm < 0) {
                 /* The child never reached its abort check (a wedged tick, not
-                 * a slow one).  Killing it is the only way to keep the page
-                 * and the next request in step; the next start refolks. */
+                 * a slow one).  Park it: the next start forks a fresh server,
+                 * and the wedged one is left alone rather than killed inside
+                 * step().  See stop_child() in step_loop_payload.c. */
                 sim_server_stop();
-                hud_log("sim: cancel had to kill the server child");
+                hud_log("sim: cancel had to park the server child");
             } else {
                 *(volatile int *)(g_shm + 12) = 0;  /* re-arm for the next run */
             }
@@ -1337,10 +1362,17 @@ static void sim_finish(const HudSnap *s, double now, int want_prev)
         }
         return;
     }
-    if ((now - g_sim.t_hb > 0.25 && now - g_sim.t_start > 0.4) ||
-        now - g_sim.t_start > 4.0) {
+    /* A tick costs 2-8 ms, so a quarter second of silence used to mean a
+     * wedged child.  On a phone that is swapping it also meant a child that
+     * was merely slow, and the old code answered a false stall by SIGKILLing
+     * a child that was inside step() -- which is exactly how the game's own
+     * render thread ends up waiting on a lock nobody releases.  Wait for a
+     * full second of no progress, and give long runs a wall-clock floor. */
+    if ((now - g_sim.t_hb > 1.0 && now - g_sim.t_start > 1.0) ||
+        now - g_sim.t_start > 8.0) {
         hud_log("sim: child stalled (hb=%d after %.1fs)", hb, now - g_sim.t_start);
-        if (g_srv_alive) sim_server_stop();     /* kill + refork next start */
+        sim_bad_add(&g_sim.key);                /* never retry this shot */
+        if (g_srv_alive) sim_server_stop();     /* park + refork next start */
         sim_release();
         g_sim.state = S_IDLE;
         g_sim.fails++;
@@ -1557,6 +1589,7 @@ int hud_sim_poll(const HudSnap *s)
     /* Already simulated exactly this shot: the published trace is still the
      * answer.  Re-running would flicker between candidates and burn a core. */
     if (sim_done_has(&pending)) return 0;
+    if (sim_bad_has(&pending)) return 0;    /* wedged the engine once already */
     /* Preview keys settle faster: 4 polls (~80 ms) so the line tracks the
      * stick; verdict keys keep the full 8-poll debounce. */
     if (g_sim.stable < (pending.kind == 0 ? 2 : 4)) return 0;

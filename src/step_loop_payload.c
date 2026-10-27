@@ -329,16 +329,44 @@ int step_loop_forked(unsigned long table,
 static long g_shm;
 static long g_child;
 
-static void reap_last(void)
+/* Ask a running child to stop, and do not kill it.
+ *
+ * SIGKILL is the obvious way to drop a child and it is what this used to do.
+ * It is also the one thing that must not happen while the child is inside the
+ * engine's step(): the engine holds locks that the game's own threads take,
+ * and a child killed while holding one leaves the render thread waiting on a
+ * lock that will never be released -- the game keeps running but stops
+ * drawing.  So: set the abort word that child_step polls after every tick,
+ * wait a bounded time for the child to exit by itself, and if it still has
+ * not come back, walk away from it.  An abandoned child keeps its page and
+ * its pid, costs a few MB, and cannot touch the parent's memory.
+ *
+ * Returns 0 when the child is gone, 1 when it was abandoned. */
+static int stop_child(long pid, long shm_addr, int ms)
 {
     int status = 0;
     long r;
+    long ts[2] = { 0, 1000000 };
+
+    if (!pid) return 0;
+    r = syscall6(SYS_wait4, pid, (long)&status, WNOHANG, 0, 0, 0);
+    if (r == pid) return 0;                     /* already gone */
+    if (shm_addr) {
+        *(volatile int *)((unsigned char *)shm_addr + ABORT_OFF) = 1;
+        asm volatile("dmb ish" ::: "memory");
+    }
+    for (int i = 0; i < ms; i++) {
+        r = syscall6(SYS_wait4, pid, (long)&status, WNOHANG, 0, 0, 0);
+        if (r == pid) return 0;
+        syscall6(SYS_nanosleep, (long)ts, 0, 0, 0, 0, 0);
+    }
+    return 1;                                   /* abandoned, still running */
+}
+
+static void reap_last(void)
+{
     if (g_child) {
-        r = syscall6(SYS_wait4, g_child, (long)&status, WNOHANG, 0, 0, 0);
-        if (r == 0) {                          /* still running: abandon it */
-            syscall6(SYS_kill, g_child, SIGKILL, 0, 0, 0, 0);
-            syscall6(SYS_wait4, g_child, (long)&status, 0, 0, 0, 0);
-        }
+        stop_child(g_child, g_shm, 250);
         g_child = 0;
     }
     if (g_shm) {
@@ -393,12 +421,13 @@ int step_loop_forked_detached(unsigned long table,
 }
 
 /* Reap the child and free its shared page.  Returns 0 when the child had
- * already finished, 1 when it had to be killed, -1 when the header held
- * nothing (already released), -3 on a bad pointer.  Safe to call twice. */
+ * already finished, 1 when it had to be abandoned (still running after the
+ * abort grace period -- never killed, see stop_child), -1 when the header
+ * held nothing (already released), -3 on a bad pointer.  Safe to call twice. */
 int step_loop_release(unsigned long *out)
 {
-    int status = 0, killed = 0;
-    long shm_addr, pid, r;
+    int killed;
+    long shm_addr, pid;
 
     if (!out)
         return -3;
@@ -407,12 +436,7 @@ int step_loop_release(unsigned long *out)
     if (!shm_addr || !pid)
         return -1;
 
-    r = syscall6(SYS_wait4, pid, (long)&status, WNOHANG, 0, 0, 0);
-    if (r == 0) {
-        syscall6(SYS_kill, pid, SIGKILL, 0, 0, 0, 0);
-        syscall6(SYS_wait4, pid, (long)&status, 0, 0, 0, 0);
-        killed = 1;
-    }
+    killed = stop_child(pid, shm_addr, 500);
     syscall6(SYS_munmap, shm_addr, SHM_SIZE, 0, 0, 0, 0);
     out[0] = 0;
     out[1] = 0;
