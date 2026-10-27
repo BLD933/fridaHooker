@@ -24,6 +24,7 @@ static uintptr_t g_base;
 static uintptr_t g_gm, g_table, g_shot, g_holder, g_english;
 static int       g_last_group = -1;
 static uintptr_t g_array;
+static uintptr_t g_arr_table;   /* Table the adopted array belongs to */
 static int       g_have_gm, g_have_array;
 
 /* Several 16-slot arrays of ball pointers can exist: the engine keeps the live
@@ -598,6 +599,7 @@ void hud_scan_rescan(void)
 {
     g_have_array = 0;
     g_array = 0;
+    g_arr_table = 0;
     g_ncand = 0;
     g_sweep_map = -1;
     g_sweep_at = 0;
@@ -799,6 +801,7 @@ static void *discovery(void *arg)
     if (g_cfg.array && array_ok((uintptr_t)g_cfg.array, &(int){0})) {
         g_array = (uintptr_t)g_cfg.array;
         g_have_array = 1;
+        g_arr_table = g_table;      /* 0 until read_aim has run; adopted below */
         hud_log("scan: array=%p (from host)", (void *)g_array);
     }
 
@@ -849,17 +852,24 @@ static void *discovery(void *arg)
         }
         /* A new match gets a new Table.  The rack array we adopted belongs to
          * the old one, and its structs keep answering with a dead rack -- so
-         * drop it and let the sweep find the live one. */
-        if (g_have_gm && s.have_gm) {
-            static uintptr_t arr_table;
-            if (g_have_array && arr_table && s.table && s.table != arr_table) {
-                hud_log("scan: table changed, re-scanning for the rack");
-                /* Full reset, not just the array: the sweep cursor and the
-                 * cheap arena probe belong to the old match too. */
-                hud_scan_rescan();
-            }
-            if (g_have_array && s.table) arr_table = s.table;
+         * drop it and let the sweep find the live one.
+         *
+         * g_arr_table is cleared by the rescan and re-learned on the next
+         * iteration, NOT here: the array is adopted further down this same
+         * loop body, so updating the table before the adoption left it holding
+         * the old Table, and the next iteration dropped the array it had just
+         * found -- a rescan every other poll, forever. */
+        if (g_have_gm && s.have_gm && g_have_array && s.table &&
+            g_arr_table && s.table != g_arr_table) {
+            hud_log("scan: table changed, re-scanning for the rack");
+            /* Full reset, not just the array: the sweep cursor and the
+             * cheap arena probe belong to the old match too. */
+            hud_scan_rescan();
         }
+        /* A host-supplied array has no Table yet (read_aim had not run when it
+         * was taken); learn it on the first iteration so a later match change
+         * still invalidates the array. */
+        if (g_have_array && !g_arr_table && s.table) g_arr_table = s.table;
 
         if (g_have_gm) {
             if (!g_have_array) {
@@ -868,6 +878,7 @@ static void *discovery(void *arg)
                     if (read_balls(g_cand[i], &s) == 0) {
                         g_array = g_cand[i];
                         g_have_array = 1;
+                        g_arr_table = s.table;
                         hud_log("scan: array=%p (candidate %d live)", (void *)g_array, i);
                         break;
                     }
@@ -887,6 +898,7 @@ static void *discovery(void *arg)
                                 if (s.b[i].id == 0 && s.b[i].state == 1) cue_live = 1;
                             g_array = a;
                             g_have_array = 1;
+                            g_arr_table = s.table;
                             note_arena(a);
                             hud_log("scan: rack adopted n=%d cue_live=%d", s.n, cue_live);
                         } else {
