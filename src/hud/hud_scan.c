@@ -6,7 +6,9 @@
 #define _GNU_SOURCE
 #include "hud.h"
 
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -33,6 +35,7 @@ static uintptr_t g_arr_table;   /* Table the adopted array belongs to */
 static uintptr_t g_prev_arr;
 static int       g_have_gm, g_have_array;
 static int       g_fetch_tried;   /* --flags 8 install attempted */
+static double    g_t_file;        /* last poll of /data/local/tmp/hud.array */
 
 /* Several 16-slot arrays of ball pointers can exist: the engine keeps the live
  * one, and renderer/serialiser copies come and go. A copy validates once and is
@@ -960,6 +963,30 @@ static int read_aim(HudSnap *s)
 
 /* ---- thread -------------------------------------------------------------- */
 
+/* The rack array, handed over by a hardware-breakpoint capture on the host.
+ *
+ * /data/local/tmp is 0771 shell:shell -- traversable by the app, not listable --
+ * and hud.mode already proves the app can open a file there by name.  The host
+ * writes the address rdwatch read out of x8 at the ball fetch; the engine module
+ * is never touched, so this is the capture that cannot trip the integrity check.
+ * The payload treats it like any other candidate: read_balls must find 16 live
+ * ball pointers, or it is ignored. */
+#define HUD_ARRAY_FILE "/data/local/tmp/hud.array"
+
+static uintptr_t array_file_read(void)
+{
+    char buf[64];
+    int fd, n;
+
+    fd = open(HUD_ARRAY_FILE, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    n = (int)read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    return (uintptr_t)strtoull(buf, NULL, 16);
+}
+
 static void *discovery(void *arg)
 {
     double t_verify = 0.0, t_kill = 0.0, t_stat = 0.0, t_maps = 0.0;
@@ -1068,6 +1095,20 @@ static void *discovery(void *arg)
             /* The fetch hook hands us the array the engine is dereferencing
              * right now: no scan, no heuristic, and it is the live rack by
              * construction. */
+            /* A host capture (game/hud_array.py) drops the address here once a
+             * second.  Only adopted when there is nothing better: a stale line
+             * from the last match fails read_balls and costs one second. */
+            if (!g_have_array && now_s() - g_t_file > 1.0) {
+                uintptr_t a;
+                g_t_file = now_s();
+                a = array_file_read();
+                if (a && a != g_array && read_balls(a, &s) == 0) {
+                    g_array = a;
+                    g_have_array = 1;
+                    g_arr_table = s.table;
+                    hud_log("scan: array=%p (hud.array)", (void *)a);
+                }
+            }
             if (!g_have_array) {
                 uintptr_t a = hud_fetch_array();
                 if (a && read_balls(a, &s) == 0) {

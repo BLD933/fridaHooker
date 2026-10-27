@@ -85,6 +85,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pid", type=int)
     ap.add_argument("--serial")
+    ap.add_argument("--transport", choices=("adb", "socket", "auto"), default="adb",
+                    help="device I/O transport. adb (the default here) pushes "
+                         "pt_call and runs it once; the hookerd daemon is faster "
+                         "but its execute path failing leaves the thread traced, "
+                         "and the app exits -- measured 2026-10-27, pid 27108")
     ap.add_argument("--no-capture", action="store_true",
                     help="skip the rdwatch capture; the payload scans for the rack")
     ap.add_argument("--array", type=lambda s: int(s, 16), default=0)
@@ -122,7 +127,7 @@ def main():
         print("missing %s -- run: make hud_arm64.so" % SO_LOCAL)
         return 1
 
-    dev = Device(serial=args.serial)
+    dev = Device(serial=args.serial, transport_mode=args.transport)
     pid = args.pid or int(dev.pid_of(PKG))
     base = P.engine_base(pid)
     print("pid=%d engine=%#x" % (pid, base))

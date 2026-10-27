@@ -52,6 +52,21 @@ present.
     python3 game/hud_inject.py --no-capture
     python3 game/hud_inject.py --no-capture --group stripes   # exact, if known
 
+Inject with `--transport adb` (the default in this script).  The hookerd
+daemon is faster but its execute path failing leaves the thread traced and the
+app exits -- measured 2026-10-27, pid 27108, `am_proc_died` with no `am_kill`.
+The pushed probe costs ~0.3 s per call and runs three times.
+
+If the array could not be captured at injection (no shot inside `--wait`), it
+can be handed over later without restarting anything:
+
+    python3 game/hud_array.py        # root-side rdwatch, writes hud.array
+
+The payload polls `/data/local/tmp/hud.array` once a second and adopts the
+address only after `read_balls` finds 16 live ball pointers, so a stale line
+from the last match costs a second, not a wrong snapshot.  Both routes are
+hardware breakpoints: the engine module is never written.
+
 Then, on the device:
 
     adb push scripts/hud_device.sh /data/local/tmp/
