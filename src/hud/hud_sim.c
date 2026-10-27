@@ -273,6 +273,11 @@ void hud_mode_refresh(void)
         unlink(path);              /* one-shot: do not re-arm every second */
         return;
     }
+    if (buf_is_only(buf, n, "rescan")) {
+        hud_scan_rescan();
+        unlink(path);
+        return;
+    }
     {
         int m = mode_from_text(buf);
         if (m != g_mode) {

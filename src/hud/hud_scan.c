@@ -310,6 +310,23 @@ static int array_ok(uintptr_t arr, int *count_out)
         n++;
     }
     if (n < 3) return 0;   /* potted balls are NULL slots */
+
+    /* The cue ball must be IN PLAY.  A rack array left over from a finished
+     * match still reads perfectly -- its structs are not freed, they are just
+     * dead -- so the only cheap way to tell a live rack from a stale one is
+     * that the live one has a cue on the table.  Adopting a stale array is
+     * exactly how the overlay ended up drawing a six-ball rack while a fresh
+     * sixteen sat on the felt. */
+    {
+        int cue_live = 0;
+        for (int i = 0; i < 16; i++) {
+            HBall b;
+            if (!ptrs[i]) continue;
+            if (!ball_ok((uintptr_t)ptrs[i], &b)) continue;
+            if (b.id == 0 && b.state == 1) cue_live = 1;
+        }
+        if (!cue_live) return 0;
+    }
     *count_out = n;
     return 1;
 }
@@ -514,6 +531,20 @@ static double    g_sweep_wait;
  * arena, so the containing mapping is the first place worth looking and the
  * whole heap only has to be swept when that misses. */
 static uintptr_t g_arena_lo, g_arena_hi;
+
+/* Force the next poll to look for the rack array again.  A new match reuses
+ * the heap, so the old array can keep answering with a dead rack; without this
+ * the only recovery was restarting the game. */
+void hud_scan_rescan(void)
+{
+    g_have_array = 0;
+    g_array = 0;
+    g_ncand = 0;
+    g_sweep_map = -1;
+    g_sweep_at = 0;
+    g_sweep_wait = 0.0;
+    hud_log("scan: re-scan requested");
+}
 
 static void note_arena(uintptr_t arr)
 {
@@ -723,6 +754,20 @@ static void *discovery(void *arg)
                 s.have_gm = 1;
             }
         }
+        /* A new match gets a new Table.  The rack array we adopted belongs to
+         * the old one, and its structs keep answering with a dead rack -- so
+         * drop it and let the sweep find the live one. */
+        if (g_have_gm && s.have_gm) {
+            static uintptr_t arr_table;
+            if (g_have_array && arr_table && s.table && s.table != arr_table) {
+                hud_log("scan: table changed, re-scanning for the rack");
+                g_have_array = 0;
+                g_array = 0;
+                g_ncand = 0;
+            }
+            if (g_have_array && s.table) arr_table = s.table;
+        }
+
         if (g_have_gm) {
             if (!g_have_array) {
                 int i;
@@ -744,9 +789,13 @@ static void *discovery(void *arg)
                             else g_cand[MAX_CAND - 1] = a;
                         }
                         if (read_balls(a, &s) == 0) {
+                            int cue_live = 0;
+                            for (i = 0; i < 16; i++)
+                                if (s.b[i].id == 0 && s.b[i].state == 1) cue_live = 1;
                             g_array = a;
                             g_have_array = 1;
                             note_arena(a);
+                            hud_log("scan: rack adopted n=%d cue_live=%d", s.n, cue_live);
                         } else {
                             hud_log("scan: array=%p vanished before use (cand=%d)",
                                     (void *)a, g_ncand);

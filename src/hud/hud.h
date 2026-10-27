@@ -216,6 +216,7 @@ unsigned hud_frame_count(void);
 /* ---- discovery ------------------------------------------------------------ */
 void hud_scan_start(const HudCfg *cfg);
 void hud_scan_kick(void);
+void hud_scan_rescan(void);
 int  hud_snapshot_read(HudSnap *out);
 void hud_scan_stop(void);
 
