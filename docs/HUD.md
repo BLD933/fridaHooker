@@ -115,6 +115,18 @@ Useful flags:
 - `--group auto|solids|stripes|all` whose balls the ghost may target
   (see "Whose balls are whose").
 
+## Why the preview could be wrong, and what is exact
+
+The preview is a real engine run, but it takes ~250 ms, so the line on screen
+was always for the power the gauge had a quarter second earlier.  Measured:
+preview built at raw 0.404/0.810 while the game fired at 1.000 -- the cue left
+44-77% short of the drawn line (audit lines, 2026-10-27).  Direction was exact
+(aimdot 1.000); only the power lagged.  The preview's power step is therefore
+0.001 (was 0.01), and at the moment of fire the payload re-runs the shot from
+the at-rest snapshot with the power and aim the game actually used, and draws
+that (trace kind 2, full brightness).  It appears ~250 ms into the shot and is
+exact by construction: same engine, same structs, same velocity.
+
 ## Geometry
 
 Screen mapping is affine, fitted by least squares against 11 measured ball

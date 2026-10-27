@@ -364,7 +364,7 @@ typedef struct {
     int32_t  target;
     int32_t  pocket;
     int32_t  qux, quy;  /* direction, quantised to 0.0005 */
-    int32_t  qraw;      /* raw power, quantised to 0.005 */
+    int32_t  qraw;      /* raw power, quantised to 0.001 */
     int32_t  qex, qey;  /* english, quantised to 0.02 */
     int32_t  qk;        /* k_base, quantised to 0.1 */
 } HSimKey;
@@ -405,7 +405,10 @@ static void key_from(const HudSnap *s, int kind, int cand, const HSol *c,
     k->pocket = c ? c->pocket : -1;
     k->qux = q(ux, 700.0);                 /* ~0.08 degree steps */
     k->quy = q(uy, 700.0);
-    k->qraw = q(raw_snap(raw), 100.0);     /* 0.01 power steps */
+    /* 0.001 steps.  At 0.01 a held stick could sit half a step from the line
+     * that was drawn for it: near raw=0.8 that is 1% of the launch speed,
+     * which the rack then amplifies into several units of final error. */
+    k->qraw = q(raw_snap(raw), 1000.0);
     k->qex = q(s->ex, 50.0);
     k->qey = q(s->ey, 50.0);
     k->qk = q(s->k_base, 10.0);
@@ -551,7 +554,8 @@ static int table_at_rest(const HudSnap *s)
 /* Copy the live structs and turn them into a shot: park everything off the
  * table, force state 1, zero every velocity, then arm the cue.  Mirrors
  * engine_verifier._build_clones and cue_writes exactly. */
-static int build(const HudSnap *s, double ux, double uy, double raw)
+static int build(const HudSnap *s, double ux, double uy, double raw,
+                 const unsigned char *src, const uint64_t *src_ids)
 {
     uint64_t ids[16];
     int cue_slot = -1, nparked = 0;
@@ -560,10 +564,19 @@ static int build(const HudSnap *s, double ux, double uy, double raw)
     uint32_t parked_mask = 0;
     double v, vx, vy, scalar, sx, sy, sz;
 
-    int rc;
+    int rc = 0;
     if (!s->array || !s->table || !g_step) return -1;
-    rc = hud_live_structs(g_block, ids, 0);
-    if (rc != 0) return rc;   /* real code: -2/-4 dead array, -5 bad halfwidth, ... */
+    /* A snapshot taken while the table was at rest (the exact path's input)
+     * is copied verbatim: by the time motion is detected the live structs
+     * have already moved a tick or two, and starting from them would be
+     * starting from the middle of the shot. */
+    if (src) {
+        memcpy(g_block, src, SIM_BLOCK_BYTES);
+        memcpy(ids, src_ids, sizeof(ids));
+    } else {
+        rc = hud_live_structs(g_block, ids, 0);
+        if (rc != 0) return rc;   /* real code: -2/-4 dead array, -5 bad halfwidth, ... */
+    }
 
     /* The game NULLs the array slot of every potted ball, so a match in
      * progress has fewer than 16 live structs.  The child still wants a full
@@ -667,14 +680,17 @@ static int build(const HudSnap *s, double ux, double uy, double raw)
     return cue_slot;
 }
 
-static int start(const HudSnap *s, const HSimKey *k, double ux, double uy, double raw)
+static int start(const HudSnap *s, const HSimKey *k, double ux, double uy, double raw,
+                 const unsigned char *src, const uint64_t *src_ids)
 {
     unsigned long dt_bits = 0;
     int ticks, rc, cue_slot;
     double t0;
 
-    g_run_dt = (k->kind == 0) ? (1.0 / 30.0) : g_dt;
-    cue_slot = build(s, ux, uy, raw);
+    /* dt=1/30 is byte-identical to 1/60 (the engine sub-steps internally) and
+     * halves the wall time; only the verdict servo keeps the user-facing 1/60. */
+    g_run_dt = (k->kind == 1) ? g_dt : (1.0 / 30.0);
+    cue_slot = build(s, ux, uy, raw, src, src_ids);
     g_last_build_rc = cue_slot < 0 ? cue_slot : 0;
     if (cue_slot < 0) {
         hud_log("sim: cannot build the clones (%d)", cue_slot);
@@ -1088,7 +1104,7 @@ static int vb_start(VbLane *L, const HudSnap *s, int cand)
     int cue_slot, ticks, rc;
 
     g_run_dt = g_dt;
-    cue_slot = build(s, ux, uy, raw);
+    cue_slot = build(s, ux, uy, raw, 0, 0);
     if (cue_slot < 0) return -1;
 
     L->cue_slot = cue_slot;
@@ -1236,7 +1252,7 @@ static void srv_validate(const HudSnap *s)
      * are fed different racks and the deviation measures the input, not the
      * child -- which is how a perfectly good server got rejected at boot
      * (dev=0.008 on a byte-identical engine). */
-    if (build(s, 1.0, 0.0, 0.5) < 0) {
+    if (build(s, 1.0, 0.0, 0.5, 0, 0) < 0) {
         hud_log("srv: no clones, staying with fork-per-sim");
         step_loop_release(hdr);
         return;
@@ -1397,6 +1413,63 @@ static void sim_finish(const HudSnap *s, double now, int want_prev)
     }
 }
 
+/* ---- exact path at the moment of the shot --------------------------------
+ * The preview can only be as fresh as the last power sample, and the engine
+ * needs ~250 ms to run a shot, so the line on screen when the player lets go
+ * is always for an earlier power -- measured: preview 0.404/0.810, fired 1.000,
+ * cue 44-77% short of the drawn line.  This runs the shot that was ACTUALLY
+ * fired: the at-rest snapshot, the release power, the release aim.  It is the
+ * same engine on the same structs with the same velocity, so it is the true
+ * path by construction (0.13 units, docs/POCKET-ORACLE.md).
+ *
+ * Synchronous on purpose: the discovery thread has nothing better to do while
+ * the balls roll, and a line that arrives after the shot is over is worthless.
+ * ~250 ms at dt=1/30, published as kind 2. */
+static unsigned char g_rest_block[SIM_BLOCK_BYTES] __attribute__((aligned(64)));
+static uint64_t      g_rest_ids[16];
+static uint64_t      g_rest_rack;
+static int           g_rest_valid;
+static double        g_rest_t;
+
+static void exact_path(const HudSnap *s)
+{
+    double ux, uy, raw = s->power_raw, t0;
+    HSimKey k;
+    int st;
+
+    if (!g_rest_valid || !s->have_aim) return;
+    if (!(raw > 0.02 && raw <= 1.5) || !(s->k_base > 100.0)) return;
+    if (!(g_mode & HUD_MODE_PATH)) return;
+
+    /* Whatever preview is in flight is stale the moment the balls move, and
+     * start() would otherwise overwrite its page while it runs. */
+    hud_sim_cancel();
+
+    ux = hud_cos(s->aim_rad);
+    uy = hud_sin(s->aim_rad);
+    key_from(s, 2, -1, 0, ux, uy, raw, &k);
+    if (start(s, &k, ux, uy, raw, g_rest_block, g_rest_ids) != 0) return;
+    g_sim.predictive = 0;
+
+    t0 = now_s();
+    for (;;) {
+        st = *(volatile int *)g_shm;
+        if (st >= 0) break;
+        if (now_s() - t0 > 8.0) {
+            hud_log("sim: exact path stalled, cancelling");
+            hud_sim_cancel();
+            return;
+        }
+        usleep(4000);
+    }
+    harvest(st);
+    sim_release();
+    g_sim.state = S_IDLE;
+    g_sim.t_next = now_s() + 0.04;
+    hud_log("sim: exact path published (raw=%.3f ticks=%d, %.0f ms after fire)",
+            raw, st, (now_s() - t0) * 1000.0);
+}
+
 int hud_sim_poll(const HudSnap *s)
 {
     double now = now_s();
@@ -1446,6 +1519,18 @@ int hud_sim_poll(const HudSnap *s)
      * judged against what the game actually did. */
     {
         int rest = table_at_rest(s);
+
+        /* The table the exact path will run from.  Positions do not move while
+         * the table rests, so this is one 6 KB read per rack, not per poll. */
+        if (rest && s->have_array &&
+            (!g_rest_valid || g_rest_rack != s->rack) && now - g_rest_t > 0.1) {
+            if (hud_live_structs(g_rest_block, g_rest_ids, 0) == 0) {
+                g_rest_rack = s->rack;
+                g_rest_valid = 1;
+            }
+            g_rest_t = now;
+        }
+
         if (!rest && g_audit.was_rest && g_audit.have[0] && !g_audit.armed) {
             g_audit.armed = 1;
             g_audit.have_shot = 0;
@@ -1463,6 +1548,9 @@ int hud_sim_poll(const HudSnap *s)
                 g_audit.have_shot = 1;
                 break;
             }
+            /* Ground truth first: the cue's real velocity is in this frame's
+             * snapshot, and exact_path() blocks for ~250 ms. */
+            exact_path(s);
         } else if (rest && g_audit.armed) {
             audit_report(s);
             g_audit.armed = 0;
@@ -1594,7 +1682,7 @@ int hud_sim_poll(const HudSnap *s)
      * stick; verdict keys keep the full 8-poll debounce. */
     if (g_sim.stable < (pending.kind == 0 ? 2 : 4)) return 0;
     if (now < g_sim.t_next) return 0;
-    if (start(s, &pending, ux, uy, raw) != 0) {
+    if (start(s, &pending, ux, uy, raw, 0, 0) != 0) {
         /* No cue struct to arm (ball in hand after a scratch) is not an engine
          * fault: counting it would disable the engine for the rest of the
          * match while the player is still placing the ball. */
@@ -1653,7 +1741,7 @@ void hud_sim_probe_render_once(void)
      * (no fork to measure) or a sim is live. */
     if (g_srv_trusted || g_sim.state == S_RUNNING) return;
     if (hud_snapshot_read(&s) != 0) { hud_log("sim: probe P3 no snapshot"); return; }
-    if (build(&s, 1.0, 0.0, 0.0) < 0) { hud_log("sim: probe P3 no clones"); return; }
+    if (build(&s, 1.0, 0.0, 0.0, 0, 0) < 0) { hud_log("sim: probe P3 no clones"); return; }
     memcpy(&dt_bits, &g_dt, sizeof(dt_bits));
     ticks = 1;
     t0 = now_s();
@@ -1691,7 +1779,7 @@ void hud_sim_probe_run(void)
     if (hud_snapshot_read(&s) != 0) { hud_log("sim: probe: no snapshot"); return; }
 
     /* P0/P1: one tick, no velocity, no spin -- nothing may move. */
-    if (build(&s, 1.0, 0.0, 0.0) < 0) { hud_log("sim: probe P0 no clones"); return; }
+    if (build(&s, 1.0, 0.0, 0.0, 0, 0) < 0) { hud_log("sim: probe P0 no clones"); return; }
     memcpy(&dt_bits, &g_dt, sizeof(dt_bits));
     t0 = now_s();
     rc = sim_fork_detached((unsigned long)s.table,
@@ -1725,7 +1813,7 @@ void hud_sim_probe_run(void)
             double t2, t3;
             volatile unsigned char *shm;
 
-            if (build(&s, 1.0, 0.0, 0.5) < 0) { hud_log("sim: probe P2 no clones"); return; }
+            if (build(&s, 1.0, 0.0, 0.5, 0, 0) < 0) { hud_log("sim: probe P2 no clones"); return; }
             t2 = now_s();
             rc = sim_fork_detached((unsigned long)s.table,
                                            (void (*)(unsigned long, void *, int))g_step,
@@ -1773,7 +1861,7 @@ void hud_sim_probe_run(void)
         volatile unsigned char *shm;
         double dev_max = 0.0;
 
-        if (build(&s, 1.0, 0.0, 0.5) < 0) { hud_log("sim: probe P4 no clones"); return; }
+        if (build(&s, 1.0, 0.0, 0.5, 0, 0) < 0) { hud_log("sim: probe P4 no clones"); return; }
         memcpy(&dt30_bits, &dt30, sizeof(dt30_bits));
         t2 = now_s();
         rc = sim_fork_detached((unsigned long)s.table,
@@ -1819,7 +1907,7 @@ void hud_sim_probe_run(void)
 
             memcpy(&bits60, &d60, sizeof(bits60));
             memcpy(&bits30, &d30, sizeof(bits30));
-            if (build(&s, 1.0, 0.0, raws[k]) < 0) {
+            if (build(&s, 1.0, 0.0, raws[k], 0, 0) < 0) {
                 hud_log("sim: probe P6 no clones");
                 break;
             }
@@ -1896,7 +1984,7 @@ void hud_sim_probe_run(void)
         }
         if (rc != 0) {
             hud_log("sim: probe P5 server refused (%d)", rc);
-        } else if (build(&s, 1.0, 0.0, 0.5) < 0) {
+        } else if (build(&s, 1.0, 0.0, 0.5, 0, 0) < 0) {
             hud_log("sim: probe P5 no clones");
             if (!g_srv_alive) step_loop_release(hdr5);
         } else {

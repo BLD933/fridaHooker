@@ -675,7 +675,11 @@ static void draw_snap(const HudSnap *s, const HSol *sol, const HTrace *tr)
     /* The cached trace outlives a mode change, so it must be gated by the mode
      * as well: switching to solver-only used to leave the last engine line on
      * screen forever, because nothing else ever clears g_m_key. */
-    if (g_m_key && g_m_cur.kind == 0 && (hud_mode() & HUD_MODE_PATH)) {
+    /* kind 2 is the exact path re-run from the rest snapshot with the power
+     * the game actually fired; it replaces the preview the moment the balls
+     * move, which is the point of it. */
+    if (g_m_key && (g_m_cur.kind == 0 || g_m_cur.kind == 2) &&
+        (hud_mode() & HUD_MODE_PATH)) {
         const HTrace *tr = &g_m_cur;
         float m = morph_m();
         for (int j = 0; j < tr->npaths; j++) {
