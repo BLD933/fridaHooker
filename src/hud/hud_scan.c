@@ -8,6 +8,7 @@
 
 #include <pthread.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
@@ -503,6 +504,11 @@ static int hunt_poll(double deadline)
 static int       g_sweep_map = -1;   /* -1 = sweep not started */
 static uintptr_t g_sweep_at;
 static uintptr_t g_sweep_bytes;
+/* A completed pass that found nothing means there is no rack yet (the lobby,
+ * the menu, an opponent's turn).  Sweeping again immediately just re-reads
+ * hundreds of MB for the same answer -- and on a low-memory device that
+ * paging is what starves the game. */
+static double    g_sweep_wait;
 
 /* Where the rack array lived last time. Every match allocates it from the same
  * arena, so the containing mapping is the first place worth looking and the
@@ -529,8 +535,10 @@ static uintptr_t find_array(void)
 {
     HudMapPub m;
     uintptr_t arr, cur;
-    double deadline = now_s() + 0.4;
+    double deadline = now_s() + 0.15;
     static int announced, table_done;
+
+    if (now_s() < g_sweep_wait) return 0;
 
     if (!announced) {
         announced = 1;
@@ -581,9 +589,11 @@ static uintptr_t find_array(void)
         g_sweep_at = 0;
         if (now_s() > deadline) return 0;
     }
-    hud_log("scan: array sweep done, no rack found");
+    hud_log("scan: array sweep done, no rack found (next pass in 5 s)");
     g_sweep_map = -1;
     g_sweep_at = 0;
+    g_sweep_bytes = 0;
+    g_sweep_wait = now_s() + 5.0;
     return 0;
 }
 
@@ -654,6 +664,13 @@ static void *discovery(void *arg)
 {
     double t_verify = 0.0, t_kill = 0.0, t_stat = 0.0;
     (void)arg;
+
+    /* Yield to the game, always.  This thread reads the whole heap looking for
+     * the rack; on a phone that is already short of memory that paging can
+     * starve the app's own threads, and the game runs a watchdog that calls
+     * System.exit when a response takes too long ("RTM: KILL - Response time
+     * too high").  nice 10 keeps the discovery work strictly behind the game. */
+    setpriority(PRIO_PROCESS, 0, 10);
 
     hud_maps_refresh();
     update_window();
