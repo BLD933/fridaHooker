@@ -874,9 +874,13 @@ static struct {
     float    x[16], y[16];
     int      have[16];
     uint32_t potted;
-    double   raw, ux, uy;
+    double   raw, ux, uy, kbase;
     int      predictive;
     int      armed, was_rest;
+    /* The game's own shot, sampled on the first tick the table moves: its
+     * direction and speed are the ground truth the preview is judged against. */
+    double   svx, svy, sv, aimdot;
+    int      have_shot;
 } g_audit;
 
 static void audit_capture(const HTrace *t)
@@ -924,10 +928,18 @@ static void audit_report(const HudSnap *s)
         }
         n++;
     }
-    hud_log("audit: raw=%.2f pred=%d balls=%d gone=%d maxerr=%.2f "
-            "cue_along=%.2f cue_cross=%.2f",
-            g_audit.raw, g_audit.predictive ? 0 : 1, n, gone, maxerr,
-            cue ? along : 0.0, cue ? cross : 0.0);
+    {
+        /* aimdot = cos(angle) between the direction the preview simulated and
+         * the direction the game actually fired.  1.000 means the shot we
+         * predicted IS the shot that was taken, so the position error below is
+         * the engine's; anything less and the preview was simply stale. */
+        double vpred = g_audit.kbase * (1.0 - __builtin_sqrt(1.0 - g_audit.raw));
+        hud_log("audit: raw=%.2f pred=%d balls=%d gone=%d maxerr=%.2f "
+                "cue_along=%.2f cue_cross=%.2f aimdot=%.3f vpred=%.1f vact=%.1f",
+                g_audit.raw, g_audit.predictive ? 0 : 1, n, gone, maxerr,
+                cue ? along : 0.0, cue ? cross : 0.0,
+                g_audit.have_shot ? g_audit.aimdot : 0.0, vpred, g_audit.sv);
+    }
 }
 
 /* ---- parallel verdict lanes -------------------------------------------------
@@ -1323,9 +1335,23 @@ int hud_sim_poll(const HudSnap *s)
      * judged against what the game actually did. */
     {
         int rest = table_at_rest(s);
-        if (!rest && g_audit.was_rest && g_audit.have[0] && !g_audit.armed)
+        if (!rest && g_audit.was_rest && g_audit.have[0] && !g_audit.armed) {
             g_audit.armed = 1;
-        else if (rest && g_audit.armed) {
+            g_audit.have_shot = 0;
+            g_audit.kbase = s->k_base;
+            for (int i = 0; i < 16; i++) {
+                if (s->b[i].id != 0 || s->b[i].state != 1) continue;
+                g_audit.svx = s->b[i].vx;
+                g_audit.svy = s->b[i].vy;
+                g_audit.sv = __builtin_sqrt(g_audit.svx * g_audit.svx +
+                                            g_audit.svy * g_audit.svy);
+                if (g_audit.sv > 1.0)
+                    g_audit.aimdot = (g_audit.ux * g_audit.svx +
+                                      g_audit.uy * g_audit.svy) / g_audit.sv;
+                g_audit.have_shot = 1;
+                break;
+            }
+        } else if (rest && g_audit.armed) {
             audit_report(s);
             g_audit.armed = 0;
         }
