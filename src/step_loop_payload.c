@@ -218,7 +218,14 @@ static int child_step(unsigned long table,
             break;
         if (t >= 4) {
             int moving = 0;
+            /* Slots the caller parked off the table are not part of the shot:
+             * out there the engine's own physics keeps them twitching, and
+             * counting them meant the run never stopped early -- every sim
+             * burned its full cap, which cut long shots short. */
+            unsigned parked = *(volatile unsigned *)(ctx + 0x20);
             for (i = 0; i < NBALLS; i++) {
+                if (parked & (1u << i))
+                    continue;
                 if (ball_moving(clones + (unsigned long)i * BALL)) {
                     moving = 1;
                     break;

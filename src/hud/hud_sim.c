@@ -507,6 +507,7 @@ static int build(const HudSnap *s, double ux, double uy, double raw)
     int cue_slot = -1, nparked = 0;
     int donor = -1, next_id = 0;
     int used[16];
+    uint32_t parked_mask = 0;
     double v, vx, vy, scalar, sx, sy, sz;
 
     int rc;
@@ -557,6 +558,7 @@ static int build(const HudSnap *s, double ux, double uy, double raw)
             px = HUD_HL + 12.0;
             py = -60.0 + 10.0 * (double)nparked;
             g_sim.parked[g_sim.nparked++] = (int)ids[i];
+            parked_mask |= 1u << i;
             nparked++;
         }
         st_f64(b + SIM_POS_OFF, px);
@@ -591,6 +593,12 @@ static int build(const HudSnap *s, double ux, double uy, double raw)
 
     SIM_CTX[0] = 1;                    /* the gate byte */
     st_f64(SIM_CTX + 8, g_run_dt ? g_run_dt : g_dt);
+    /* Slots parked off the table (potted balls, and the stand-ins cloned into
+     * their NULL slots).  The child must not count these as "still moving":
+     * outside the rails the engine's own physics keeps nudging them, so the
+     * rest test never fired and every sim ran to its cap -- which truncated
+     * long shots and left the cue rest marker at the cap instead of at rest. */
+    st_i32(SIM_CTX + 0x20, (int32_t)parked_mask);
     st_f64(SIM_CTX + 16, 0.0);
 
     /* The digest of what the child is actually about to run, so a trace can be
@@ -624,7 +632,12 @@ static int start(const HudSnap *s, const HSimKey *k, double ux, double uy, doubl
         return -1;
     }
     memcpy(&dt_bits, &g_run_dt, sizeof(dt_bits));
-    ticks = (int)((k->kind == 1 ? 10.0 : 6.0) / g_run_dt);
+    /* 10 s for both: a medium-power shot takes 4-7 s to settle (the verdict
+     * traces measure 242-397 ticks at 1/60), so a 6 s preview cap cut the line
+     * off exactly when the player hit harder.  The child's rest test ends the
+     * run as soon as the table is quiet, so this cap only costs on shots that
+     * genuinely last that long. */
+    ticks = (int)(10.0 / g_run_dt);
     if (ticks > SIM_TRACE_TICKS - 1) ticks = SIM_TRACE_TICKS - 1;
 
     g_sim.key = *k;
