@@ -526,6 +526,21 @@ static uintptr_t g_sweep_bytes;
  * hundreds of MB for the same answer -- and on a low-memory device that
  * paging is what starves the game. */
 static double    g_sweep_wait;
+/* Best candidate seen in this pass.  The heap holds several blocks that look
+ * like a rack array but hold a partial set of balls (one was 12 of 16, ids
+ * 0-11 with four NULL slots), and the sweep met it before the real one.  Keep
+ * the fullest and adopt it when the pass ends; a full sixteen is adopted on
+ * sight. */
+static uintptr_t g_best;
+static int       g_best_n;
+
+static int cand_consider(uintptr_t arr)
+{
+    int n = 0;
+    if (!array_ok(arr, &n)) return 0;
+    if (n > g_best_n) { g_best = arr; g_best_n = n; }
+    return n >= 16;
+}
 
 /* Where the rack array lived last time. Every match allocates it from the same
  * arena, so the containing mapping is the first place worth looking and the
@@ -603,9 +618,16 @@ static uintptr_t find_array(void)
         lo = g_sweep_at > m.start ? g_sweep_at : m.start;
         arr = scan_array_range(lo, m.end, "heap", deadline, &cur);
         if (arr) {
-            g_sweep_map = -1;
-            g_sweep_at = 0;
-            return arr;
+            if (cand_consider(arr)) {
+                g_best = 0;
+                g_best_n = 0;
+                g_sweep_map = -1;
+                g_sweep_at = 0;
+                return arr;
+            }
+            /* Keep looking: a fuller rack array may sit further down. */
+            g_sweep_at = arr + 8;
+            return 0;
         }
         if (cur < m.end) {
             g_sweep_at = cur;
@@ -620,11 +642,19 @@ static uintptr_t find_array(void)
         g_sweep_at = 0;
         if (now_s() > deadline) return 0;
     }
-    hud_log("scan: array sweep done, no rack found (next pass in 5 s)");
     g_sweep_map = -1;
     g_sweep_at = 0;
     g_sweep_bytes = 0;
     g_sweep_wait = now_s() + 5.0;
+    if (g_best) {
+        uintptr_t r = g_best;
+        int n = g_best_n;
+        g_best = 0;
+        g_best_n = 0;
+        hud_log("scan: best rack candidate %p (%d balls)", (void *)r, n);
+        return r;
+    }
+    hud_log("scan: array sweep done, no rack found (next pass in 5 s)");
     return 0;
 }
 
