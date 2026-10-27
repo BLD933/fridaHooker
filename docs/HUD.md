@@ -69,6 +69,19 @@ Useful flags:
   separate "GL is broken" from "the solver has nothing to say"
 - `--remote <path>` load the payload under a second name (a second copy in the
   same process)
+- **the array is normally captured with a hardware breakpoint, which writes
+  nothing.**  `game/hud_inject.py` without `--no-capture` calls
+  `predict_shot.capture_array` -> `rdwatch` ->
+  `perf_event_open(PERF_TYPE_BREAKPOINT)` on `physics_step+0x17C`, reads `x8`
+  out of the debug trap and passes it in `HudCfg.array`.  The kernel programs
+  the arm64 debug registers: no byte of the engine module changes and no signal
+  reaches the game.  The catch is the gate -- the engine skips the fetch on an
+  idle table, so the capture needs a shot in flight inside `--wait` seconds
+  ("take a shot now").  A rack that is standing still still costs a sweep.
+  Measured 2026-10-27: the same trap cannot be armed from *inside* the payload.
+  `perf_event_open` returns EACCES (13) from the app's SELinux domain even
+  though `/proc/sys/kernel/perf_event_paranoid` is -1, so it has to come from
+  the host, which is where `rdwatch` runs.
 - `--flags 8` **DO NOT USE IN A MATCH — it trips the app's tamper check.**  It
   takes the rack from the engine's own ball fetch: a 4-byte branch
   at `physics_step+0x17C` (`ldr x26,[x8,x27,lsl#3]`) into a stub that records
