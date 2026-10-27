@@ -734,6 +734,10 @@ static int read_aim(HudSnap *s)
     uint64_t table = 0, shot = 0, english = 0, holder = 0, backref = 0;
     double power = 0.0, aim = 0.0, ex = 0.0, ey = 0.0;
     double k = 0.0, ks = 0.0;
+    /* Last good multipliers.  A single failed read used to fall back to the
+     * compiled-in 666, which changes the sim key and rebuilds the preview at
+     * the wrong power for that frame. */
+    static double k_last = 666.0, ks_last = 0.3793103530489165;
 
     if (!g_have_gm) return -1;
     if (hud_read(g_gm + HUD_GM_TABLE, &table, 8) != 0) return -1;
@@ -750,8 +754,10 @@ static int read_aim(HudSnap *s)
         double ev[2];
         if (hud_read(english + HUD_ENGLISH_VAL, ev, 16) == 0) { ex = ev[0]; ey = ev[1]; }
     }
-    k = read_mult(g_base + HUD_K_BASE_OFF, 0.0);
-    ks = read_mult(g_base + HUD_K_SPIN_OFF, 0.0);
+    k = read_mult(g_base + HUD_K_BASE_OFF, k_last);
+    ks = read_mult(g_base + HUD_K_SPIN_OFF, ks_last);
+    if (k > 100.0 && k < 5000.0) k_last = k;
+    if (ks > 0.0 && ks < 100.0) ks_last = ks;
 
     g_table = (uintptr_t)table;
     g_shot = (uintptr_t)shot;
@@ -767,8 +773,8 @@ static int read_aim(HudSnap *s)
     s->power_raw = power;
     s->ex = ex;
     s->ey = ey;
-    s->k_base = (k > 100.0 && k < 5000.0) ? k : 666.0;
-    s->k_spin = (ks > 0.0 && ks < 100.0) ? ks : 0.3793103530489165;
+    s->k_base = k_last;
+    s->k_spin = ks_last;
     s->table = table;
     return 0;
 }

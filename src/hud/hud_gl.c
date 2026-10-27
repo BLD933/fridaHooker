@@ -188,6 +188,7 @@ static int   g_state;        /* 0 unresolved, 1 ready, -1 dead */
 static GLuint g_prog, g_vbo, g_vao;
 static GLint  g_u_color, g_a_pos;
 static int   g_errors;
+static int   g_init_fails;
 static int   g_es3;
 
 static float g_v[32768];
@@ -490,12 +491,30 @@ static void draw_snap(const HudSnap *s, const HSol *sol, const HTrace *tr)
     float cx, cy, sx, sy;
     float sol_a = (tr && tr->kind == 1) ? 0.3f : 0.85f;
 
+    /* Init failures are retried, not fatal.  The first swap of the process can
+     * arrive before the context this thread will use is current, and one
+     * failed compile at that instant used to disable the overlay for the rest
+     * of the session.  Only a persistent failure gives up. */
     if (g_state == 0) {
-        if (load_gl() != 0) { g_state = -1; return; }
+        if (load_gl() != 0) {
+            if (++g_init_fails > 120) {
+                g_state = -1;
+                hud_log("gl: no GLESv2 after %d tries, disabled", g_init_fails);
+            }
+            return;
+        }
         g_state = 1;
+        g_init_fails = 0;
     }
     if (g_state < 0) return;
-    if (!g_prog && init_program() != 0) { g_state = -1; return; }
+    if (!g_prog && init_program() != 0) {
+        if (++g_init_fails > 600) {
+            g_state = -1;
+            hud_log("gl: program init failed %d times, disabled", g_init_fails);
+        }
+        return;
+    }
+    g_init_fails = 0;
 
     state_save(&st);
     /* The engine renders through its own FBO; drawing into whatever is bound
