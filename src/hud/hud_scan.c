@@ -637,6 +637,7 @@ static int hunt_poll(double deadline)
 /* Resumable full-heap sweep. Budget is ~0.4 s per call so the discovery loop
  * keeps publishing the snapshot and writing status lines. */
 static int       g_sweep_map = -1;   /* -1 = sweep not started */
+static int       g_arena_only = 1;  /* first pass: libc arenas only */
 static uintptr_t g_sweep_at;
 static uintptr_t g_sweep_bytes;
 /* The arena / near-table probes are the cheap way to find a new rack; they
@@ -685,6 +686,7 @@ void hud_scan_rescan(void)
     g_sweep_wait = 0.0;
     g_sweep_announced = 0;
     g_sweep_probe_done = 0;
+    g_arena_only = 1;            /* a new rack: try the arenas first again */
     g_best = 0;
     g_best_n = 0;
     g_sticky_group = 0;          /* a new rack decides its group from scratch */
@@ -826,6 +828,17 @@ static uintptr_t find_array(void)
             g_sweep_at = 0;
             continue;
         }
+        /* First pass: only libc's arenas.  Every rack this HUD has ever found
+         * lived in one, and the newest allocation is at the top of the newest
+         * arena -- so this turns the search from "6000 mappings" into "the
+         * arenas, top down".  The rest of the heap is still swept afterwards,
+         * just later. */
+        if (g_arena_only &&
+            !(m.path && strncmp(m.path, "[anon:libc_malloc", 17) == 0)) {
+            g_sweep_map--;
+            g_sweep_at = 0;
+            continue;
+        }
         lo = g_sweep_at > m.start ? g_sweep_at : m.start;
         arr = scan_array_range(lo, m.end, "heap", deadline, &cur);
         if (arr) {
@@ -852,6 +865,14 @@ static uintptr_t find_array(void)
         g_sweep_map--;
         g_sweep_at = 0;
         if (now_s() > deadline) return 0;
+    }
+    if (g_arena_only) {
+        /* The arenas came up empty: sweep everything else, once. */
+        g_arena_only = 0;
+        g_sweep_map = hud_maps_count() - 1;
+        g_sweep_at = 0;
+        hud_log("scan: arena pass done, sweeping the rest of the heap");
+        return 0;
     }
     g_sweep_map = -1;
     g_sweep_at = 0;

@@ -488,6 +488,8 @@ int hud_hook_fetch_install(uintptr_t fetch)
     g_fetch_hooked = 1;
     hud_log("hook: fetch %p -> stub %p (slot %p)", (void *)fetch,
             (void *)page, (void *)slot);
+    hud_log("hook: WARNING this writes the engine module, which is what the "
+            "app's tamper check watches (measured: killed ~2 min into a match)");
     return 1;
 }
 
