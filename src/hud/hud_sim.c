@@ -412,6 +412,10 @@ static struct {
     HSol     cands[3];
     int      ncand;
     int      parked[16], nparked;
+    /* Snapshot of the block THIS sim was built from.  The verdict lanes rebuild
+     * g_block and g_sim.parked while a preview is in flight, so harvest cannot
+     * read them: it would label the preview's paths with another shot's ids. */
+    int      pv_ids[16], pv_parked[16], pv_nparked, pv_cue_slot;
     uint64_t rack;
     int      done_n;
     double   raw_boost;        /* verdict servo: extra power on top of c->raw */
@@ -631,6 +635,12 @@ static int start(const HudSnap *s, const HSimKey *k, double ux, double uy, doubl
     g_sim.hb_last = -1;
     g_sim.hb_same = 0;
     g_sim.cur_raw = raw;
+    g_sim.pv_cue_slot = cue_slot;
+    g_sim.pv_nparked = g_sim.nparked;
+    for (int i = 0; i < 16; i++) {
+        g_sim.pv_ids[i] = ld_i32(g_block + (size_t)i * SIM_BALL + SIM_ID_OFF);
+        g_sim.pv_parked[i] = i < g_sim.nparked ? g_sim.parked[i] : -1;
+    }
 
     t0 = now_s();
     if (g_srv_trusted) {
@@ -677,9 +687,10 @@ static int start(const HudSnap *s, const HSimKey *k, double ux, double uy, doubl
 
 /* ---- harvest ---------------------------------------------------------------- */
 
-static void publish_verdict(HTrace *t, int ticks, int cue_slot)
+static void publish_verdict(HTrace *t, int ticks, int cue_slot,
+                            const unsigned char *shm, int cand, double cur_raw)
 {
-    const unsigned char *fin = (const unsigned char *)g_shm + 16;
+    const unsigned char *fin = shm + 16;
     int potted_mask = 0, scratch = 0, verdict = 0;
 
     for (int i = 0; i < 16; i++) {
@@ -709,13 +720,15 @@ static void publish_verdict(HTrace *t, int ticks, int cue_slot)
         t->cue_potted = 1;
     }
     /* the power that actually potted, for the slider gauge */
-    t->pot_raw = (t->kind == 1 && verdict == 1) ? (float)g_sim.cur_raw : -1.0f;
-    t->cand = g_sim.cand;
+    t->pot_raw = (t->kind == 1 && verdict == 1) ? (float)cur_raw : -1.0f;
+    t->cand = cand;
 }
 
-static void build_paths(HTrace *t, int ticks, int cue_slot)
+static void build_paths(HTrace *t, int ticks, int cue_slot,
+                        const unsigned char *shm, const int *ids,
+                        const int *parked, int nparked)
 {
-    const unsigned char *ring = (const unsigned char *)g_shm + SIM_TRACE_OFF;
+    const unsigned char *ring = shm + SIM_TRACE_OFF;
     int target_slot = -1;
     int keep[HUD_TRACE_MAXB];
     double dist[16];
@@ -731,10 +744,7 @@ static void build_paths(HTrace *t, int ticks, int cue_slot)
         double dx = ld_f64(p1) - ld_f64(p0);
         double dy = ld_f64(p1 + 8) - ld_f64(p0 + 8);
         dist[i] = __builtin_sqrt(dx * dx + dy * dy);
-        {
-            int id = ld_i32(g_block + (size_t)i * SIM_BALL + SIM_ID_OFF);
-            if (id == t->target) target_slot = i;
-        }
+        if (ids[i] == t->target) target_slot = i;
     }
 
     /* Every ball the shot moves gets a line.  The ring already holds all 16 per
@@ -748,9 +758,9 @@ static void build_paths(HTrace *t, int ticks, int cue_slot)
         int seen = 0, is_parked = 0, id;
         if (i == cue_slot || i == target_slot) continue;
         for (int j = 0; j < nkeep; j++) if (keep[j] == i) seen = 1;
-        id = ld_i32(g_block + (size_t)i * SIM_BALL + SIM_ID_OFF);
-        for (int j = 0; j < g_sim.nparked; j++)
-            if (id == g_sim.parked[j]) is_parked = 1;
+        id = ids[i];
+        for (int j = 0; j < nparked; j++)
+            if (id == parked[j]) is_parked = 1;
         if (seen || is_parked) continue;
         if (dist[i] < 0.05) continue;   /* stationary: a zero-length line is noise */
         keep[nkeep++] = i;
@@ -762,7 +772,7 @@ static void build_paths(HTrace *t, int ticks, int cue_slot)
         int stride = ticks / (HUD_TRACE_MAXP - 1);
         int n = 0;
         if (stride < 1) stride = 1;
-        hp->id = ld_i32(g_block + (size_t)slot * SIM_BALL + SIM_ID_OFF);
+        hp->id = ids[slot];
         for (int k = 0; k <= ticks && n < HUD_TRACE_MAXP; k += stride) {
             const unsigned char *rec = ring + ((size_t)k * SIM_NBALLS + (size_t)slot) * SIM_TRACE_REC;
             double x = ld_f64(rec), y = ld_f64(rec + 8);
@@ -780,40 +790,42 @@ static void build_paths(HTrace *t, int ticks, int cue_slot)
     t->npaths = nkeep;
 }
 
+/* The trace identity must include THE SHOT ITSELF.  rack^kind^cand is not
+ * enough: every preview in the same rack shares cand=0, so the display would
+ * treat each new direction/power as the same trace and freeze on the first. */
+static void trace_fill(HTrace *t, const HSimKey *k, uint64_t rack, int kind,
+                       int predictive, int target, int pocket)
+{
+    uint64_t h = k->rack;
+    h ^= (uint64_t)kind << 56;
+    h ^= (uint64_t)k->cand << 48;
+    h ^= (uint64_t)(uint32_t)k->qux * 0x9e3779b97f4a7c15ull;
+    h ^= (uint64_t)(uint32_t)k->quy * 0xc2b2ae3d27d4eb4full;
+    h ^= (uint64_t)(uint32_t)k->qraw * 0x165667b19e3779f9ull;
+    h ^= (uint64_t)(uint32_t)k->qex << 32;
+    h ^= (uint64_t)(uint32_t)k->qey << 24;
+    t->key = h;
+    t->rack = rack;
+    t->kind = kind;
+    t->predictive = predictive;
+    t->target = target;
+    t->pocket = pocket;
+}
+
 static void harvest(int ticks)
 {
     /* 33 KB now that every ball gets a path: keep it off the stack.  harvest()
      * only ever runs on the discovery thread. */
     static HTrace t;
-    int cue_slot = -1;
 
     memset(&t, 0, sizeof(t));
-    {
-        /* The trace identity must include THE SHOT ITSELF.  rack^kind^cand is
-         * not enough: every preview in the same rack shares cand=0, so the
-         * display would treat each new direction/power as the same trace and
-         * freeze on the first one. */
-        uint64_t h = g_sim.key.rack;
-        h ^= (uint64_t)g_sim.kind << 56;
-        h ^= (uint64_t)g_sim.cand << 48;
-        h ^= (uint64_t)(uint32_t)g_sim.key.qux * 0x9e3779b97f4a7c15ull;
-        h ^= (uint64_t)(uint32_t)g_sim.key.quy * 0xc2b2ae3d27d4eb4full;
-        h ^= (uint64_t)(uint32_t)g_sim.key.qraw * 0x165667b19e3779f9ull;
-        h ^= (uint64_t)(uint32_t)g_sim.key.qex << 32;
-        h ^= (uint64_t)(uint32_t)g_sim.key.qey << 24;
-        t.key = h;
-    }
-    t.rack = g_sim.rack;
-    t.kind = g_sim.kind;
-    t.predictive = g_sim.predictive;
-    t.target = g_sim.target;
-    t.pocket = g_sim.pocket;
+    trace_fill(&t, &g_sim.key, g_sim.rack, g_sim.kind, g_sim.predictive,
+               g_sim.target, g_sim.pocket);
 
-    for (int i = 0; i < 16; i++)
-        if (ld_i32(g_block + (size_t)i * SIM_BALL + SIM_ID_OFF) == 0) cue_slot = i;
-
-    build_paths(&t, ticks, cue_slot);
-    publish_verdict(&t, ticks, cue_slot);
+    build_paths(&t, ticks, g_sim.pv_cue_slot, (const unsigned char *)g_shm,
+                g_sim.pv_ids, g_sim.pv_parked, g_sim.pv_nparked);
+    publish_verdict(&t, ticks, g_sim.pv_cue_slot, (const unsigned char *)g_shm,
+                    g_sim.cand, g_sim.cur_raw);
     trace_publish(&t);
 
     {
@@ -829,6 +841,188 @@ static void harvest(int ticks)
                 t.verdict == 1 ? "pot" : t.verdict == 2 ? "other-pot" :
                 t.verdict == 3 ? "scratch" : "miss",
                 (unsigned)t.potted_mask, ticks);
+    }
+}
+
+/* ---- parallel verdict lanes -------------------------------------------------
+ * The ranked candidates are independent: same rack, same clones, only the cue
+ * velocity differs.  Run one per server child and they finish together instead
+ * of one after another.  Each lane publishes its own trace (kind 1, its own
+ * cand) into the same stream, so the renderer's per-candidate cache picks them
+ * up with no change at all.
+ */
+#define VB_N 3
+
+typedef struct {
+    int      state;            /* 1 = a sim is in flight on this lane */
+    int      done;             /* candidate answered, or power exhausted */
+    int      cand, fails;
+    double   raw, boost;
+    double   t_start, t_hb, t_next;
+    int      hb_last;
+    unsigned long hdr[2];
+    volatile unsigned char *shm;
+    HSimKey  k;
+    uint64_t rack;
+    int      target, pocket, cue_slot;
+    int      ids[16], parked[16], nparked;
+} VbLane;
+
+static VbLane   g_vb[VB_N];
+static HSol     g_vb_sol[VB_N];
+static uint64_t g_vb_rack;
+
+/* Abandon a lane's run without losing its server: same abort word the preview
+ * lane uses.  A wedged child is killed; the next start refolks it. */
+static void vb_abort(VbLane *L)
+{
+    if (L->state != 1) return;
+    if (L->shm) {
+        int tries = 0;
+        step_loop_abort(L->hdr[0]);
+        while (*(volatile int *)L->shm < 0 && tries++ < 250) {
+            struct timespec ts = { 0, 1000000 };
+            nanosleep(&ts, 0);
+        }
+        if (*(volatile int *)L->shm < 0) {
+            step_loop_release(L->hdr);
+            L->shm = 0;
+        } else {
+            *(volatile int *)(L->shm + 12) = 0;
+        }
+    }
+    L->state = 0;
+}
+
+static void vb_reset(double now)
+{
+    for (int i = 0; i < VB_N; i++) {
+        vb_abort(&g_vb[i]);
+        g_vb[i].done = 0;
+        g_vb[i].boost = 0.0;
+        g_vb[i].t_next = now;
+        g_vb[i].fails = 0;
+    }
+}
+
+static int vb_start(VbLane *L, const HudSnap *s, int cand)
+{
+    const HSol *c = &g_vb_sol[cand];
+    double ux = c->dx, uy = c->dy;
+    double raw = c->raw + L->boost;
+    int cue_slot, ticks, rc;
+
+    if (raw < 0.0) raw = 0.0;
+    if (raw > 1.0) raw = 1.0;
+
+    g_run_dt = g_dt;
+    cue_slot = build(s, ux, uy, raw);
+    if (cue_slot < 0) return -1;
+
+    L->cue_slot = cue_slot;
+    L->nparked = g_sim.nparked;
+    for (int i = 0; i < 16; i++) {
+        L->ids[i] = ld_i32(g_block + (size_t)i * SIM_BALL + SIM_ID_OFF);
+        L->parked[i] = i < g_sim.nparked ? g_sim.parked[i] : -1;
+    }
+    L->rack = g_sim.rack;
+    L->cand = cand;
+    L->raw = raw;
+    L->target = c->target;
+    L->pocket = c->pocket;
+    key_from(s, 1, cand, c, ux, uy, raw, &L->k);
+
+    ticks = (int)(10.0 / g_dt);
+    if (ticks > SIM_TRACE_TICKS - 1) ticks = SIM_TRACE_TICKS - 1;
+
+    if (!L->hdr[0]) {
+        rc = step_loop_server_start((unsigned long)s->table,
+                                    (void (*)(unsigned long, void *, int))g_step,
+                                    L->hdr);
+        if (rc != 0) return -2;
+        pin_pid(L->hdr[1]);
+        hud_log("verdict: lane %d server pid=%lu", cand, L->hdr[1]);
+    }
+    rc = step_loop_server_submit(L->hdr[0], g_block, (unsigned long)s->array,
+                                 g_dt, ticks);
+    if (rc != 0) {
+        step_loop_release(L->hdr);
+        L->shm = 0;
+        return -3;
+    }
+    L->shm = (volatile unsigned char *)L->hdr[0];
+    L->state = 1;
+    L->t_start = now_s();
+    L->t_hb = L->t_start;
+    L->hb_last = -1;
+    return 0;
+}
+
+static int harvest_lane(VbLane *L, int ticks)
+{
+    static HTrace t;
+
+    memset(&t, 0, sizeof(t));
+    trace_fill(&t, &L->k, L->rack, 1, 0, L->target, L->pocket);
+    build_paths(&t, ticks, L->cue_slot, (const unsigned char *)L->shm,
+                L->ids, L->parked, L->nparked);
+    publish_verdict(&t, ticks, L->cue_slot, (const unsigned char *)L->shm,
+                    L->cand, L->raw);
+    trace_publish(&t);
+    hud_log("verdict: lane=%d target=%d pocket=%d engine=%s potted=%x ticks=%d ms=%.1f",
+            L->cand, t.target, t.pocket,
+            t.verdict == 1 ? "pot" : t.verdict == 2 ? "other-pot" :
+            t.verdict == 3 ? "scratch" : "miss",
+            (unsigned)t.potted_mask, ticks, (now_s() - L->t_start) * 1000.0);
+    return t.verdict;
+}
+
+static void vb_poll(const HudSnap *s, double now)
+{
+    int n = hud_solve_rank(s, -1, VB_N, g_vb_sol);
+
+    if (n <= 0) { vb_reset(now); return; }
+    if (s->rack != g_vb_rack) { vb_reset(now); g_vb_rack = s->rack; }
+
+    for (int i = 0; i < n; i++) {
+        VbLane *L = &g_vb[i];
+
+        if (L->state == 1) {
+            int st = *(volatile int *)L->shm;
+            int hb = *(volatile int *)(L->shm + 4);
+            if (hb != L->hb_last) { L->hb_last = hb; L->t_hb = now; }
+            if (st >= 0) {
+                int v = harvest_lane(L, st);
+                L->state = 0;
+                L->fails = 0;
+                if (v == 1 || v == 3 || L->raw >= 0.95) {
+                    L->done = 1;
+                    L->t_next = now + 0.2;
+                } else {
+                    /* Same aim, more power: the solver's raw regularly dies
+                     * short of the pocket, so let the engine raise it. */
+                    L->boost += 0.3;
+                    L->t_next = now + 0.05;
+                }
+            } else if ((now - L->t_hb > 0.25 && now - L->t_start > 0.4) ||
+                       now - L->t_start > 4.0) {
+                hud_log("verdict: lane %d stalled (hb=%d)", L->cand, hb);
+                vb_abort(L);
+                L->fails++;
+                L->t_next = now + (L->fails >= 5 ? 4.0 : 0.5);
+                if (L->fails >= 5) L->done = 1;
+            }
+            continue;
+        }
+        if (L->done || now < L->t_next) continue;
+        if (vb_start(L, s, i) != 0) {
+            L->fails++;
+            L->t_next = now + 0.5;
+            if (L->fails >= 5) {
+                L->done = 1;
+                hud_log("verdict: lane %d disabled", L->cand);
+            }
+        }
     }
 }
 
@@ -857,6 +1051,11 @@ static void srv_validate(const HudSnap *s)
         hud_log("srv: start refused (%d)", rc);
         return;
     }
+    /* ONE build, three runs.  Rebuilding between them re-reads live ball
+     * positions: if the table is still settling the reference and the server
+     * are fed different racks and the deviation measures the input, not the
+     * child -- which is how a perfectly good server got rejected at boot
+     * (dev=0.008 on a byte-identical engine). */
     if (build(s, 1.0, 0.0, 0.5) < 0) {
         hud_log("srv: no clones, staying with fork-per-sim");
         step_loop_release(hdr);
@@ -891,7 +1090,6 @@ static void srv_validate(const HudSnap *s)
     for (int run = 0; run < 2 && tk_f > 0; run++) {
         double dev = 0.0;
         int tries = 0, st = -1;
-        if (build(s, 1.0, 0.0, 0.5) < 0) break;
         step_loop_server_submit(hdr[0], g_block, (unsigned long)s->array, g_dt, 600);
         while (tries++ < 400) {
             st = *(volatile int *)shm;
@@ -916,6 +1114,18 @@ static void srv_validate(const HudSnap *s)
         g_shm = shm;
         pin_pid(hdr[1]);
         hud_log("srv: validated (dev=%.3f/%.3f) server pid=%lu", dev1, dev2, hdr[1]);
+        /* Pre-fork the verdict lanes now, while nothing is being aimed at:
+         * three forks cost a few hundred ms of page-table copy each, and doing
+         * that lazily would freeze the discovery thread mid-rack. */
+        for (int i = 0; i < VB_N; i++) {
+            if (g_vb[i].hdr[0]) continue;
+            if (step_loop_server_start((unsigned long)s->table,
+                                       (void (*)(unsigned long, void *, int))g_step,
+                                       g_vb[i].hdr) == 0) {
+                pin_pid(g_vb[i].hdr[1]);
+                hud_log("verdict: lane %d pre-forked pid=%lu", i, g_vb[i].hdr[1]);
+            }
+        }
     } else {
         step_loop_release(hdr);
         hud_log("srv: validation failed (ticks=%d dev=%.3f/%.3f), fork-per-sim",
@@ -924,6 +1134,74 @@ static void srv_validate(const HudSnap *s)
 }
 
 /* ---- polling ---------------------------------------------------------------- */
+
+/* Finish (or abandon) the sim in flight.  Runs before the aim/verdict decision
+ * so a preview is harvested even when the aim holder has already gone away --
+ * with the verdict lanes rebuilding clones, the preview cannot be left to a
+ * later poll. */
+static void sim_finish(const HudSnap *s, double now, int want_prev)
+{
+    int st, hb;
+
+    if (g_sim.state != S_RUNNING) return;
+
+    /* The player's aim outranks a verdict in flight: while the stick is moving
+     * a verdict about the previous direction is worthless, and making the
+     * preview wait out its whole shot is the lag you feel. */
+    if (g_sim.kind == 1 && want_prev) {
+        hud_sim_cancel();
+        g_sim.t_next = now;
+        return;
+    }
+    st = *(volatile int *)g_shm;
+    hb = *(volatile int *)(g_shm + 4);
+    if (hb != g_sim.hb_last) {
+        g_sim.hb_last = hb;
+        g_sim.hb_same = 0;
+        g_sim.t_hb = now;
+    }
+    if (st >= 0) {
+        harvest(st);
+        sim_done_add(&g_sim.key);  /* answered: do not re-run this key */
+        sim_release();
+        g_sim.state = S_IDLE;
+        g_sim.fails = 0;
+        g_sim.t_next = now + (g_sim.kind == 0 ? 0.04 : 0.12);
+        if (g_sim.kind == 1) {
+            int v = g_trace.verdict;
+            if (v == 1 || v == 3 || g_sim.cand >= g_sim.ncand ||
+                g_sim.cands[g_sim.cand].raw + g_sim.raw_boost >= 0.95) {
+                /* pot / scratch / power maxed: next candidate at base power */
+                g_sim.raw_boost = 0.0;
+                g_sim.cand = g_sim.cand + 1 < g_sim.ncand ? g_sim.cand + 1 : 0;
+                g_sim.key.rack = 0;
+            } else {
+                /* missed short: same aim, more power */
+                g_sim.raw_boost += 0.3;
+            }
+        }
+        return;
+    }
+    if ((now - g_sim.t_hb > 0.25 && now - g_sim.t_start > 0.4) ||
+        now - g_sim.t_start > 4.0) {
+        hud_log("sim: child stalled (hb=%d after %.1fs)", hb, now - g_sim.t_start);
+        if (g_srv_alive) sim_server_stop();     /* kill + refork next start */
+        sim_release();
+        g_sim.state = S_IDLE;
+        g_sim.fails++;
+        g_sim.t_next = now + (g_sim.fails >= 5 ? 4.0 : 0.5);
+        if (g_sim.fails >= 5) {
+            sim_server_stop();
+            g_mode &= ~HUD_MODE_ENGINE;
+            hud_log("sim: engine disabled after %d failures", g_sim.fails);
+        }
+    } else if (s->rack != g_sim.rack && now - g_sim.t_start > 0.5) {
+        /* Only a new rack invalidates a running sim.  Cancelling on aim drag
+         * meant the path NEVER appeared while the player dragged. */
+        hud_sim_cancel();
+        g_sim.t_next = now + 0.2;
+    }
+}
 
 int hud_sim_poll(const HudSnap *s)
 {
@@ -935,10 +1213,9 @@ int hud_sim_poll(const HudSnap *s)
         if (s->array) hud_sim_probe_run();
         else g_probe_req = 1;   /* retry once the ball array is discovered */
     }
-    int kind, cand = 0;
+    int kind, cand = 0, want_prev = 0;
     const HSol *c = 0;
     double ux = 0.0, uy = 0.0, raw = 0.0;
-    int st, hb;
 
     {
         static int dbg = 0;
@@ -958,16 +1235,19 @@ int hud_sim_poll(const HudSnap *s)
     if (!g_step) g_step = scan_step((uintptr_t)hud_engine_base());
     if (!(g_mode & HUD_MODE_ENGINE) || !g_step) {
         hud_sim_cancel();
+        vb_reset(now);
         g_sim.stable = 0;
         return 0;
     }
     if (!s->have_gm || !s->have_array || !s->cue_ok || !hud_is_table((uintptr_t)s->table)) {
         hud_sim_cancel();
+        vb_reset(now);
         g_sim.stable = 0;
         return 0;
     }
     if (!table_at_rest(s)) {
         hud_sim_cancel();
+        vb_reset(now);
         g_sim.stable = 0;
         return 0;
     }
@@ -979,11 +1259,23 @@ int hud_sim_poll(const HudSnap *s)
         if (!g_srv_trusted && !g_srv_alive) srv_validate(s);
     }
 
+    want_prev = ((g_mode & HUD_MODE_PATH) && s->have_aim) ? 1 : 0;
+
+    /* A sim in flight is always finished first, whatever the aim is doing now. */
+    sim_finish(s, now, want_prev);
+    if (g_sim.state == S_RUNNING) return 0;
+
+    /* While the player is aiming, the verdict lanes have nothing to say about
+     * the current shot -- and if they kept publishing they would overwrite the
+     * preview's trace in the single display slot.  Stop them; the cached
+     * candidate lines stay on screen. */
+    if (want_prev) vb_reset(now);
+
     /* The player's own aim wins: while the stick is pulled, the preview is what
      * must be on screen.  The verdict layer answers when the stick is idle.
      * (Verdict priority here is what made "both" show the solver's shot while
      * the player was aiming something else.) */
-    if ((g_mode & HUD_MODE_PATH) && s->have_aim) {
+    if (want_prev) {
         kind = 0;
         ux = hud_cos(s->aim_rad);
         uy = hud_sin(s->aim_rad);
@@ -1000,6 +1292,13 @@ int hud_sim_poll(const HudSnap *s)
             g_sim.predictive = 0;
             g_sim.last_pull = raw;
         }
+    } else if ((g_mode & HUD_MODE_VERDICT) && g_srv_trusted) {
+        /* Three candidates, three children: they finish together instead of
+         * one after another, and none of them can block a preview because the
+         * preview owns the other server. */
+        vb_poll(s, now);
+        g_sim.stable = 0;
+        return 0;
     } else if (g_mode & HUD_MODE_VERDICT) {
         int n = hud_solve_rank(s, -1, 3, g_sim.cands);
         if (n <= 0) {
@@ -1031,71 +1330,6 @@ int hud_sim_poll(const HudSnap *s)
     else if (!key_eq(&pending, &g_sim.key)) {
         g_sim.key = pending;
         g_sim.stable = 0;
-    }
-
-    if (g_sim.state == S_RUNNING) {
-        /* The player's aim outranks a verdict in flight: while the stick is
-         * moving, a verdict about the previous direction is worthless, and
-         * making the preview wait out its whole shot is the lag you feel. */
-        if (g_sim.kind == 1 && pending.kind == 0) {
-            hud_sim_cancel();
-            g_sim.t_next = now;
-            return 0;
-        }
-        st = *(volatile int *)g_shm;
-        hb = *(volatile int *)(g_shm + 4);
-        if (hb != g_sim.hb_last) {
-            g_sim.hb_last = hb;
-            g_sim.hb_same = 0;
-            g_sim.t_hb = now;
-        }
-        if (st >= 0) {
-            harvest(st);
-            sim_done_add(&g_sim.key);  /* answered: do not re-run this key */
-            sim_release();
-            g_sim.state = S_IDLE;
-            g_sim.fails = 0;
-            g_sim.t_next = now + (g_sim.kind == 0 ? 0.04 : 0.12);
-            if (g_sim.kind == 1) {
-                int v = g_trace.verdict;
-                if (v == 1 || v == 3) {
-                    /* pot (done -- done-cache keeps this answer) or scratch:
-                     * move to the next candidate at base power */
-                    g_sim.raw_boost = 0.0;
-                    g_sim.cand = g_sim.cand + 1 < g_sim.ncand ? g_sim.cand + 1 : 0;
-                    g_sim.key.rack = 0;
-                } else if (c && c->raw + g_sim.raw_boost < 0.95) {
-                    /* missed short or unspecified: same aim, more power */
-                    g_sim.raw_boost += 0.3;
-                } else {
-                    /* maxed out and still no pot: next candidate */
-                    g_sim.raw_boost = 0.0;
-                    g_sim.cand = g_sim.cand + 1 < g_sim.ncand ? g_sim.cand + 1 : 0;
-                    g_sim.key.rack = 0;
-                }
-            }
-            return 0;
-        }
-        if ((now - g_sim.t_hb > 0.25 && now - g_sim.t_start > 0.4) ||
-            now - g_sim.t_start > 4.0) {
-            hud_log("sim: child stalled (hb=%d after %.1fs)", hb, now - g_sim.t_start);
-            if (g_srv_alive) sim_server_stop();     /* kill + refork next start */
-            sim_release();
-            g_sim.state = S_IDLE;
-            g_sim.fails++;
-            g_sim.t_next = now + (g_sim.fails >= 5 ? 4.0 : 0.5);
-            if (g_sim.fails >= 5) {
-                sim_server_stop();
-                g_mode &= ~HUD_MODE_ENGINE;
-                hud_log("sim: engine disabled after %d failures", g_sim.fails);
-            }
-        } else if (pending.rack != g_sim.key.rack && now - g_sim.t_start > 0.5) {
-            /* Only a new rack invalidates a running sim.  Cancelling on aim
-             * drag meant the path NEVER appeared while the player dragged. */
-            hud_sim_cancel();
-            g_sim.t_next = now + 0.2;
-        }
-        return 0;
     }
 
     /* Already simulated exactly this shot: the published trace is still the

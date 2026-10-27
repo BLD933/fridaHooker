@@ -618,7 +618,11 @@ static void draw_snap(const HudSnap *s, const HSol *sol, const HTrace *tr)
         }
         g_cand_tr[tr->cand] = *tr;
         g_cand_ok[tr->cand] = 1;
-        g_v_latest = tr->cand;
+        /* The lanes publish in parallel, so "last one in" would make all three
+         * take turns being highlighted.  Highlight the one that pots; before
+         * any pot, the first candidate that has an answer. */
+        if (tr->verdict == 1) g_v_latest = tr->cand;
+        else if (g_v_latest < 0) g_v_latest = tr->cand;
     } else if (tr && tr->key && tr->kind == 0 && tr->key != g_m_key) {
         /* a new rack shares no geometry with the old one: cut, do not morph */
         float m = (g_m_key && tr->rack == g_m_cur.rack) ? morph_m() : 1.0f;
