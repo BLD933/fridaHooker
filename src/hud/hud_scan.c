@@ -26,6 +26,11 @@ static uintptr_t g_gm, g_table, g_shot, g_holder, g_english;
 static int       g_last_group = -1;
 static uintptr_t g_array;
 static uintptr_t g_arr_table;   /* Table the adopted array belongs to */
+/* The array a finished match used.  A new rack is the same size allocation and
+ * almost always lands in the same malloc bin, so the old address is worth one
+ * validation -- and a +-2 MB window around it is worth one probe -- before
+ * anything sweeps the heap.  Kept across rescans on purpose. */
+static uintptr_t g_prev_arr;
 static int       g_have_gm, g_have_array;
 
 /* Several 16-slot arrays of ball pointers can exist: the engine keeps the live
@@ -784,6 +789,14 @@ static uintptr_t find_array(void)
             arr = scan_array_range(g_arena_lo, g_arena_hi, "arena", deadline, &cur);
             if (arr) return arr;
         }
+        /* 4 MB around the previous match's rack: same bin, usually the same
+         * pages, and it costs a fraction of a full pass. */
+        if (g_prev_arr) {
+            uintptr_t lo = g_prev_arr > (2u << 20) ? g_prev_arr - (2u << 20) : g_lo;
+            uintptr_t hi = g_prev_arr + (2u << 20);
+            arr = scan_array_range(lo, hi, "near last rack", deadline, &cur);
+            if (arr) return arr;
+        }
         if (g_table) {
             uintptr_t lo = g_table > (32u << 20) ? g_table - (32u << 20) : g_lo;
             uintptr_t hi = g_table + (32u << 20);
@@ -1012,6 +1025,14 @@ static void *discovery(void *arg)
         if (g_have_array && !g_arr_table && s.table) g_arr_table = s.table;
 
         if (g_have_gm) {
+            /* One validation before any scan: the rack of the last match is
+             * usually the same allocation, freed and handed back. */
+            if (!g_have_array && g_prev_arr && read_balls(g_prev_arr, &s) == 0) {
+                g_array = g_prev_arr;
+                g_have_array = 1;
+                g_arr_table = s.table;
+                hud_log("scan: array=%p (same as last match)", (void *)g_array);
+            }
             /* A learned chain costs two reads and beats every sweep. */
             if (!g_have_array && s.table) {
                 HudSnap tmp;
@@ -1061,6 +1082,7 @@ static void *discovery(void *arg)
                 }
                 if (g_have_array) {
                     g_cfg.array = g_array;
+                    g_prev_arr = g_array;
                     if (s.table) chain_learn(s.table, g_array);
                 }
             }
