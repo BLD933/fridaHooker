@@ -806,8 +806,10 @@ static void *discovery(void *arg)
             t_stat = now_s();
         }
         /* The render thread reads ball positions itself now; this loop only
-         * refreshes the slow state (gm, aim, group), so it can be brisk. */
-        usleep(20 * 1000);
+         * refreshes the slow state (gm, aim, group) and is the clock the sim
+         * debounce counts in, so its period is directly felt as lag: 8 ms
+         * makes two stable polls cost 16 ms instead of 40. */
+        usleep(8 * 1000);
     }
     return NULL;
 }

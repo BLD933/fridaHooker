@@ -36,6 +36,12 @@
  */
 #define TRACE_TICKS 1024
 #define TRACE_REC (2 * sizeof(double))
+
+/* Abort word: byte 12 of the header, unused by both the detached and the
+ * server page (status at +0, heartbeat at +4, finals at +16).  The parent sets
+ * it to 1 to make the child stop at the next tick instead of running the shot
+ * out -- a superseded preview should cost one tick, not 400 ms. */
+#define ABORT_OFF 12
 #define TRACE_OFF (16 + NBALLS * BALL)
 #define TRACE_BYTES (TRACE_TICKS * NBALLS * TRACE_REC)
 
@@ -205,6 +211,11 @@ static int child_step(unsigned long table,
         /* Heartbeat for the in-HUD stall detector (hud_sim.c polls shm+4).
          * Unused by the host verifier, which only reads shm+0. */
         *(volatile int *)(shm + 4) = ran;
+        /* Superseded: stop here.  The finals below are still the state at this
+         * tick, so a caller that ignores the abort cannot read uninitialised
+         * memory -- it just gets a short run. */
+        if (*(volatile int *)(shm + ABORT_OFF))
+            break;
         if (t >= 4) {
             int moving = 0;
             for (i = 0; i < NBALLS; i++) {
@@ -525,10 +536,24 @@ int step_loop_server_submit(unsigned long shm_addr,
     *(volatile unsigned long *)(shm + SRV_ARRAY_OFF) = array;
     *(volatile double *)(shm + SRV_DT_OFF) = dt;
     *(volatile int *)(shm + SRV_TICKS_OFF) = ticks;
+    *(volatile int *)(shm + ABORT_OFF) = 0;         /* clear a stale abort   */
     *(volatile int *)shm = -1;                      /* request in flight     */
     asm volatile("dmb ish" ::: "memory");
     seq = *(volatile int *)(shm + SRV_REQ_OFF) + 1;
     *(volatile int *)(shm + SRV_REQ_OFF) = seq;
+    asm volatile("dmb ish" ::: "memory");
+    return 0;
+}
+
+/* Ask the child serving this page to stop at its next tick.  Works for both
+ * the detached and the server page (same header layout).  The caller still
+ * waits for the status word to go non-negative: the child publishes the state
+ * it reached, and only then is the page safe to reuse. */
+int step_loop_abort(unsigned long shm_addr)
+{
+    if (!shm_addr)
+        return -3;
+    *(volatile int *)((unsigned char *)shm_addr + ABORT_OFF) = 1;
     asm volatile("dmb ish" ::: "memory");
     return 0;
 }

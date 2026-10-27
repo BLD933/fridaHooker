@@ -58,6 +58,7 @@ extern int step_loop_server_start(unsigned long table,
 extern int step_loop_server_submit(unsigned long shm_addr,
                                    const unsigned char *block,
                                    unsigned long array, double dt, int ticks);
+extern int step_loop_abort(unsigned long shm_addr);
 
 /* ---- big-core pinning -----------------------------------------------------
  * The sim child is pure compute; if the scheduler parks it on a LITTLE core
@@ -455,12 +456,25 @@ void hud_sim_cancel(void)
 {
     if (g_sim.state == S_RUNNING) {
         if (g_srv_alive && g_shm) {
-            /* The server child owns this run; wait it out (<= ~0.5 s) so a
-             * following submit can never harvest a stale result. */
+            /* The server child owns this run, and killing it would cost a fork.
+             * Ask it to stop at its next tick instead: the shot is abandoned,
+             * the page stays valid, the server keeps serving.  Without this a
+             * superseded sim held the lane for its full wall time, which is
+             * exactly the wait you feel when the aim moves during a verdict. */
             int tries = 0;
-            while (*(volatile int *)g_shm < 0 && tries++ < 500) {
+            step_loop_abort(g_hdr[0]);
+            while (*(volatile int *)g_shm < 0 && tries++ < 250) {
                 struct timespec ts = { 0, 1000000 };
                 nanosleep(&ts, 0);
+            }
+            if (*(volatile int *)g_shm < 0) {
+                /* The child never reached its abort check (a wedged tick, not
+                 * a slow one).  Killing it is the only way to keep the page
+                 * and the next request in step; the next start refolks. */
+                sim_server_stop();
+                hud_log("sim: cancel had to kill the server child");
+            } else {
+                *(volatile int *)(g_shm + 12) = 0;  /* re-arm for the next run */
             }
         } else {
             sim_release();
@@ -805,7 +819,8 @@ static void harvest(int ticks)
     {
         static int nlog;
         if (++nlog <= 3 || (nlog % 64) == 0)
-            hud_log("trace: paths=%d kind=%d ticks=%d", t.npaths, t.kind, ticks);
+            hud_log("trace: paths=%d kind=%d ticks=%d ms=%.1f", t.npaths, t.kind,
+                    ticks, (now_s() - g_sim.t_start) * 1000.0);
     }
 
     if (g_sim.kind == 1) {
@@ -814,6 +829,97 @@ static void harvest(int ticks)
                 t.verdict == 1 ? "pot" : t.verdict == 2 ? "other-pot" :
                 t.verdict == 3 ? "scratch" : "miss",
                 (unsigned)t.potted_mask, ticks);
+    }
+}
+
+/* ---- server bring-up --------------------------------------------------------
+ * The persistent server is the difference between ~35 ms and ~115 ms per sim:
+ * a fresh fork copies the game's page tables (~80 ms), a submit does not.  The
+ * probe's P5 is what proves a reused child byte-identical to a fresh fork, but
+ * waiting for someone to type "probe" meant the fast path was off by default --
+ * every normal launch ran fork-per-sim.  So run P5 once, by itself, the first
+ * time a rack is available.  It costs ~150 ms, once, and falls back to forks
+ * unchanged if the child disagrees. */
+static int g_srv_checked;
+
+static void srv_validate(const HudSnap *s)
+{
+    unsigned long hdr[2] = { 0, 0 };
+    volatile unsigned char *shm;
+    double fx[16] = { 0 }, fy[16] = { 0 };
+    double dev1 = 1.0, dev2 = 1.0;
+    int tk_f = 0, rc;
+
+    g_run_dt = 0;
+    rc = step_loop_server_start((unsigned long)s->table,
+                                (void (*)(unsigned long, void *, int))g_step, hdr);
+    if (rc != 0) {
+        hud_log("srv: start refused (%d)", rc);
+        return;
+    }
+    if (build(s, 1.0, 0.0, 0.5) < 0) {
+        hud_log("srv: no clones, staying with fork-per-sim");
+        step_loop_release(hdr);
+        return;
+    }
+    {
+        unsigned long dtb = 0;
+        unsigned long ref[2] = { 0, 0 };
+        memcpy(&dtb, &g_dt, sizeof(dtb));
+        if (sim_fork_detached((unsigned long)s->table,
+                              (void (*)(unsigned long, void *, int))g_step,
+                              SIM_CTX, (unsigned long)g_block,
+                              (unsigned long *)s->array, 600, dtb, ref) == 0) {
+            volatile unsigned char *shmr = (volatile unsigned char *)ref[0];
+            int tries = 0, st = -1;
+            while (tries++ < 400) {
+                st = *(volatile int *)shmr;
+                if (st >= 0) break;
+                { struct timespec ts = { 0, 5000000 }; nanosleep(&ts, 0); }
+            }
+            tk_f = st;
+            for (int i = 0; i < 16; i++) {
+                const unsigned char *b = (const unsigned char *)shmr + 16
+                                         + (size_t)i * SIM_BALL;
+                fx[i] = ld_f64(b + SIM_POS_OFF);
+                fy[i] = ld_f64(b + SIM_POS_OFF + 8);
+            }
+            step_loop_release(ref);
+        }
+    }
+    shm = (volatile unsigned char *)hdr[0];
+    for (int run = 0; run < 2 && tk_f > 0; run++) {
+        double dev = 0.0;
+        int tries = 0, st = -1;
+        if (build(s, 1.0, 0.0, 0.5) < 0) break;
+        step_loop_server_submit(hdr[0], g_block, (unsigned long)s->array, g_dt, 600);
+        while (tries++ < 400) {
+            st = *(volatile int *)shm;
+            if (st >= 0) break;
+            { struct timespec ts = { 0, 5000000 }; nanosleep(&ts, 0); }
+        }
+        for (int i = 0; i < 16 && st >= 0; i++) {
+            const unsigned char *b = (const unsigned char *)shm + 16
+                                     + (size_t)i * SIM_BALL;
+            double dx = ld_f64(b + SIM_POS_OFF) - fx[i];
+            double dy = ld_f64(b + SIM_POS_OFF + 8) - fy[i];
+            double d = __builtin_sqrt(dx * dx + dy * dy);
+            if (d > dev) dev = d;
+        }
+        if (run == 0) dev1 = dev; else dev2 = dev;
+    }
+    if (tk_f > 0 && dev1 < 0.001 && dev2 < 0.001) {
+        g_srv_trusted = 1;
+        g_srv_alive = 1;
+        g_hdr[0] = hdr[0];
+        g_hdr[1] = hdr[1];
+        g_shm = shm;
+        pin_pid(hdr[1]);
+        hud_log("srv: validated (dev=%.3f/%.3f) server pid=%lu", dev1, dev2, hdr[1]);
+    } else {
+        step_loop_release(hdr);
+        hud_log("srv: validation failed (ticks=%d dev=%.3f/%.3f), fork-per-sim",
+                tk_f, dev1, dev2);
     }
 }
 
@@ -864,6 +970,13 @@ int hud_sim_poll(const HudSnap *s)
         hud_sim_cancel();
         g_sim.stable = 0;
         return 0;
+    }
+
+    /* First rack of the session: prove the server once so every sim after this
+     * one is a submit instead of a fork.  Idle only -- it builds clones. */
+    if (!g_srv_checked && g_sim.state == S_IDLE) {
+        g_srv_checked = 1;
+        if (!g_srv_trusted && !g_srv_alive) srv_validate(s);
     }
 
     /* The player's own aim wins: while the stick is pulled, the preview is what
@@ -921,6 +1034,14 @@ int hud_sim_poll(const HudSnap *s)
     }
 
     if (g_sim.state == S_RUNNING) {
+        /* The player's aim outranks a verdict in flight: while the stick is
+         * moving, a verdict about the previous direction is worthless, and
+         * making the preview wait out its whole shot is the lag you feel. */
+        if (g_sim.kind == 1 && pending.kind == 0) {
+            hud_sim_cancel();
+            g_sim.t_next = now;
+            return 0;
+        }
         st = *(volatile int *)g_shm;
         hb = *(volatile int *)(g_shm + 4);
         if (hb != g_sim.hb_last) {
@@ -934,7 +1055,7 @@ int hud_sim_poll(const HudSnap *s)
             sim_release();
             g_sim.state = S_IDLE;
             g_sim.fails = 0;
-            g_sim.t_next = now + (g_sim.kind == 0 ? 0.1 : 0.25);
+            g_sim.t_next = now + (g_sim.kind == 0 ? 0.04 : 0.12);
             if (g_sim.kind == 1) {
                 int v = g_trace.verdict;
                 if (v == 1 || v == 3) {
@@ -982,7 +1103,7 @@ int hud_sim_poll(const HudSnap *s)
     if (sim_done_has(&pending)) return 0;
     /* Preview keys settle faster: 4 polls (~80 ms) so the line tracks the
      * stick; verdict keys keep the full 8-poll debounce. */
-    if (g_sim.stable < (pending.kind == 0 ? 4 : 8)) return 0;
+    if (g_sim.stable < (pending.kind == 0 ? 2 : 4)) return 0;
     if (now < g_sim.t_next) return 0;
     if (start(s, &pending, ux, uy, raw) != 0) {
         /* No cue struct to arm (ball in hand after a scratch) is not an engine
