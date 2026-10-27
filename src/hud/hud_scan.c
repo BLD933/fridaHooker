@@ -8,6 +8,7 @@
 
 #include <pthread.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -51,6 +52,48 @@ static ssize_t read_some(uintptr_t addr, void *dst, size_t len)
     struct iovec local = { dst, len };
     struct iovec remote = { (void *)addr, len };
     return process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+}
+
+/* Only touch pages that are resident right now.
+ *
+ * A sweep of the anonymous heap is dominated by page faults, not by memcmp:
+ * on this phone most of the 260 MB is swapped out, and reading it pages it
+ * back in -- the paging pressure that got the game killed by its own
+ * response-time watchdog.  mincore() is allowed for an unprivileged process
+ * and answers per page, so the sweep can walk only the hot part of the heap.
+ * The objects we look for (the gm, the live rack) are touched by the engine
+ * every frame and are therefore always resident, so skipping the rest does
+ * not lose them; when residency cannot be determined the whole range is
+ * returned unchanged and the old behaviour stands.
+ *
+ * Returns the length of the resident run that starts at addr (<= len). */
+static int g_filter_ok = 1;      /* cleared after a fruitless filtered pass */
+
+/* A full pass found nothing.  If it ran filtered, the next one runs
+ * unfiltered: a page that is cold right now may be the one holding the object,
+ * and skipping it must never be permanent. */
+static void filter_miss(void)
+{
+    g_filter_ok = !g_filter_ok;
+}
+
+static size_t resident_run(uintptr_t addr, size_t len)
+{
+    static unsigned char vec[4096];             /* 4 KB pages: 16 MB worth */
+    long pg = sysconf(_SC_PAGESIZE);
+    uintptr_t base;
+    size_t off, pages, i;
+
+    if (!g_filter_ok) return len;
+    if (pg <= 0) return len;
+    base = addr & ~(uintptr_t)(pg - 1);
+    off = (size_t)(addr - base);
+    pages = (off + len + (size_t)pg - 1) / (size_t)pg;
+    if (pages > sizeof(vec)) return len;
+    if (mincore((void *)base, pages * (size_t)pg, vec) != 0) return len;
+    for (i = off / (size_t)pg; i < pages; i++)
+        if (!(vec[i] & 1)) return i * (size_t)pg - off;
+    return len;
 }
 
 static void publish(const HudSnap *s)
@@ -243,12 +286,17 @@ static uintptr_t scan_gm(uintptr_t base, double budget)
             g_gm_map = i + 1;
             continue;                                  /* anon malloc arenas only */
         }
-        for (a = g_gm_at > m.start ? g_gm_at : m.start; a + 8 <= m.end;
-             a += sizeof(g_scratch)) {
+        for (a = g_gm_at > m.start ? g_gm_at : m.start; a + 8 <= m.end; ) {
             size_t n = (size_t)(m.end - a);
+            size_t run;
             ssize_t got;
             if (n > sizeof(g_scratch)) n = sizeof(g_scratch);
-            got = read_some(a, g_scratch, n);
+            /* Same residency filter as the rack sweep: a gm that the engine
+             * is using is in RAM, and the rest of the arena is not worth
+             * faulting back in. */
+            run = resident_run(a, n);
+            if (run < 8) { a += 4096; continue; }
+            got = read_some(a, g_scratch, run);
             if (got >= 8) {
                 for (size_t o = 0; o + 8 <= (size_t)got; o += 8) {
                     uintptr_t v;
@@ -257,13 +305,15 @@ static uintptr_t scan_gm(uintptr_t base, double budget)
                     if (validate_gm(a + o, base)) {
                         g_gm_map = -1;
                         g_gm_at = 0;
+                        g_filter_ok = 1;
                         hud_log("scan: gm=%p", (void *)(a + o));
                         return a + o;
                     }
                 }
             }
+            a += got > 0 ? (uintptr_t)got : 4096;
             if (now_s() > deadline) {
-                g_gm_at = a + (got > 0 ? (uintptr_t)got : sizeof(g_scratch));
+                g_gm_at = a;
                 g_gm_map = i;
                 return 0;
             }
@@ -275,6 +325,7 @@ static uintptr_t scan_gm(uintptr_t base, double budget)
     g_gm_map = -1;
     g_gm_at = 0;
     g_gm_wait = now_s() + 2.0;
+    filter_miss();
     return 0;
 }
 
@@ -374,16 +425,23 @@ static uintptr_t scan_array_range(uintptr_t lo, uintptr_t hi, const char *tag,
     uintptr_t a;
     unsigned it = 0;
     *cursor = lo;
-    for (a = lo; a + 128 <= hi; a += sizeof(g_scratch)) {
+    for (a = lo; a + 128 <= hi; ) {
         size_t n = (size_t)(hi - a);
+        size_t run;
         ssize_t got;
         /* Check by iteration count, not by address: lo is not page-aligned, so
          * an address test would never fire and this would scan the whole heap
          * in one call, stalling the discovery thread. */
         if ((++it & 15u) == 0 && now_s() > deadline) break;
         if (n > sizeof(g_scratch)) n = sizeof(g_scratch);
-        got = read_some(a, g_scratch, n);
-        if (got < 128) continue;
+        /* Skip what is swapped out instead of faulting it in. */
+        run = resident_run(a, n);
+        if (run < 128) {                     /* nothing hot in this window */
+            a += 4096;
+            continue;
+        }
+        got = read_some(a, g_scratch, run);
+        if (got < 128) { a += 4096; continue; }
         for (size_t o = 0; o + 128 <= (size_t)got; o += 8) {
             int nz = 0, ok = 1;
             for (int k = 0; k < 16; k++) {
@@ -405,6 +463,10 @@ static uintptr_t scan_array_range(uintptr_t lo, uintptr_t hi, const char *tag,
                 }
             }
         }
+        a += (uintptr_t)got;
+        /* A hole in the middle of a chunk: back up so a candidate that
+         * straddles the boundary is still read whole. */
+        if ((size_t)got < n && a > lo + 120) a -= 120;
     }
     *cursor = a;
     return 0;
@@ -628,6 +690,77 @@ static void note_arena(uintptr_t arr)
     }
 }
 
+/* ---- the chain from Table to the rack -------------------------------------
+ *
+ * The rack array is not an arbitrary heap object: the engine reaches it from
+ * the Table it is handed on every step, so one solved match is enough to learn
+ * the offset that points at it and every later match can follow the chain
+ * instead of sweeping 260 MB of heap.  The offset is a layout constant of the
+ * engine build, so it survives a table change (a new match); it is only
+ * re-learned if following it stops producing a valid rack.
+ * ------------------------------------------------------------------------- */
+static int       g_arr_hop;          /* 0 unknown, 1 deref, 2 double deref */
+static uintptr_t g_arr_off, g_arr_off2;
+
+static void chain_learn(uintptr_t table, uintptr_t arr)
+{
+    unsigned char buf[0x4000], blk[0x400];
+
+    if (!table || !arr || g_arr_hop) return;
+    if (hud_read(table, buf, sizeof(buf)) != 0) return;
+
+    for (size_t o = 0; o + 8 <= sizeof(buf); o += 8) {
+        uintptr_t v;
+        memcpy(&v, buf + o, 8);
+        if (v != arr) continue;
+        g_arr_hop = 1;
+        g_arr_off = o;
+        hud_log("scan: rack chain table+0x%zx -> array (no sweep next match)",
+                o);
+        return;
+    }
+    int tries = 0;
+    for (size_t o = 0; o + 8 <= sizeof(buf); o += 8) {
+        uintptr_t v;
+        memcpy(&v, buf + o, 8);
+        if (!heap_ptr(v) || v == arr) continue;
+        if (++tries > 64) break;        /* bounded: never a sweep of our own */
+        if (hud_read(v, blk, sizeof(blk)) != 0) continue;
+        for (size_t p = 0; p + 8 <= sizeof(blk); p += 8) {
+            uintptr_t w;
+            memcpy(&w, blk + p, 8);
+            if (w != arr) continue;
+            g_arr_hop = 2;
+            g_arr_off = o;
+            g_arr_off2 = p;
+            hud_log("scan: rack chain table+0x%zx -> +0x%zx -> array "
+                    "(no sweep next match)", o, p);
+            return;
+        }
+    }
+    hud_log("scan: no table->rack chain in 16 KB, keeping the sweep");
+}
+
+/* Follow the learned chain.  Returns the array only when the rack behind it
+ * still reads as a live rack, so a stale offset costs one bad read, not a
+ * wrong snapshot. */
+static uintptr_t chain_try(uintptr_t table, HudSnap *s)
+{
+    unsigned char b[8];
+    uintptr_t v;
+
+    if (!table || !g_arr_hop) return 0;
+    if (hud_read(table + g_arr_off, b, 8) != 0) return 0;
+    memcpy(&v, b, 8);
+    if (g_arr_hop == 2) {
+        if (!heap_ptr(v) || hud_read(v + g_arr_off2, b, 8) != 0) return 0;
+        memcpy(&v, b, 8);
+    }
+    if (!heap_ptr(v)) return 0;
+    if (read_balls(v, s) != 0) return 0;
+    return v;
+}
+
 /* Walk the maps from the TOP down. The heap grows upwards, so the objects a new
  * match allocates -- the rack -- sit in the newest mappings. Going down finds it
  * after a few MB instead of after a gigabyte, which also keeps the sweep from
@@ -700,6 +833,7 @@ static uintptr_t find_array(void)
     g_sweep_at = 0;
     g_sweep_bytes = 0;
     g_sweep_wait = now_s() + 5.0;
+    filter_miss();
     if (g_best) {
         uintptr_t r = g_best;
         int n = g_best_n;
@@ -878,6 +1012,18 @@ static void *discovery(void *arg)
         if (g_have_array && !g_arr_table && s.table) g_arr_table = s.table;
 
         if (g_have_gm) {
+            /* A learned chain costs two reads and beats every sweep. */
+            if (!g_have_array && s.table) {
+                HudSnap tmp;
+                uintptr_t a = chain_try(s.table, &tmp);
+                if (a) {
+                    g_array = a;
+                    g_have_array = 1;
+                    g_arr_table = s.table;
+                    hud_log("scan: array=%p (chain table+0x%zx)",
+                            (void *)a, g_arr_off);
+                }
+            }
             if (!g_have_array) {
                 int i;
                 for (i = 0; i < g_ncand; i++) {
@@ -913,7 +1059,10 @@ static void *discovery(void *arg)
                         }
                     }
                 }
-                if (g_have_array) g_cfg.array = g_array;
+                if (g_have_array) {
+                    g_cfg.array = g_array;
+                    if (s.table) chain_learn(s.table, g_array);
+                }
             }
             if (g_have_array) {
                 if (read_balls(g_array, &s) != 0) {
