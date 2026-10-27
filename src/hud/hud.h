@@ -100,7 +100,7 @@ typedef struct {
 /* The child records one [x,y] per ball per tick in a 268 KB shared ring. That
  * ring is read once, on the discovery thread, and decimated into this: the
  * render thread must never touch 268 KB per frame. */
-#define HUD_TRACE_MAXB 6     /* cue + target + up to four most-moved */
+#define HUD_TRACE_MAXB 16    /* one slot per ball: a path for every ball the shot moves */
 #define HUD_TRACE_MAXP 256   /* decimated points per ball (256 = one per tick for ~300-tick shots) */
 
 typedef struct {

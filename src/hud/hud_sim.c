@@ -155,6 +155,7 @@ static double    g_dt = 1.0 / 60.0;
  * 1/60 (the engine sub-steps internally), and it halves their wall time.
  * Verdict sims keep g_dt so the user-facing precision choice still applies. */
 static double    g_run_dt;               /* dt of the sim being built; 0 = g_dt */
+static int       g_last_build_rc;        /* build()'s verdict, for the failure policy */
 
 static volatile int g_probe_req;             /* set by hud_sim_probe() */
 static volatile int g_probe_render;          /* P3: clone once from render thread */
@@ -486,12 +487,43 @@ static int build(const HudSnap *s, double ux, double uy, double raw)
 {
     uint64_t ids[16];
     int cue_slot = -1, nparked = 0;
+    int donor = -1, next_id = 0;
+    int used[16];
     double v, vx, vy, scalar, sx, sy, sz;
 
     int rc;
     if (!s->array || !s->table || !g_step) return -1;
     rc = hud_live_structs(g_block, ids, 0);
     if (rc != 0) return rc;   /* real code: -2/-4 dead array, -5 bad halfwidth, ... */
+
+    /* The game NULLs the array slot of every potted ball, so a match in
+     * progress has fewer than 16 live structs.  The child still wants a full
+     * sixteen: a slot it does not get a copy for keeps whatever the last build
+     * left there, and a stale struct's scene pointers are exactly the kind of
+     * thing that faults the child.  Clone a live struct into each dead slot, so
+     * every pointer in the block is valid, give it an id no ball is using, and
+     * mark it off -- the loop below then parks it outside the rails. */
+    memset(used, 0, sizeof(used));
+    for (int i = 0; i < 16; i++) {
+        int32_t id = (int32_t)(int64_t)ids[i];
+        if (id < 0) continue;
+        if (donor < 0) donor = i;
+        if (id < 16) used[id] = 1;
+    }
+    if (donor < 0) return -3;
+    for (int i = 0; i < 16; i++) {
+        unsigned char *b = g_block + (size_t)i * SIM_BALL;
+        int32_t id;
+        if ((int32_t)(int64_t)ids[i] >= 0) continue;
+        memcpy(b, g_block + (size_t)donor * SIM_BALL, SIM_BALL);
+        while (next_id < 16 && used[next_id]) next_id++;
+        if (next_id >= 16) return -3;          /* 16 slots, one of them dead */
+        used[next_id] = 1;
+        id = next_id++;
+        ids[i] = (uint64_t)id;
+        st_i32(b + SIM_ID_OFF, id);
+        st_i32(b + SIM_STATE_OFF, 0);
+    }
 
     g_sim.nparked = 0;
     for (int i = 0; i < 16; i++) {
@@ -568,6 +600,7 @@ static int start(const HudSnap *s, const HSimKey *k, double ux, double uy, doubl
 
     g_run_dt = (k->kind == 0) ? (1.0 / 30.0) : g_dt;
     cue_slot = build(s, ux, uy, raw);
+    g_last_build_rc = cue_slot < 0 ? cue_slot : 0;
     if (cue_slot < 0) {
         hud_log("sim: cannot build the clones (%d)", cue_slot);
         return -1;
@@ -690,22 +723,23 @@ static void build_paths(HTrace *t, int ticks, int cue_slot)
         }
     }
 
-    /* The cue and the target always make the cut; the rest by displacement. */
+    /* Every ball the shot moves gets a line.  The ring already holds all 16 per
+     * tick; the old code pruned to the six most-moved, which is why only the
+     * cue, the target and a few neighbours ever had a path.  Order stays cue,
+     * solver target, then the rest: the renderer pairs morphs by id, so this
+     * only fixes draw order and keeps the log readable. */
     if (cue_slot >= 0) keep[nkeep++] = cue_slot;
     if (target_slot >= 0 && target_slot != cue_slot) keep[nkeep++] = target_slot;
-    while (nkeep < HUD_TRACE_MAXB) {
-        int best = -1;
-        for (int i = 0; i < 16; i++) {
-            int seen = 0, is_parked = 0, id;
-            for (int j = 0; j < nkeep; j++) if (keep[j] == i) seen = 1;
-            id = ld_i32(g_block + (size_t)i * SIM_BALL + SIM_ID_OFF);
-            for (int j = 0; j < g_sim.nparked; j++)
-                if (id == g_sim.parked[j]) is_parked = 1;
-            if (seen || is_parked) continue;
-            if (best < 0 || dist[i] > dist[best]) best = i;
-        }
-        if (best < 0 || dist[best] < 0.05) break;
-        keep[nkeep++] = best;
+    for (int i = 0; i < 16 && nkeep < HUD_TRACE_MAXB; i++) {
+        int seen = 0, is_parked = 0, id;
+        if (i == cue_slot || i == target_slot) continue;
+        for (int j = 0; j < nkeep; j++) if (keep[j] == i) seen = 1;
+        id = ld_i32(g_block + (size_t)i * SIM_BALL + SIM_ID_OFF);
+        for (int j = 0; j < g_sim.nparked; j++)
+            if (id == g_sim.parked[j]) is_parked = 1;
+        if (seen || is_parked) continue;
+        if (dist[i] < 0.05) continue;   /* stationary: a zero-length line is noise */
+        keep[nkeep++] = i;
     }
 
     for (int j = 0; j < nkeep; j++) {
@@ -734,7 +768,9 @@ static void build_paths(HTrace *t, int ticks, int cue_slot)
 
 static void harvest(int ticks)
 {
-    HTrace t;
+    /* 33 KB now that every ball gets a path: keep it off the stack.  harvest()
+     * only ever runs on the discovery thread. */
+    static HTrace t;
     int cue_slot = -1;
 
     memset(&t, 0, sizeof(t));
@@ -765,6 +801,12 @@ static void harvest(int ticks)
     build_paths(&t, ticks, cue_slot);
     publish_verdict(&t, ticks, cue_slot);
     trace_publish(&t);
+
+    {
+        static int nlog;
+        if (++nlog <= 3 || (nlog % 64) == 0)
+            hud_log("trace: paths=%d kind=%d ticks=%d", t.npaths, t.kind, ticks);
+    }
 
     if (g_sim.kind == 1) {
         hud_log("verdict: cand=%d target=%d pocket=%d engine=%s potted=%x ticks=%d",
@@ -943,6 +985,13 @@ int hud_sim_poll(const HudSnap *s)
     if (g_sim.stable < (pending.kind == 0 ? 4 : 8)) return 0;
     if (now < g_sim.t_next) return 0;
     if (start(s, &pending, ux, uy, raw) != 0) {
+        /* No cue struct to arm (ball in hand after a scratch) is not an engine
+         * fault: counting it would disable the engine for the rest of the
+         * match while the player is still placing the ball. */
+        if (g_last_build_rc == -3) {
+            g_sim.t_next = now + 0.5;
+            return 0;
+        }
         g_sim.fails++;
         g_sim.t_next = now + 0.5;
         if (g_sim.fails >= 5) {

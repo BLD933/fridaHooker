@@ -64,7 +64,8 @@ static void path_lerp(HPath *hp, const HPath *op, float m)
  * ball id).  dst may alias the previously displayed trace. */
 static void blend_into(HTrace *dst, const HTrace *b, float m)
 {
-    HTrace old = *dst;                  /* what was on screen */
+    static HTrace old;                  /* what was on screen (33 KB: not stack) */
+    old = *dst;
     *dst = *b;
     if (m >= 1.0f) return;
     for (int j = 0; j < dst->npaths; j++) {
@@ -444,6 +445,34 @@ static void state_restore(const GlSaved *s)
 
 /* ---- draw ----------------------------------------------------------------- */
 
+/* Standard pool colours by ball id.  0 is the cue (kept cyan so the player's
+ * own line stays distinct), 1-7 solids, 8 the black (drawn light grey: black on
+ * felt is invisible), 9-15 the stripes -- same hue as their solid, lightened. */
+static void ball_color(int id, float *r, float *g, float *b)
+{
+    static const float base[8][3] = {
+        { 0.20f, 0.90f, 1.00f },   /* 0 cue    */
+        { 1.00f, 0.85f, 0.15f },   /* 1 yellow */
+        { 0.15f, 0.35f, 1.00f },   /* 2 blue   */
+        { 0.90f, 0.15f, 0.15f },   /* 3 red    */
+        { 0.55f, 0.20f, 0.85f },   /* 4 purple */
+        { 1.00f, 0.50f, 0.10f },   /* 5 orange */
+        { 0.15f, 0.70f, 0.25f },   /* 6 green  */
+        { 0.60f, 0.15f, 0.20f },   /* 7 maroon */
+    };
+
+    if (id < 0) id = 0;
+    if (id == 8) { *r = *g = *b = 0.80f; return; }
+    *r = base[id % 8][0];
+    *g = base[id % 8][1];
+    *b = base[id % 8][2];
+    if (id >= 9) {              /* stripe: same hue, lighter */
+        *r = *r * 0.80f + 0.20f;
+        *g = *g * 0.80f + 0.20f;
+        *b = *b * 0.80f + 0.20f;
+    }
+}
+
 static void draw_snap(const HudSnap *s, const HSol *sol, const HTrace *tr)
 {
     GlSaved st;
@@ -591,7 +620,8 @@ static void draw_snap(const HudSnap *s, const HSol *sol, const HTrace *tr)
         g_cand_ok[tr->cand] = 1;
         g_v_latest = tr->cand;
     } else if (tr && tr->key && tr->kind == 0 && tr->key != g_m_key) {
-        float m = g_m_key ? morph_m() : 1.0f;
+        /* a new rack shares no geometry with the old one: cut, do not morph */
+        float m = (g_m_key && tr->rack == g_m_cur.rack) ? morph_m() : 1.0f;
         blend_into(&g_m_from, &g_m_cur, m);
         g_m_cur = *tr;
         g_m_key = tr->key;
@@ -617,8 +647,7 @@ static void draw_snap(const HudSnap *s, const HSol *sol, const HTrace *tr)
                 if (op) path_lerp(&hp, op, m);
             }
             is_cue = (hp.id == 0);
-            if (is_cue) { r = 0.2f; g = 0.9f; b = 1.0f; }
-            else        { r = 0.5f; g = 1.0f; b = 0.5f; }
+            ball_color(hp.id, &r, &g, &b);
             /* Predictive (stick not pulled): dimmer -- the assumed-power
              * path must not read as the real one. */
             a = tr->predictive ? 0.4f : 0.85f;
@@ -630,6 +659,20 @@ static void draw_snap(const HudSnap *s, const HSol *sol, const HTrace *tr)
                 x0 = x1; y0 = y1;
             }
             flush(g_u_color, r, g, b, a);
+            /* rest dot: where THIS ball stops.  A potted ball's path already
+             * ends in the pocket, so its dot would read as "stops here".  The
+             * cue keeps its own marker below (true rest position, absent on a
+             * scratch). */
+            if (!is_cue && hp.id >= 0 && hp.id < 16 &&
+                !(tr->potted_mask & (1 << hp.id))) {
+                float sx, sy;
+                float rb = (float)(HUD_R_BALL * 0.45 * (g_aff[1] + g_aff[3]) *
+                                   ((double)g_vp_w / 1600.0));
+                w2p(hp.xy[(hp.n - 1) * 2], hp.xy[(hp.n - 1) * 2 + 1], &sx, &sy);
+                g_nv = 0;
+                ring_px(sx, sy, rb, 18, 2.0f);
+                flush(g_u_color, r, g, b, a * 0.9f);
+            }
         }
         /* cue-ball rest marker: where THIS aim leaves the cue ball */
         if (!tr->cue_potted) {

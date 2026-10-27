@@ -134,13 +134,24 @@ int hud_live_structs(unsigned char *dst, uint64_t ids[16], int *n_out)
     }
 
     memset(seen, 0, sizeof(seen));
+    int live = 0;
     for (int i = 0; i < 16; i++) {
         unsigned char *b = dst + (size_t)i * HUD_BALL_SIZE;
         double hw = 0.0;
         uint64_t inst = 0;
         int32_t id = -1;
 
-        if (!ptrs[i]) { g_have_array = 0; return -3; }   /* step() would deref NULL */
+        /* A potted ball has no struct: the game NULLs its slot in the array.
+         * That is the normal state of a match in progress, not a dead array --
+         * rejecting it here is what disabled the engine mid-rack.  Keep the
+         * slot, tag it -1, and leave the caller to fill it (see build() in
+         * hud_sim.c, which clones a live struct so no pointer in the block is
+         * stale).  dst bytes for a skipped slot are untouched and meaningless. */
+        if (!ptrs[i]) {
+            if (ids) ids[i] = (uint64_t)-1;
+            continue;
+        }
+        live++;
         if (hud_read((uintptr_t)ptrs[i], b, HUD_BALL_SIZE) != 0) {
             g_have_array = 0;
             hud_log("live: ball slot %d unreadable, re-scanning", i);
@@ -157,7 +168,8 @@ int hud_live_structs(unsigned char *dst, uint64_t ids[16], int *n_out)
         seen[id] = 1;
         if (ids) ids[i] = (uint64_t)id;
     }
-    if (n_out) *n_out = 16;
+    if (n_out) *n_out = live;
+    if (!live) { g_have_array = 0; return -3; }
     return 0;
 }
 
