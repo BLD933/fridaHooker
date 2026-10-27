@@ -379,6 +379,21 @@ static int32_t q(double v, double scale)
     return (int32_t)(s < 0 ? s - 0.5 : s + 0.5);
 }
 
+/* The gauge reaches full speed before raw==1.  Measured on a real shot: the
+ * game fired with the gauge at 1.000 while our last sample read 0.991, and the
+ * cue still left at 868.9 == k (audit vpred=784.2 vact=868.9, aimdot=1.000).
+ * v = k(1-sqrt(1-raw)) has an infinite slope at 1, so that 0.9% sampling lag
+ * costs 11% of the speed -- which is exactly the "accuracy falls apart at full
+ * power" report.  Treat the top quantisation step as max: the preview then
+ * simulates the shot the game is about to take, and gauge jitter in that last
+ * step can no longer rebuild it at a different power. */
+static double raw_snap(double raw)
+{
+    if (raw >= 0.985) return 1.0;
+    if (raw < 0.0) return 0.0;
+    return raw;
+}
+
 static void key_from(const HudSnap *s, int kind, int cand, const HSol *c,
                      double ux, double uy, double raw, HSimKey *k)
 {
@@ -390,7 +405,7 @@ static void key_from(const HudSnap *s, int kind, int cand, const HSol *c,
     k->pocket = c ? c->pocket : -1;
     k->qux = q(ux, 700.0);                 /* ~0.08 degree steps */
     k->quy = q(uy, 700.0);
-    k->qraw = q(raw, 100.0);               /* 0.01 power steps */
+    k->qraw = q(raw_snap(raw), 100.0);     /* 0.01 power steps */
     k->qex = q(s->ex, 50.0);
     k->qey = q(s->ey, 50.0);
     k->qk = q(s->k_base, 10.0);
@@ -577,8 +592,7 @@ static int build(const HudSnap *s, double ux, double uy, double raw)
 
     /* takeShot: v = K * (1 - sqrt(1 - raw)), spin = K_spin * v / r scaled by the
      * english dot.  The direction is carried as a unit vector, so no atan2. */
-    if (raw < 0.0) raw = 0.0;
-    if (raw > 1.0) raw = 1.0;
+    raw = raw_snap(raw);
     v = s->k_base * (1.0 - __builtin_sqrt(1.0 - raw));
     vx = v * ux;
     vy = v * uy;
@@ -879,7 +893,7 @@ static struct {
     float    x[16], y[16];
     int      have[16];
     uint32_t potted;
-    double   raw, ux, uy, kbase;
+    double   raw, raw_fire, ux, uy, kbase;
     int      predictive;
     int      armed, was_rest;
     /* The game's own shot, sampled on the first tick the table moves: its
@@ -939,9 +953,9 @@ static void audit_report(const HudSnap *s)
          * predicted IS the shot that was taken, so the position error below is
          * the engine's; anything less and the preview was simply stale. */
         double vpred = g_audit.kbase * (1.0 - __builtin_sqrt(1.0 - g_audit.raw));
-        hud_log("audit: raw=%.2f pred=%d balls=%d gone=%d maxerr=%.2f "
+        hud_log("audit: raw=%.3f fire=%.3f pred=%d balls=%d gone=%d maxerr=%.2f "
                 "cue_along=%.2f cue_cross=%.2f aimdot=%.3f vpred=%.1f vact=%.1f",
-                g_audit.raw, g_audit.predictive ? 0 : 1, n, gone, maxerr,
+                g_audit.raw, g_audit.raw_fire, g_audit.predictive ? 0 : 1, n, gone, maxerr,
                 cue ? along : 0.0, cue ? cross : 0.0,
                 g_audit.have_shot ? g_audit.aimdot : 0.0, vpred, g_audit.sv);
     }
@@ -1344,6 +1358,7 @@ int hud_sim_poll(const HudSnap *s)
             g_audit.armed = 1;
             g_audit.have_shot = 0;
             g_audit.kbase = s->k_base;
+            g_audit.raw_fire = s->power_raw;
             for (int i = 0; i < 16; i++) {
                 if (s->b[i].id != 0 || s->b[i].state != 1) continue;
                 g_audit.svx = s->b[i].vx;
