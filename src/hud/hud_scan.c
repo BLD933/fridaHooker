@@ -32,6 +32,7 @@ static uintptr_t g_arr_table;   /* Table the adopted array belongs to */
  * anything sweeps the heap.  Kept across rescans on purpose. */
 static uintptr_t g_prev_arr;
 static int       g_have_gm, g_have_array;
+static int       g_fetch_tried;   /* --flags 8 install attempted */
 
 /* Several 16-slot arrays of ball pointers can exist: the engine keeps the live
  * one, and renderer/serialiser copies come and go. A copy validates once and is
@@ -997,6 +998,14 @@ static void *discovery(void *arg)
             t_verify = now_s();
         }
 
+        /* --flags 8: take the rack from the engine's own fetch instead of
+         * sweeping for it.  Installed once, and only if the instruction at the
+         * documented offset really is the documented instruction. */
+        if ((g_cfg.flags & 8u) && g_base && !g_fetch_tried) {
+            g_fetch_tried = 1;
+            hud_hook_fetch_install(g_base + HUD_FETCH_OFF);
+        }
+
         if (!g_have_gm && g_base) {
             g_gm = scan_gm(g_base, 0.4);
             if (g_gm) {
@@ -1035,6 +1044,18 @@ static void *discovery(void *arg)
         if (g_have_array && !g_arr_table && s.table) g_arr_table = s.table;
 
         if (g_have_gm) {
+            /* The fetch hook hands us the array the engine is dereferencing
+             * right now: no scan, no heuristic, and it is the live rack by
+             * construction. */
+            if (!g_have_array) {
+                uintptr_t a = hud_fetch_array();
+                if (a && read_balls(a, &s) == 0) {
+                    g_array = a;
+                    g_have_array = 1;
+                    g_arr_table = s.table;
+                    hud_log("scan: array=%p (fetch hook)", (void *)a);
+                }
+            }
             /* One validation before any scan: the rack of the last match is
              * usually the same allocation, freed and handed back. */
             if (!g_have_array && g_prev_arr && read_balls(g_prev_arr, &s) == 0) {

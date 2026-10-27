@@ -390,6 +390,113 @@ static int tier_c(uintptr_t entry, void *wrapper, void **real_out)
     return 1;
 }
 
+/* ---- fetch hook: the ball array without a scan ----------------------------
+ *
+ * physics_step materialises the rack array one instruction before the fetch:
+ *
+ *     +0x178  ldur x8, [x29, #-0x58]       ; array base, from a stack slot
+ *     +0x17C  ldr  x26, [x8, x27, lsl #3]  ; the ball          <- ball_fetch
+ *
+ * Nothing in memory points at the array -- it is produced by a getter and
+ * parked on the stack (docs/SIM-FUNCTION.md; a 1.87 GB scan found only our own
+ * copies).  So patch that single instruction with a 4-byte branch to a stub
+ * that records x8 and replays it: three instructions, sixteen times per step,
+ * which is cheaper than any sweep and the only in-process way to get the
+ * array at all.  The stub lives in its own RWX page within branch range and
+ * keeps the captured pointer at +0x800 of that page, because adrp cannot
+ * reach libhud's own data from the engine module.
+ */
+#define FETCH_INSN 0xF87B791Au           /* ldr x26, [x8, x27, lsl #3] */
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+static volatile uintptr_t g_fetch_arr;   /* written by the stub, read by scan */
+static int g_fetch_hooked;
+
+int hud_hook_fetch_install(uintptr_t fetch)
+{
+    uint32_t orig = 0, code[7];
+    uintptr_t page = 0, back, slot = (uintptr_t)&g_fetch_arr;
+    int i, k;
+
+    if (g_fetch_hooked) return 1;
+    if (!fetch || (fetch & 3)) return 0;
+    if (hud_read(fetch, &orig, 4) != 0) return 0;
+    if (orig != FETCH_INSN) {
+        hud_log("hook: fetch %p holds %08x, not ldr x26,[x8,x27,lsl#3]",
+                (void *)fetch, orig);
+        return 0;
+    }
+    /* A 4-byte b carries 26 bits of words, so the stub must live within
+     * 128 MB.  Everything near the fetch is mapped (the engine module is 70 MB
+     * and the heap sits either side), so a plain hint never lands in range --
+     * walk outwards with MAP_FIXED_NOREPLACE and take the first free page. */
+    for (i = 0; i < (1 << 27) && !page; i += 0x10000) {
+        uintptr_t cand[2];
+        int nc = 0;
+        if (fetch > (uintptr_t)i) cand[nc++] = (fetch - i) & ~(uintptr_t)0xFFF;
+        cand[nc++] = (fetch + i) & ~(uintptr_t)0xFFF;
+        for (k = 0; k < nc; k++) {
+            void *m = mmap((void *)cand[k], 4096, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                           -1, 0);
+            if (m == MAP_FAILED) continue;
+            if ((uintptr_t)m != cand[k]) { munmap(m, 4096); continue; }
+            page = (uintptr_t)m;
+            break;
+        }
+    }
+    if (!page) {
+        hud_log("hook: no free page within 128 MB of %p", (void *)fetch);
+        return 0;
+    }
+
+    /* The captured pointer lives in libhud's bss, not in the stub page: the
+     * page is made read-execute after the code is written, because an anon
+     * RWX mapping is exactly what AppDome watches for.  adrp cannot reach
+     * libhud from the engine module, so the address is materialised. */
+    back = fetch + 4;
+    code[0] = 0xD2800000u | (uint32_t)((slot & 0xFFFFu) << 5) | 17u;
+    code[1] = 0xF2A00000u | (uint32_t)(((slot >> 16) & 0xFFFFu) << 5) | 17u;
+    code[2] = 0xF2C00000u | (uint32_t)(((slot >> 32) & 0xFFFFu) << 5) | 17u;
+    code[3] = 0xF2E00000u | (uint32_t)(((slot >> 48) & 0xFFFFu) << 5) | 17u;
+    code[4] = 0xF9000228u;                       /* str x8, [x17]            */
+    code[5] = orig;                              /* the displaced ldr        */
+    code[6] = 0x14000000u |
+              (uint32_t)(((long)(back - (page + 24)) >> 2) & 0x03FFFFFF);
+    memcpy((void *)page, code, sizeof(code));
+    __builtin___clear_cache((char *)page, (char *)page + sizeof(code));
+    if (mprotect((void *)page, 4096, PROT_READ | PROT_EXEC) != 0) {
+        hud_log("hook: stub mprotect RX fail errno=%d", errno);
+        munmap((void *)page, 4096);
+        return 0;
+    }
+
+    if (mprotect((void *)(fetch & ~(uintptr_t)(getpagesize() - 1)),
+                 2 * (size_t)getpagesize(),
+                 PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        hud_log("hook: fetch mprotect fail errno=%d", errno);
+        munmap((void *)page, 4096);
+        return 0;
+    }
+    {
+        uint32_t br = 0x14000000u |
+                      (uint32_t)(((long)(page - fetch) >> 2) & 0x03FFFFFF);
+        memcpy((void *)fetch, &br, 4);
+        __builtin___clear_cache((char *)fetch, (char *)fetch + 4);
+    }
+    g_fetch_hooked = 1;
+    hud_log("hook: fetch %p -> stub %p (slot %p)", (void *)fetch,
+            (void *)page, (void *)slot);
+    return 1;
+}
+
+uintptr_t hud_fetch_array(void)
+{
+    if (!g_fetch_hooked) return 0;
+    return __atomic_load_n(&g_fetch_arr, __ATOMIC_RELAXED);
+}
+
 /* ---- install / revert ----------------------------------------------------- */
 
 /* The game calls the AOSP wrapper (/system/lib64/libEGL.so), not the vendor

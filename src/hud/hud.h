@@ -17,6 +17,10 @@
 #define HUD_K_BASE_OFF       0x4389170u   /* eng+ -> ptr -> double */
 #define HUD_K_SPIN_OFF       0x43895B0u   /* eng+ -> ptr -> double */
 
+/* physics_step + 0x17C: ldr x26, [x8, x27, lsl #3], x8 = the rack array.
+ * docs/SIM-FUNCTION.md, confirmed live on build 4035. */
+#define HUD_FETCH_OFF        0x3A94F50u
+
 #define HUD_GM_TABLE         0x400
 #define HUD_GM_SHOT          0x4D0
 #define HUD_GM_ENGLISH       0x4E0
@@ -211,6 +215,10 @@ int  hud_hook_slots(void);
 uintptr_t hud_hook_slot0(void);
 void hud_hook_set_engine_fallback(int on);
 void hud_hook_set_selftest(int on);
+/* Patch physics_step's ball fetch and report the rack array it dereferences.
+ * Returns the current value (0 until the engine runs a live rack). */
+int hud_hook_fetch_install(uintptr_t fetch);
+uintptr_t hud_fetch_array(void);
 unsigned hud_frame_count(void);
 
 /* ---- discovery ------------------------------------------------------------ */

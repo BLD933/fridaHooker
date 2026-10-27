@@ -69,6 +69,12 @@ Useful flags:
   separate "GL is broken" from "the solver has nothing to say"
 - `--remote <path>` load the payload under a second name (a second copy in the
   same process)
+- `--flags 8` take the rack from the engine's own ball fetch: a 4-byte branch
+  at `physics_step+0x17C` (`ldr x26,[x8,x27,lsl#3]`) into a stub that records
+  `x8` in the payload's bss and replays the displaced instruction.  Nothing is
+  scanned, and the array is the one the engine is dereferencing.  The stub page
+  is made RX after the code is written; the install refuses unless the
+  instruction at the offset is the documented one.
 - `--hunt LO,HI [--hunt-mode 0|1|2]` value-scan every writable mapping for a
   number in the range and log the hits. This is a debugging aid: the sweep
   faults in a lot of heap and has been observed to get the process killed, so
