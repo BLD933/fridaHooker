@@ -671,7 +671,11 @@ static int start(const HudSnap *s, const HSimKey *k, double ux, double uy, doubl
     g_sim.pocket = k->pocket;
     g_sim.hb_last = -1;
     g_sim.hb_same = 0;
-    g_sim.cur_raw = raw;
+    /* Store what the child was actually armed with, not the sampled value:
+     * build() snaps the top of the gauge, and the audit's vpred / the power
+     * marker must describe the run, or a full-power shot still reads as 0.99
+     * and looks 11% short when it is exact. */
+    g_sim.cur_raw = raw_snap(raw);
     g_sim.pv_cue_slot = cue_slot;
     g_sim.pv_nparked = g_sim.nparked;
     for (int i = 0; i < 16; i++) {
@@ -1346,9 +1350,16 @@ static void sim_finish(const HudSnap *s, double now, int want_prev)
             g_mode &= ~HUD_MODE_ENGINE;
             hud_log("sim: engine disabled after %d failures", g_sim.fails);
         }
-    } else if (s->rack != g_sim.rack && now - g_sim.t_start > 0.5) {
+    } else if (s->rack != g_sim.key.rack && now - g_sim.t_start > 0.5) {
         /* Only a new rack invalidates a running sim.  Cancelling on aim drag
-         * meant the path NEVER appeared while the player dragged. */
+         * meant the path NEVER appeared while the player dragged.
+         *
+         * Compare like with like: key.rack is the digest of the LIVE snapshot
+         * this sim was built from.  g_sim.rack is the digest of the CLONES,
+         * and those differ the moment a ball is parked off the table (potted
+         * balls move to x=H+12 with state forced to 1), so on any table with
+         * a pot the old comparison was true from the first tick and every
+         * verdict died at 0.5 s. */
         hud_sim_cancel();
         g_sim.t_next = now + 0.2;
     }
@@ -1575,7 +1586,8 @@ int hud_sim_poll(const HudSnap *s)
             }
         hud_log("sim: start kind=%s cand=%d target=%d raw=%.3f ticks<=%d "
                 "rack=%08x ex=%.2f ey=%.2f dir=%.4f,%.4f cue=%.2f,%.2f k=%.1f",
-                kind == 1 ? "verdict" : "preview", cand, pending.target, raw,
+                kind == 1 ? "verdict" : "preview", cand, pending.target,
+                g_sim.cur_raw,
                 /* start() chose this cap from g_run_dt; the old expression
                  * printed a fixed 8 s / 12 s that never matched what ran. */
                 (int)(10.0 / g_run_dt),

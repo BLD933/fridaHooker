@@ -635,9 +635,18 @@ static void draw_snap(const HudSnap *s, const HSol *sol, const HTrace *tr)
         if (tr->verdict == 1) g_v_latest = tr->cand;
         else if (g_v_latest < 0) g_v_latest = tr->cand;
     } else if (tr && tr->key && tr->kind == 0 && tr->key != g_m_key) {
-        /* a new rack shares no geometry with the old one: cut, do not morph */
-        float m = (g_m_key && tr->rack == g_m_cur.rack) ? morph_m() : 1.0f;
-        blend_into(&g_m_from, &g_m_cur, m);
+        if (g_m_key && tr->rack == g_m_cur.rack) {
+            /* Same rack: freeze what is on screen right now as the morph
+             * source, so a chained update does not snap. */
+            blend_into(&g_m_from, &g_m_cur, morph_m());
+        } else {
+            /* A new rack shares no geometry with the old one: cut, do not
+             * morph.  The draw pairs paths by ball id, and the ids do repeat
+             * across racks, so "from" has to be emptied -- passing m=1 to
+             * blend_into only made "from" the old rack, which the next 100 ms
+             * then dragged every ball from. */
+            g_m_from.npaths = 0;
+        }
         g_m_cur = *tr;
         g_m_key = tr->key;
         g_m_t0 = mono_s();
