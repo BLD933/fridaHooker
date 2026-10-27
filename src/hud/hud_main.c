@@ -12,7 +12,6 @@
 
 static HudCfg g_cfg;
 static int    g_booted;
-static int    g_pending;
 
 __attribute__((constructor))
 static void hud_init(void)
@@ -46,15 +45,21 @@ int hud_boot(HudCfg *cfg)
     hud_log("hud: boot base=%p gm=%p array=%p k=%.1f",
             (void *)(uintptr_t)g_cfg.engine_base, (void *)(uintptr_t)g_cfg.gm,
             (void *)(uintptr_t)g_cfg.array, g_cfg.k_base);
+    hud_gl_set_affine(g_cfg.affine);
     hud_hook_set_engine_fallback((g_cfg.flags & 1u) != 0);
     hud_hook_set_selftest((g_cfg.flags & 2u) != 0);
     hud_gl_set_marker((g_cfg.flags & 2u) != 0);
     hud_sim_set_step((uintptr_t)g_cfg.step);
     hud_mode_set(g_cfg.mode ? (int)g_cfg.mode : HUD_MODE_SOLVER);
-    hud_log("hud: mode=%s%s%s step=%p", (g_cfg.mode & HUD_MODE_SOLVER) ? "solver " : "",
-            (g_cfg.mode & HUD_MODE_PATH) ? "path " : "",
-            (g_cfg.mode & HUD_MODE_VERDICT) ? "verdict" : "",
-            (void *)(uintptr_t)g_cfg.step);
+    {
+        /* Log the mode that is actually in force: a host that sends mode=0
+         * gets the solver default, and the old line printed nothing at all. */
+        int m = hud_mode();
+        hud_log("hud: mode=%s%s%s step=%p", (m & HUD_MODE_SOLVER) ? "solver " : "",
+                (m & HUD_MODE_PATH) ? "path " : "",
+                (m & HUD_MODE_VERDICT) ? "verdict" : "",
+                (void *)(uintptr_t)g_cfg.step);
+    }
     if (g_cfg.flags & 4u) hud_sim_probe();
     hud_maps_refresh();
     g_booted = 1;                /* the scan thread installs the hook: a full
@@ -67,12 +72,11 @@ int hud_boot(HudCfg *cfg)
     return 0;
 }
 
+/* Called on every swap: a no-op once the discovery thread exists, and the
+ * retry path when pthread_create failed at boot. */
 void hud_scan_kick(void)
 {
-    if (g_booted && g_pending) {
-        g_pending = 0;
-        hud_scan_start(&g_cfg);
-    }
+    if (g_booted) hud_scan_start(&g_cfg);
 }
 
 __attribute__((visibility("default")))

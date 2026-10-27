@@ -10,7 +10,14 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+/* The log is append-only and a long session writes a line every few seconds,
+ * so without a cap it grows until the phone runs out of space (a 5 s status
+ * tick alone is ~35k lines a day).  Past 4 MB the file is started over: it is
+ * a diagnostic, and the recent lines are the ones worth keeping. */
+#define LOG_MAX_BYTES (4 * 1024 * 1024)
 
 static int  g_fd = -1;
 static char g_dir[160];
@@ -58,6 +65,13 @@ void hud_log_init(void)
     if (g_fd >= 0) return;
     if (!g_dir[0]) build_paths();
     g_fd = open(g_log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (g_fd >= 0) {
+        struct stat st;
+        if (fstat(g_fd, &st) == 0 && st.st_size > LOG_MAX_BYTES) {
+            close(g_fd);
+            g_fd = open(g_log, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        }
+    }
     if (g_fd < 0) {
         /* last resort: the world-readable tmp dir (works when the app is
          * running as root or the dir is group-writable) */

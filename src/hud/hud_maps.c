@@ -70,6 +70,7 @@ int hud_maps_refresh(void)
 
     g_nmaps = 0;
     g_pool_len = 0;
+    g_pool_full = 0;
     if (fd < 0) return -1;
     /* /proc/self/maps is a seq_file: one read() returns at most a page, so a
      * single 192 KB read silently parsed only the first 39 mappings -- which is
@@ -129,6 +130,12 @@ int hud_maps_parse(char *buf, size_t n)
         g_maps[g_nmaps].end = stop;
         g_maps[g_nmaps].off = off;
         g_maps[g_nmaps].prot = prot;
+        /* Clear the path first: this array is static and a refresh rewrites the
+         * path pool from offset 0, so an entry whose new path does not fit
+         * would otherwise keep last refresh's offset and resolve to whatever
+         * string now lives there -- a mapping silently renamed to another
+         * library. */
+        g_maps[g_nmaps].path_off = 0;
         if (*q) {
             size_t len = strlen(q) + 1;
             if (g_pool_len + len < PATH_POOL) {
@@ -226,6 +233,7 @@ static int elf_view(uintptr_t base, ElfView *v)
     if (hud_read(base, &eh, sizeof(eh)) != 0) return -1;
     if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0) return -1;
     if (eh.e_phoff == 0 || eh.e_phnum == 0 || eh.e_phnum > 128) return -1;
+    if (eh.e_phentsize < sizeof(Elf64_Phdr)) return -1;
 
     for (int i = 0; i < eh.e_phnum; i++) {
         uintptr_t pa = base + eh.e_phoff + (uintptr_t)i * eh.e_phentsize;

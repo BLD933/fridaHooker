@@ -187,6 +187,10 @@ int hud_solve_rank(const HudSnap *s, int target_bid, int max, HSol *out)
     int n = 0, grp = s->my_group, eight_ok = 0;
 
     if (!cue || cue->state != 1 || !out || max <= 0) return -1;
+    /* A zero k_base makes every raw 1.0 (ratio -> inf, clamped), so the solver
+     * would hand out full-power shots that the sim then arms at v=0.  The
+     * snapshot always carries a live value; refuse anything else. */
+    if (!(s->k_base > 1.0)) return -1;
     /* Unknown group: say nothing rather than point at the opponent's ball. */
     if (grp < 0) return -1;
 

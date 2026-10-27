@@ -248,6 +248,7 @@ uint64_t hud_digest_balls(const int32_t *id, const int32_t *st,
 int  hud_gl_draw(const HudSnap *s, const HSol *sol, const HTrace *tr);
 int  hud_gl_selftest(void);
 void hud_gl_set_marker(int on);
+void hud_gl_set_affine(const double *a);   /* HudCfg.affine: world -> pixels */
 void hud_gl_shutdown(void);
 
 #endif /* HUD_H */

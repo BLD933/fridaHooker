@@ -200,6 +200,17 @@ void hud_gl_set_marker(int on) { g_selftest_marker = on ? 1 : 0; }
 /* Refitted against measured ball centres (11 balls, residuals < 2 px). */
 static double g_aff[4] = { 799.808, 3.86762, 413.066, 3.90276 };
 
+/* The host fits the world->pixel transform per device and sends it in
+ * HudCfg.affine.  Nothing used to copy it in, so every device silently drew
+ * with the default fit -- correct on the phone it was measured on, off by a
+ * few pixels everywhere else. */
+void hud_gl_set_affine(const double *a)
+{
+    if (!a || !(a[1] > 0.1) || !(a[3] > 0.1)) return;
+    for (int i = 0; i < 4; i++) g_aff[i] = a[i];
+    hud_log("gl: affine off=%.3f,%.3f scale=%.5f,%.5f", a[0], a[2], a[1], a[3]);
+}
+
 /* The exported entry points carry the gl prefix; the struct fields do not. */
 #define LOAD(name) do { *(void **)(&gl.name) = dlsym(h, "gl" #name); \
     if (!gl.name) { hud_log("gl: missing gl%s", #name); return -1; } } while (0)
@@ -633,7 +644,10 @@ static void draw_snap(const HudSnap *s, const HSol *sol, const HTrace *tr)
     }
 
     /* --- the player's aim, morphed ------------------------------------- */
-    if (g_m_key && g_m_cur.kind == 0) {
+    /* The cached trace outlives a mode change, so it must be gated by the mode
+     * as well: switching to solver-only used to leave the last engine line on
+     * screen forever, because nothing else ever clears g_m_key. */
+    if (g_m_key && g_m_cur.kind == 0 && (hud_mode() & HUD_MODE_PATH)) {
         const HTrace *tr = &g_m_cur;
         float m = morph_m();
         for (int j = 0; j < tr->npaths; j++) {
@@ -691,7 +705,7 @@ static void draw_snap(const HudSnap *s, const HSol *sol, const HTrace *tr)
     }
 
     /* --- verdict candidates, all of them -------------------------------- */
-    for (int ci = 0; ci < 3; ci++) {
+    for (int ci = 0; ci < 3 && (hud_mode() & HUD_MODE_VERDICT); ci++) {
         const HTrace *ct;
         int latest;
         if (!g_cand_ok[ci]) continue;

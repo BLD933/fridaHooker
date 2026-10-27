@@ -215,33 +215,65 @@ static int validate_gm(uintptr_t gm, uintptr_t base)
     return 1;
 }
 
-static uintptr_t scan_gm(uintptr_t base)
+/* Resumable and time-budgeted.  Without a gm -- the lobby, the menu, a load
+ * screen -- the old version read every anonymous writable page again on every
+ * 8 ms poll: a whole-heap read 125 times a second, forever.  That is the same
+ * paging pressure that got the process killed by the response-time watchdog,
+ * so the scan now yields after 'budget' seconds, resumes from its cursor, and
+ * waits 2 s after a complete fruitless pass. */
+static int       g_gm_map = -1;     /* -1 = next call starts a new pass */
+static uintptr_t g_gm_at;
+static double    g_gm_wait;
+
+static uintptr_t scan_gm(uintptr_t base, double budget)
 {
     uintptr_t want = base + HUD_GM_CLASS_OFF;
     HudMapPub m;
-    double t0 = now_s();
+    double deadline = now_s() + budget;
 
-    for (int i = 0; hud_maps_iter(i, &m) == 0; i++) {
-        if (!(m.prot & 2)) continue;
-        if (m.path && m.path[0] == '/') continue;      /* anon malloc arenas only */
-        if (m.end - m.start < 0x1000) continue;
-        for (uintptr_t a = m.start; a + 8 <= m.end; a += sizeof(g_scratch)) {
+    if (now_s() < g_gm_wait) return 0;
+    if (g_gm_map < 0) g_gm_map = 0;
+
+    for (int i = g_gm_map; hud_maps_iter(i, &m) == 0; i++) {
+        uintptr_t a;
+        if (!(m.prot & 2) || (m.path && m.path[0] == '/') ||
+            (m.end - m.start) < 0x1000) {
+            g_gm_at = 0;
+            g_gm_map = i + 1;
+            continue;                                  /* anon malloc arenas only */
+        }
+        for (a = g_gm_at > m.start ? g_gm_at : m.start; a + 8 <= m.end;
+             a += sizeof(g_scratch)) {
             size_t n = (size_t)(m.end - a);
             ssize_t got;
             if (n > sizeof(g_scratch)) n = sizeof(g_scratch);
             got = read_some(a, g_scratch, n);
-            if (got <= 0) continue;
-            for (size_t o = 0; o + 8 <= (size_t)got; o += 8) {
-                uintptr_t v;
-                memcpy(&v, g_scratch + o, 8);
-                if (v != want) continue;
-                if (validate_gm(a + o, base)) {
-                    hud_log("scan: gm=%p in %.2fs", (void *)(a + o), now_s() - t0);
-                    return a + o;
+            if (got >= 8) {
+                for (size_t o = 0; o + 8 <= (size_t)got; o += 8) {
+                    uintptr_t v;
+                    memcpy(&v, g_scratch + o, 8);
+                    if (v != want) continue;
+                    if (validate_gm(a + o, base)) {
+                        g_gm_map = -1;
+                        g_gm_at = 0;
+                        hud_log("scan: gm=%p", (void *)(a + o));
+                        return a + o;
+                    }
                 }
             }
+            if (now_s() > deadline) {
+                g_gm_at = a + (got > 0 ? (uintptr_t)got : sizeof(g_scratch));
+                g_gm_map = i;
+                return 0;
+            }
         }
+        g_gm_at = 0;
+        g_gm_map = i + 1;
+        if (now_s() > deadline) return 0;
     }
+    g_gm_map = -1;
+    g_gm_at = 0;
+    g_gm_wait = now_s() + 2.0;
     return 0;
 }
 
@@ -410,13 +442,20 @@ static int pick_group(const HudSnap *s)
      * balls on the table is the one being cleared. Equal counts (7-7 after the
      * break, or 6-6) and a cleared group are ambiguous, so the previous answer
      * is kept instead of flipping the overlay from frame to frame. */
-    if (solids == 7 && stripes == 7) return 0;       /* open table: anything */
+    if (solids == 7 && stripes == 7) {               /* open table: anything */
+        g_sticky_group = 0;
+        return 0;
+    }
     if (solids > 0 && stripes > 0 && solids != stripes) {
         g_sticky_group = solids < stripes ? 1 : 2;
         return g_sticky_group;
     }
-    /* Balls have been potted, so the group is assigned, but the counts cannot
-     * tell us which side is ours. -1 makes the solver draw nothing. */
+    /* A tie (6-6, 5-5) cannot be read from the counts, but the group was
+     * decided earlier in this very rack: keep the last strict answer.  The old
+     * code returned -1 here, which blanked the ghost line for the whole 6-6
+     * stretch of a match.  The cache is cleared when the rack changes, so it
+     * can never leak into the next match. */
+    if (g_sticky_group == 1 || g_sticky_group == 2) return g_sticky_group;
     return -1;
 }
 
@@ -521,6 +560,11 @@ static int hunt_poll(double deadline)
 static int       g_sweep_map = -1;   /* -1 = sweep not started */
 static uintptr_t g_sweep_at;
 static uintptr_t g_sweep_bytes;
+/* The arena / near-table probes are the cheap way to find a new rack; they
+ * only make sense once per match.  They used to be function-local statics that
+ * nothing could reset, so after the first pass in a process they never ran
+ * again and every new match paid a full top-down heap sweep. */
+static int       g_sweep_announced, g_sweep_probe_done;
 /* A completed pass that found nothing means there is no rack yet (the lobby,
  * the menu, an opponent's turn).  Sweeping again immediately just re-reads
  * hundreds of MB for the same answer -- and on a low-memory device that
@@ -557,7 +601,16 @@ void hud_scan_rescan(void)
     g_ncand = 0;
     g_sweep_map = -1;
     g_sweep_at = 0;
+    g_sweep_bytes = 0;
     g_sweep_wait = 0.0;
+    g_sweep_announced = 0;
+    g_sweep_probe_done = 0;
+    g_best = 0;
+    g_best_n = 0;
+    g_sticky_group = 0;          /* a new rack decides its group from scratch */
+    g_gm_map = -1;               /* and look for its gm from the start */
+    g_gm_at = 0;
+    g_gm_wait = 0.0;
     hud_log("scan: re-scan requested");
 }
 
@@ -582,17 +635,16 @@ static uintptr_t find_array(void)
     HudMapPub m;
     uintptr_t arr, cur;
     double deadline = now_s() + 0.15;
-    static int announced, table_done;
 
     if (now_s() < g_sweep_wait) return 0;
 
-    if (!announced) {
-        announced = 1;
+    if (!g_sweep_announced) {
+        g_sweep_announced = 1;
         hud_log("scan: heap sweep start (%d maps)", hud_maps_count());
     }
 
-    if (!table_done) {
-        table_done = 1;
+    if (!g_sweep_probe_done) {
+        g_sweep_probe_done = 1;
         if (g_arena_lo && g_arena_hi > g_arena_lo) {
             arr = scan_array_range(g_arena_lo, g_arena_hi, "arena", deadline, &cur);
             if (arr) return arr;
@@ -723,7 +775,7 @@ static int read_aim(HudSnap *s)
 
 static void *discovery(void *arg)
 {
-    double t_verify = 0.0, t_kill = 0.0, t_stat = 0.0;
+    double t_verify = 0.0, t_kill = 0.0, t_stat = 0.0, t_maps = 0.0;
     (void)arg;
 
     /* Yield to the game, always.  This thread reads the whole heap looking for
@@ -755,6 +807,17 @@ static void *discovery(void *arg)
         HudSnap s;
         memset(&s, 0, sizeof(s));
 
+        /* The heap keeps growing: a long match allocates past the window this
+         * thread measured at boot, and heap_ptr() then rejects perfectly good
+         * ball pointers (the array "goes stale" for no reason).  Re-read the
+         * map table every 10 s -- it is a 2 MB read at most, and the cost is
+         * paid by this nice'd thread, not by the game. */
+        if (now_s() - t_maps > 10.0) {
+            hud_maps_refresh();
+            update_window();
+            t_maps = now_s();
+        }
+
         /* A hunt owns the thread while it runs: it is a debug aid and the game
          * state it is looking for must not be disturbed by our own scanning. */
         if (hunt_poll(now_s() + 0.4)) {
@@ -769,7 +832,7 @@ static void *discovery(void *arg)
         }
 
         if (!g_have_gm && g_base) {
-            g_gm = scan_gm(g_base);
+            g_gm = scan_gm(g_base, 0.4);
             if (g_gm) {
                 g_have_gm = 1;
                 g_cfg.gm = g_gm;
@@ -791,9 +854,9 @@ static void *discovery(void *arg)
             static uintptr_t arr_table;
             if (g_have_array && arr_table && s.table && s.table != arr_table) {
                 hud_log("scan: table changed, re-scanning for the rack");
-                g_have_array = 0;
-                g_array = 0;
-                g_ncand = 0;
+                /* Full reset, not just the array: the sweep cursor and the
+                 * cheap arena probe belong to the old match too. */
+                hud_scan_rescan();
             }
             if (g_have_array && s.table) arr_table = s.table;
         }
@@ -876,6 +939,13 @@ static void *discovery(void *arg)
             /* One sim at a time, on this thread: the render thread holds GL
              * state and must never be the one that forks. */
             hud_sim_poll(&s);
+        } else {
+            /* No gm: the match ended, or the game is in a menu.  Publish the
+             * loss -- the snapshot reader treats have_gm=0 as "nothing to
+             * draw".  Without this the render thread kept the last good
+             * snapshot forever and drew a rack that no longer existed. */
+            publish(&s);
+            hud_sim_poll(&s);
         }
 
         /* Give a fresh hook a long grace period: the game spends ~20 s on its
@@ -913,13 +983,26 @@ static void *discovery(void *arg)
 void hud_scan_start(const HudCfg *cfg)
 {
     pthread_t th;
-    if (g_started) return;
-    g_started = 1;
+    /* hud_boot and the per-frame kick can both get here, from different
+     * threads.  Claim the slot atomically, or two discovery threads run and
+     * every rack is simulated twice. */
+    if (__atomic_exchange_n(&g_started, 1, __ATOMIC_ACQ_REL)) return;
     if (cfg) g_cfg = *cfg;
     if (pthread_create(&th, NULL, discovery, NULL) == 0) {
         pthread_detach(th);
     } else {
-        hud_log("scan: pthread_create failed");
+        __atomic_store_n(&g_started, 0, __ATOMIC_RELEASE);
+        /* Leave g_started clear so hud_scan_kick() retries from the next
+         * swap.  It used to be set before the call, so one EAGAIN at boot
+         * meant the overlay never ran at all.  Throttle the log: the kick is
+         * per frame, and a persistent failure must not write 60 lines a
+         * second. */
+        static double t_retry;
+        double now = now_s();
+        if (now - t_retry > 2.0) {
+            t_retry = now;
+            hud_log("scan: pthread_create failed, retrying");
+        }
     }
 }
 

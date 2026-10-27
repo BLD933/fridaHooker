@@ -458,6 +458,11 @@ static int sim_done_has(const HSimKey *k)
 
 static int g_srv_trusted;                    /* P5 passed: reuse one child */
 static int g_srv_alive;                      /* server child is running    */
+/* A reused child keeps engine globals mutated by its earlier runs; P5 proved
+ * that harmless at boot, but a 65-unit run-to-run deviation was measured once
+ * after a long session.  Bound the drift by recycling the child. */
+#define SRV_MAX_RUNS 64
+static int g_srv_runs;
 
 static void sim_release(void)
 {
@@ -694,6 +699,7 @@ static int start(const HudSnap *s, const HSimKey *k, double ux, double uy, doubl
             rc = step_loop_server_submit(g_hdr[0], g_block,
                                          (unsigned long)s->array,
                                          g_run_dt ? g_run_dt : g_dt, ticks);
+        if (rc == 0) g_srv_runs++;
         if (rc != 0) {
             hud_log("sim: server submit refused (%d)", rc);
             sim_release();
@@ -733,7 +739,8 @@ static void publish_verdict(HTrace *t, int ticks, int cue_slot,
     }
     scratch = (potted_mask & 1) ? 1 : 0;
     if (scratch) verdict = 3;
-    else if (t->target >= 0 && (potted_mask & (1 << t->target))) verdict = 1;
+    else if (t->target >= 0 && t->target < 16 && (potted_mask & (1 << t->target)))
+        verdict = 1;
     else if (potted_mask & ~1) verdict = 2;
     else verdict = 0;
 
@@ -801,7 +808,10 @@ static void build_paths(HTrace *t, int ticks, int cue_slot,
     for (int j = 0; j < nkeep; j++) {
         int slot = keep[j];
         HPath *hp = &t->p[j];
-        int stride = ticks / (HUD_TRACE_MAXP - 1);
+        /* Ceiling division, so the samples always span the whole shot.  Floor
+         * (600/255 = 2) fitted 301 samples into a 256-point path by dropping
+         * the tail -- the line stopped short and then jumped to the end. */
+        int stride = (ticks + HUD_TRACE_MAXP - 2) / (HUD_TRACE_MAXP - 1);
         int n = 0;
         if (stride < 1) stride = 1;
         hp->id = ids[slot];
@@ -815,6 +825,21 @@ static void build_paths(HTrace *t, int ticks, int cue_slot,
             hp->xy[n * 2] = (float)x;
             hp->xy[n * 2 + 1] = (float)y;
             n++;
+        }
+        /* The stride stops short of the last tick whenever the shot is longer
+         * than HUD_TRACE_MAXP samples (600 ticks / stride 2 = 300 > 256), so
+         * the drawn path ended ~15% before the ball actually stopped.  Always
+         * keep the final sample; the table-edge test above still applies. */
+        if (n > 0 && n < HUD_TRACE_MAXP) {
+            const unsigned char *rec = ring +
+                ((size_t)ticks * SIM_NBALLS + (size_t)slot) * SIM_TRACE_REC;
+            double x = ld_f64(rec), y = ld_f64(rec + 8);
+            if (x <= HUD_HL + 8.0 && x >= -HUD_HL - 8.0 &&
+                y <= HUD_HW + 8.0 && y >= -HUD_HW - 8.0) {
+                hp->xy[n * 2] = (float)x;
+                hp->xy[n * 2 + 1] = (float)y;
+                n++;
+            }
         }
         if (n < 2) { hp->n = 0; hp->id = -1; continue; }
         hp->n = n;
@@ -987,6 +1012,7 @@ typedef struct {
 
 static VbLane   g_vb[VB_N];
 static HSol     g_vb_sol[VB_N];
+static int      g_vb_n;      /* ranked candidates for g_vb_rack */
 static uint64_t g_vb_rack;
 
 /* Abandon a lane's run without losing its server: same abort word the preview
@@ -1026,11 +1052,11 @@ static int vb_start(VbLane *L, const HudSnap *s, int cand)
 {
     const HSol *c = &g_vb_sol[cand];
     double ux = c->dx, uy = c->dy;
-    double raw = c->raw + L->boost;
+    /* Same snap the sim itself applies (see raw_snap): keep L->raw equal to
+     * the value the child is actually armed with, or the gauge marker and the
+     * "power maxed" test disagree with the run. */
+    double raw = raw_snap(c->raw + L->boost);
     int cue_slot, ticks, rc;
-
-    if (raw < 0.0) raw = 0.0;
-    if (raw > 1.0) raw = 1.0;
 
     g_run_dt = g_dt;
     cue_slot = build(s, ux, uy, raw);
@@ -1096,12 +1122,20 @@ static int harvest_lane(VbLane *L, int ticks)
 
 static void vb_poll(const HudSnap *s, double now)
 {
-    int n = hud_solve_rank(s, -1, VB_N, g_vb_sol);
+    /* Rank once per rack, not once per poll.  Re-ranking every 8 ms was pure
+     * waste, and worse: when the order changed under a lane in flight, the
+     * lane kept its old done/boost state for a different candidate, so a
+     * freshly ranked shot could be skipped as "already answered".  A new
+     * ranking now resets the lanes with it. */
+    if (s->rack != g_vb_rack) {
+        vb_reset(now);
+        g_vb_rack = s->rack;
+        g_vb_n = hud_solve_rank(s, -1, VB_N, g_vb_sol);
+        if (g_vb_n < 0) g_vb_n = 0;
+    }
+    if (g_vb_n <= 0) return;
 
-    if (n <= 0) { vb_reset(now); return; }
-    if (s->rack != g_vb_rack) { vb_reset(now); g_vb_rack = s->rack; }
-
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < g_vb_n; i++) {
         VbLane *L = &g_vb[i];
 
         if (L->state == 1) {
@@ -1327,12 +1361,27 @@ int hud_sim_poll(const HudSnap *s)
 
     if (g_probe_req) {
         g_probe_req = 0;
-        if (s->array) hud_sim_probe_run();
-        else g_probe_req = 1;   /* retry once the ball array is discovered */
+        /* Only from idle: the probe builds clones and submits to the live
+         * server page, which would corrupt a sim that is already in flight. */
+        if (s->array && g_sim.state == S_IDLE) hud_sim_probe_run();
+        else g_probe_req = 1;
     }
     int kind, cand = 0, want_prev = 0;
     const HSol *c = 0;
     double ux = 0.0, uy = 0.0, raw = 0.0;
+
+    if (!s->have_gm) {
+        /* No gm: the match ended or the game is in a menu.  Nothing to
+         * simulate, and leaving the audit armed would judge the next match's
+         * first rest against this one's shot.  Returning before the dbg log
+         * also keeps that line out of the lobby. */
+        g_audit.armed = 0;
+        g_audit.was_rest = 0;
+        hud_sim_cancel();
+        vb_reset(now);
+        g_sim.stable = 0;
+        return 0;
+    }
 
     {
         static int dbg = 0;
@@ -1378,7 +1427,16 @@ int hud_sim_poll(const HudSnap *s)
         g_audit.was_rest = rest;
     }
 
-    if (!g_step) g_step = scan_step((uintptr_t)hud_engine_base());
+    /* The prologue scan reads 1.5 KB of the engine image; when the base is
+     * wrong it fails every time, and this runs at the poll rate (125 Hz), so
+     * an unthrottled retry filled hud.log with "no step prologue" lines. */
+    if (!g_step) {
+        static double t_scan;
+        if (now - t_scan > 5.0) {
+            t_scan = now;
+            g_step = scan_step((uintptr_t)hud_engine_base());
+        }
+    }
     if (!(g_mode & HUD_MODE_ENGINE) || !g_step) {
         hud_sim_cancel();
         vb_reset(now);
@@ -1403,6 +1461,13 @@ int hud_sim_poll(const HudSnap *s)
     if (!g_srv_checked && g_sim.state == S_IDLE) {
         g_srv_checked = 1;
         if (!g_srv_trusted && !g_srv_alive) srv_validate(s);
+    }
+    /* Idle recycle: the next start forks a clean child (one fork, and never
+     * in the middle of a preview). */
+    if (g_srv_alive && g_sim.state == S_IDLE && g_srv_runs >= SRV_MAX_RUNS) {
+        sim_server_stop();
+        g_srv_runs = 0;
+        hud_log("sim: server recycled after %d runs", SRV_MAX_RUNS);
     }
 
     want_prev = ((g_mode & HUD_MODE_PATH) && s->have_aim) ? 1 : 0;
@@ -1511,7 +1576,9 @@ int hud_sim_poll(const HudSnap *s)
         hud_log("sim: start kind=%s cand=%d target=%d raw=%.3f ticks<=%d "
                 "rack=%08x ex=%.2f ey=%.2f dir=%.4f,%.4f cue=%.2f,%.2f k=%.1f",
                 kind == 1 ? "verdict" : "preview", cand, pending.target, raw,
-                (int)((kind == 1 ? 12.0 : 8.0) / g_dt),
+                /* start() chose this cap from g_run_dt; the old expression
+                 * printed a fixed 8 s / 12 s that never matched what ran. */
+                (int)(10.0 / g_run_dt),
                 (unsigned)(pending.rack & 0xffffffffu), s->ex, s->ey,
                 ux, uy, cue_x, cue_y, s->k_base);
     }
@@ -1813,7 +1880,10 @@ void hud_sim_probe_run(void)
             for (int run = 0; run < 2 && tk_f > 0; run++) {
                 double dev = 0.0;
                 int tries = 0, stx = -1;
-                if (build(&s, 1.0, 0.0, 0.5) < 0) break;
+                /* One build for all three runs.  Rebuilding re-reads the live
+                 * ball positions, so a settling table feeds the reference and
+                 * the server different racks and the probe measures the input
+                 * instead of the child. */
                 step_loop_server_submit(hdr5[0], g_block, (unsigned long)s.array,
                                         g_dt, 600);
                 shm5 = (volatile unsigned char *)hdr5[0];
