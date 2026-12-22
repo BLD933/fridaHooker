@@ -653,6 +653,17 @@ static int       g_sweep_announced, g_sweep_probe_done;
  * hundreds of MB for the same answer -- and on a low-memory device that
  * paging is what starves the game. */
 static double    g_sweep_wait;
+/* Consecutive empty arena passes.  The arena pass is the one that matters: a
+ * new match allocates its rack at the top of the newest libc arena, so the
+ * top-down arena walk meets it after a few MB.  The full-heap pass does not:
+ * on this device the writable anonymous mappings are 1.8 GB, which is minutes
+ * of scanning, and the pass that started on the menu used to run to the end
+ * before the arenas were looked at again -- so a match that started after it
+ * never got a second cheap look and the HUD sat with no rack until the host
+ * handed one over.  Retry the arenas first; pay for the full walk only after
+ * several empty passes. */
+static int       g_arena_miss;
+#define ARENA_RETRIES 6
 /* Best candidate seen in this pass.  The heap holds several blocks that look
  * like a rack array but hold a partial set of balls (one was 12 of 16, ids
  * 0-11 with four NULL slots), and the sweep met it before the real one.  Keep
@@ -690,6 +701,7 @@ void hud_scan_rescan(void)
     g_sweep_announced = 0;
     g_sweep_probe_done = 0;
     g_arena_only = 1;            /* a new rack: try the arenas first again */
+    g_arena_miss = 0;
     g_best = 0;
     g_best_n = 0;
     g_sticky_group = 0;          /* a new rack decides its group from scratch */
@@ -870,7 +882,22 @@ static uintptr_t find_array(void)
         if (now_s() > deadline) return 0;
     }
     if (g_arena_only) {
-        /* The arenas came up empty: sweep everything else, once. */
+        /* An empty arena pass means there is no rack *yet*.  Look again before
+         * escalating: the rack a new match allocates lands at the top of the
+         * newest arena, and the cheap probes (known arena, last rack, around
+         * the table) are re-armed with it.  Escalating to the full heap walk
+         * on the first miss is what left the HUD rackless when the menu was
+         * swept at boot and the match began a minute later. */
+        if (++g_arena_miss < ARENA_RETRIES) {
+            g_sweep_map = -1;
+            g_sweep_at = 0;
+            g_sweep_probe_done = 0;     /* cheap probes first, then arenas */
+            g_sweep_wait = now_s() + 2.0;
+            hud_log("scan: arena pass %d empty, retrying", g_arena_miss);
+            return 0;
+        }
+        /* Several empty passes: sweep everything else, once. */
+        g_arena_miss = 0;
         g_arena_only = 0;
         g_sweep_map = hud_maps_count() - 1;
         g_sweep_at = 0;
@@ -881,6 +908,12 @@ static uintptr_t find_array(void)
     g_sweep_at = 0;
     g_sweep_bytes = 0;
     g_sweep_wait = now_s() + 5.0;
+    /* A full walk found nothing.  The next look is the cheap one again: the
+     * arena probe is where a new match's rack appears, and it costs a fraction
+     * of another 1.8 GB pass. */
+    g_arena_only = 1;
+    g_sweep_probe_done = 0;
+    g_arena_miss = 0;
     filter_miss();
     if (g_best) {
         uintptr_t r = g_best;
@@ -1173,11 +1206,17 @@ static void *discovery(void *arg)
                         }
                     }
                 }
-                if (g_have_array) {
-                    g_cfg.array = g_array;
-                    g_prev_arr = g_array;
-                    if (s.table) chain_learn(s.table, g_array);
-                }
+            }
+            /* Whatever route produced the array -- host file, hardware
+             * capture, fetch hook, last match, learned chain, sweep -- teach
+             * the chain from it.  Learning only inside the sweep branch meant
+             * a host-captured rack (the normal way in) never taught the chain,
+             * so every later match paid for a full heap scan that this device
+             * cannot afford: 1.9 GB of writable mappings, minutes per pass. */
+            if (g_have_array) {
+                g_cfg.array = g_array;
+                g_prev_arr = g_array;
+                if (s.table) chain_learn(s.table, g_array);
             }
             if (g_have_array) {
                 if (read_balls(g_array, &s) != 0) {

@@ -11,17 +11,26 @@
 #include <stddef.h>
 
 /* ---- game layout (engine-base relative) ---------------------------------- */
-#define HUD_GM_CLASS_OFF     0x47375C0u
-#define HUD_TABLE_CLASS_OFF  0x4CC5AF8u
-#define HUD_CUE_CLASS_OFF    0x4E66670u
-#define HUD_K_BASE_OFF       0x4389170u   /* eng+ -> ptr -> double */
-#define HUD_K_SPIN_OFF       0x43895B0u   /* eng+ -> ptr -> double */
+/* Build 56.34.0 / versionCode 4064, measured live 2026-11-07 on pid 18128 and
+ * re-confirmed on pid 358.  The previous values are kept in the comment because
+ * the deltas are the useful part: GM_CLASS moved -2.9 MB while TABLE_CLASS
+ * moved +1.1 MB, i.e. these are vtable addresses in a data segment that is
+ * re-laid-out per build, in no fixed relationship to each other. They are NOT
+ * safe to derive from one another; each must be re-measured or resolved at
+ * runtime from a live object's vptr. */
+#define HUD_GM_CLASS_OFF     0x4463200u   /* was 0x47375C0 */
+#define HUD_TABLE_CLASS_OFF  0x4dccfa0u   /* was 0x4CC5AF8 */
+#define HUD_CUE_CLASS_OFF    0x4E66670u   /* unchanged on 4064 (7/8 code slots) */
+#define HUD_K_BASE_OFF       0x4389170u   /* eng+ -> ptr -> double (NOT re-verified) */
+#define HUD_K_SPIN_OFF       0x43895B0u   /* eng+ -> ptr -> double (NOT re-verified) */
 
 /* physics_step + 0x17C: ldr x26, [x8, x27, lsl #3], x8 = the rack array.
- * docs/SIM-FUNCTION.md, confirmed live on build 4035. */
-#define HUD_FETCH_OFF        0x3A94F50u
+ * The absolute address moves every build (4064: 0x3b5fb98), but the offset
+ * inside the step held across the 4035->4064 update and the fetch is found by
+ * disassembly anyway (predict_shot.find_step_and_fetch). docs/SIM-FUNCTION.md. */
+#define HUD_FETCH_OFF        0x3b5fb98u
 
-#define HUD_GM_TABLE         0x400
+#define HUD_GM_TABLE         0x408        /* was 0x400; +0x400 now holds another obj */
 #define HUD_GM_SHOT          0x4D0
 #define HUD_GM_ENGLISH       0x4E0
 /* Measured live (game/shot_state.py): the shot object holds the aim through a
@@ -39,8 +48,13 @@
 #define HUD_BALL_POS         0x20
 #define HUD_BALL_VEL         0x30
 #define HUD_BALL_SPIN        0x48
-#define HUD_BALL_STATE       0xA4
-#define HUD_BALL_ID          0xA8
+/* Everything from the group field down shifted +8 on build 4064. The three
+ * fields are now contiguous int32s at +0xA8/+0xAC/+0xB0 and were verified by
+ * reading a live 16-ball rack: ids came back 0..15 in slot order, and the
+ * group values were 0 (cue), 1 (solids), 2 (stripes), 4 (the eight). */
+#define HUD_BALL_GROUP       0xA8    /* was 0xA0: 0 cue, 1 solids, 2 stripes, 4 eight */
+#define HUD_BALL_STATE       0xAC    /* was 0xA4 */
+#define HUD_BALL_ID          0xB0    /* was 0xA8 */
 
 /* ---- table constants (game/aim_solver.py) -------------------------------- */
 #define HUD_HL        127.0

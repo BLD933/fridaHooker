@@ -40,8 +40,11 @@
 #define SIM_TRACE_REC   16
 #define SIM_TRACE_TICKS 1024
 
-#define SIM_STATE_OFF   0xA4
-#define SIM_ID_OFF      0xA8
+/* The ball struct's tail fields moved +8 on build 4064; these must track
+ * hud.h's HUD_BALL_STATE / HUD_BALL_ID.  Kept as locals because the sim works
+ * on raw byte blocks rather than the parsed HBall. */
+#define SIM_STATE_OFF   HUD_BALL_STATE
+#define SIM_ID_OFF      HUD_BALL_ID
 #define SIM_POS_OFF     0x20
 #define SIM_VEL_OFF     0x30
 #define SIM_SPIN_OFF    0x48
@@ -688,7 +691,10 @@ static int start(const HudSnap *s, const HSimKey *k, double ux, double uy, doubl
     double t0;
 
     /* dt=1/30 is byte-identical to 1/60 (the engine sub-steps internally) and
-     * halves the wall time; only the verdict servo keeps the user-facing 1/60. */
+     * halves the wall time; only the verdict servo keeps the user-facing 1/60.
+     * P6 measured the residual divergence at 0.008 units even at raw=1.00, so
+     * the tick rate is NOT the source of a large path error -- do not "fix" a
+     * power-dependent miss by halving the step, it only costs wall time. */
     g_run_dt = (k->kind == 1) ? g_dt : (1.0 / 30.0);
     cue_slot = build(s, ux, uy, raw, src, src_ids);
     g_last_build_rc = cue_slot < 0 ? cue_slot : 0;
@@ -916,6 +922,17 @@ static void trace_fill(HTrace *t, const HSimKey *k, uint64_t rack, int kind,
 
 static void audit_capture(const HTrace *t);   /* defined with the lanes below */
 
+/* The exact path (kind 2) is the line the player actually sees after firing,
+ * so it -- not the preview -- is what has to match the game.  Kept separately
+ * because the preview's finals are captured from a different trace. */
+static struct {
+    float    x[16], y[16];
+    int      have[16];
+    uint32_t potted;
+    double   raw;
+    int      valid;
+} g_exact;
+
 static void harvest(int ticks)
 {
     /* 33 KB now that every ball gets a path: keep it off the stack.  harvest()
@@ -932,6 +949,24 @@ static void harvest(int ticks)
                     g_sim.cand, g_sim.cur_raw);
     trace_publish(&t);
     if (g_sim.kind == 0) audit_capture(&t);
+    if (g_sim.kind == 2) {
+        /* The exact path IS the drawn line after a shot.  Record its finals so
+         * the audit compares the game against what the player actually saw,
+         * not against a preview built from an older power sample. */
+        const unsigned char *fin = (const unsigned char *)g_shm + 16;
+        memset(g_exact.have, 0, sizeof(g_exact.have));
+        for (int i = 0; i < 16; i++) {
+            const unsigned char *b = fin + (size_t)i * SIM_BALL;
+            int32_t id = ld_i32(b + SIM_ID_OFF);
+            if (id < 0 || id > 15) continue;
+            g_exact.have[id] = 1;
+            g_exact.x[id] = (float)ld_f64(b + SIM_POS_OFF);
+            g_exact.y[id] = (float)ld_f64(b + SIM_POS_OFF + 8);
+        }
+        g_exact.potted = (uint32_t)t.potted_mask;
+        g_exact.raw = g_sim.cur_raw;
+        g_exact.valid = 1;
+    }
 
     {
         static int nlog;
@@ -995,7 +1030,9 @@ static void audit_capture(const HTrace *t)
 static void audit_report(const HudSnap *s)
 {
     double maxerr = 0.0, along = 0.0, cross = 0.0;
+    double emaxerr = 0.0, ealong = 0.0, ecross = 0.0;
     int n = 0, gone = 0, cue = 0;
+    int en = 0, egone = 0, ecue = 0;
 
     for (int id = 0; id < 16; id++) {
         int j;
@@ -1017,6 +1054,33 @@ static void audit_report(const HudSnap *s)
         }
         n++;
     }
+    /* The same comparison against the exact path: this is the line that was on
+     * screen when the balls started moving, so this is the error the player
+     * actually saw.  Reported separately so a stale preview can no longer
+     * masquerade as an inaccurate drawn path. */
+    if (g_exact.valid) {
+        for (int id = 0; id < 16; id++) {
+            int j;
+            if (!g_exact.have[id]) continue;
+            if (g_exact.potted & (1u << id)) { egone++; continue; }
+            for (j = 0; j < 16; j++)
+                if (s->b[j].id == id && s->b[j].state == 1) break;
+            if (j == 16) { egone++; continue; }
+            {
+                double dx = s->b[j].x - g_exact.x[id];
+                double dy = s->b[j].y - g_exact.y[id];
+                double d = __builtin_sqrt(dx * dx + dy * dy);
+                if (d > emaxerr) emaxerr = d;
+                if (id == 0) {
+                    ealong = dx * g_audit.ux + dy * g_audit.uy;
+                    ecross = -dx * g_audit.uy + dy * g_audit.ux;
+                    ecue = 1;
+                }
+            }
+            en++;
+        }
+        g_exact.valid = 0;
+    }
     {
         /* aimdot = cos(angle) between the direction the preview simulated and
          * the direction the game actually fired.  1.000 means the shot we
@@ -1028,6 +1092,12 @@ static void audit_report(const HudSnap *s)
                 g_audit.raw, g_audit.raw_fire, g_audit.predictive ? 0 : 1, n, gone, maxerr,
                 cue ? along : 0.0, cue ? cross : 0.0,
                 g_audit.have_shot ? g_audit.aimdot : 0.0, vpred, g_audit.sv);
+        if (en) {
+            hud_log("exact: raw=%.3f balls=%d gone=%d maxerr=%.2f "
+                    "cue_along=%.2f cue_cross=%.2f",
+                    g_exact.raw, en, egone, emaxerr,
+                    ecue ? ealong : 0.0, ecue ? ecross : 0.0);
+        }
     }
 }
 
@@ -1431,24 +1501,65 @@ static uint64_t      g_rest_rack;
 static int           g_rest_valid;
 static double        g_rest_t;
 
+/* The inputs the shot was fired with, sampled while the table was still at
+ * rest.  Releasing the cue resets the shot holder and the power gauge in the
+ * same frame the table starts moving, so the snapshot that first shows motion
+ * no longer carries the aim or the power -- reading it there gives a 0-rad /
+ * 0-power shot, or nothing at all when have_aim has already dropped.  The last
+ * rest sample is the release sample: latch it, and run the exact path from the
+ * latch.  g_fire_t bounds how old it may be; anything older belongs to another
+ * shot or another rack. */
+static double        g_fire_aim, g_fire_raw, g_fire_ex, g_fire_ey;
+static double        g_fire_t;
+static int           g_fire_valid;
+
 static void exact_path(const HudSnap *s)
 {
-    double ux, uy, raw = s->power_raw, t0;
+    HudSnap fs;
+    double ux, uy, raw = g_fire_raw, t0;
     HSimKey k;
     int st;
 
-    if (!g_rest_valid || !s->have_aim) return;
-    if (!(raw > 0.02 && raw <= 1.5) || !(s->k_base > 100.0)) return;
-    if (!(g_mode & HUD_MODE_PATH)) return;
+    /* Every early return used to be silent, so a fire that drew no exact
+     * path was indistinguishable from one that never got here.  Log the
+     * reason once per shot: this is the only place that can say why. */
+    if (!g_rest_valid) { hud_log("sim: exact path skipped (no rest snapshot)"); return; }
+    if (!g_fire_valid) { hud_log("sim: exact path skipped (no latched aim/power)"); return; }
+    if (now_s() - g_fire_t > 3.0) {
+        hud_log("sim: exact path skipped (latch %.1fs old)", now_s() - g_fire_t);
+        return;
+    }
+    if (!(raw > 0.02 && raw <= 1.5)) {
+        hud_log("sim: exact path skipped (latched raw=%.3f)", raw);
+        return;
+    }
+    if (!(s->k_base > 100.0)) {
+        hud_log("sim: exact path skipped (k_base=%.1f)", s->k_base);
+        return;
+    }
+    if (!(g_mode & HUD_MODE_PATH)) {
+        hud_log("sim: exact path skipped (mode=%d)", g_mode);
+        return;
+    }
 
     /* Whatever preview is in flight is stale the moment the balls move, and
      * start() would otherwise overwrite its page while it runs. */
     hud_sim_cancel();
 
-    ux = hud_cos(s->aim_rad);
-    uy = hud_sin(s->aim_rad);
-    key_from(s, 2, -1, 0, ux, uy, raw, &k);
-    if (start(s, &k, ux, uy, raw, g_rest_block, g_rest_ids) != 0) return;
+    /* Run the latched inputs, not this snapshot's.  The rack digest is the
+     * at-rest one the sim actually starts from. */
+    fs = *s;
+    fs.aim_rad = g_fire_aim;
+    fs.have_aim = 1;
+    fs.power_raw = raw;
+    fs.ex = g_fire_ex;
+    fs.ey = g_fire_ey;
+    fs.rack = g_rest_rack;
+
+    ux = hud_cos(fs.aim_rad);
+    uy = hud_sin(fs.aim_rad);
+    key_from(&fs, 2, -1, 0, ux, uy, raw, &k);
+    if (start(&fs, &k, ux, uy, raw, g_rest_block, g_rest_ids) != 0) return;
     g_sim.predictive = 0;
 
     t0 = now_s();
@@ -1524,18 +1635,52 @@ int hud_sim_poll(const HudSnap *s)
          * the table rests, so this is one 6 KB read per rack, not per poll. */
         if (rest && s->have_array &&
             (!g_rest_valid || g_rest_rack != s->rack) && now - g_rest_t > 0.1) {
-            if (hud_live_structs(g_rest_block, g_rest_ids, 0) == 0) {
+            int rc = hud_live_structs(g_rest_block, g_rest_ids, 0);
+            if (rc == 0) {
                 g_rest_rack = s->rack;
                 g_rest_valid = 1;
+                /* A new rack: the latched aim belongs to the previous one. */
+                g_fire_valid = 0;
+            } else if (now - g_rest_t > 2.0) {
+                /* Silent before: a rest snapshot that never got taken made
+                 * every fire skip the exact path with no trace of why. */
+                hud_log("sim: rest snapshot failed rc=%d", rc);
             }
             g_rest_t = now;
+        }
+        /* Latch the release inputs.  At rest with a live holder this is the
+         * aim and pull the player is about to fire; the moment the table moves
+         * the game has already reset them, so this is the last honest sample.
+         *
+         * The latch must also EXPIRE.  A released stick reads power 0 (or a
+         * reset pose at aim 0), and keeping the old value would make the next
+         * shot run with the previous shot's power -- measured: preview 0.487
+         * against a fired 0.855.  So a rest sample with no pull clears it. */
+        if (rest) {
+            if (s->have_aim && s->power_raw > 0.02 && s->power_raw <= 1.5) {
+                g_fire_aim = s->aim_rad;
+                g_fire_raw = s->power_raw;
+                g_fire_ex = s->ex;
+                g_fire_ey = s->ey;
+                g_fire_t = now;
+                if (!g_fire_valid) {
+                    hud_log("sim: latched release aim=%.3f raw=%.3f", g_fire_aim,
+                            g_fire_raw);
+                    g_fire_valid = 1;
+                }
+            } else if (g_fire_valid && now - g_fire_t > 0.35) {
+                /* Pull released (or the holder went away) and stayed that way:
+                 * this latch no longer describes any shot that can be fired. */
+                g_fire_valid = 0;
+            }
         }
 
         if (!rest && g_audit.was_rest && g_audit.have[0] && !g_audit.armed) {
             g_audit.armed = 1;
             g_audit.have_shot = 0;
             g_audit.kbase = s->k_base;
-            g_audit.raw_fire = s->power_raw;
+            /* The fire frame has already reset the gauge; use the latch. */
+            g_audit.raw_fire = g_fire_valid ? g_fire_raw : s->power_raw;
             for (int i = 0; i < 16; i++) {
                 if (s->b[i].id != 0 || s->b[i].state != 1) continue;
                 g_audit.svx = s->b[i].vx;

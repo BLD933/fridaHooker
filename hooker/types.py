@@ -382,7 +382,18 @@ BALL = Struct(
         Field(0x58, "f64", "spin_z"),
         Field(0x60, "f64", "mass"),
         Field(0x70, "f64", "path_len"),
-        Field(0xA4, "i32", "state"),         # 1 on-table, 4 parked -- VALIDATED
+        # BUILD 4064 MOVED THESE +8.  On build 4035 state was 0xA4 and ball_index
+        # 0xA8; on 56.34.0/4064 a live 16-ball rack reads state at 0xAC and
+        # ball_index at 0xB0, with the ball's own group type at 0xA8 (0 cue,
+        # 1 solids, 2 stripes, 4 the eight).  Everything above this point --
+        # halfwidth 0x10, pos 0x20, vel 0x30, spin 0x48, mass 0x60 -- did NOT
+        # move, so the shift is confined to the tail of the struct.
+        #
+        # Re-verified on the new build by the same two tests as before:
+        #   ordered  : 16 slots read 0..15 in slot order
+        #   stable   : values unchanged across captures
+        Field(0xA8, "i32", "group"),         # 0 cue, 1 solids, 2 stripes, 4 eight
+        Field(0xAC, "i32", "state"),         # 1 on-table, 4 parked -- VALIDATED
         # VERIFIED 2026-10-18, read-only against a live rack. Both halves of the test
         # this field was waiting for now pass:
         #
@@ -397,7 +408,7 @@ BALL = Struct(
         # ball. It is an INDEX, not an identity that survives a rerack -- a fresh rack
         # renumbers it -- so a caller caching this across a shot is relying on something
         # it is not.
-        Field(0xA8, "i32", "ball_index"),    # VERIFIED: ordered per slot, stable per ball
+        Field(0xB0, "i32", "ball_index"),    # VERIFIED: ordered per slot, stable per ball
     ],
     validator=_ball_validator,
     doc="measured by diffing a struct while a ball was in flight; see "

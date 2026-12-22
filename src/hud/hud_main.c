@@ -42,9 +42,9 @@ int hud_boot(HudCfg *cfg)
         g_cfg.affine[2] = 413.066;
         g_cfg.affine[3] = 3.90276;
     }
-    hud_log("hud: boot base=%p gm=%p array=%p k=%.1f",
+    hud_log("hud: boot base=%p gm=%p array=%p k=%.1f build=%s %s",
             (void *)(uintptr_t)g_cfg.engine_base, (void *)(uintptr_t)g_cfg.gm,
-            (void *)(uintptr_t)g_cfg.array, g_cfg.k_base);
+            (void *)(uintptr_t)g_cfg.array, g_cfg.k_base, __DATE__, __TIME__);
     hud_gl_set_affine(g_cfg.affine);
     hud_hook_set_engine_fallback((g_cfg.flags & 1u) != 0);
     hud_hook_set_selftest((g_cfg.flags & 2u) != 0);

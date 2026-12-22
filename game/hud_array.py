@@ -77,8 +77,12 @@ def main():
             return 0 if arr else 3
         # A relaunch moves every address; trapping the old ones would report
         # "no traps" forever, which looks like an idle table.
+        # pidof lists every process of the package (the game spawns helpers),
+        # in no fixed order -- compare membership, not the first entry, or the
+        # loop quits with "the game restarted" while it is still running.
         try:
-            if int(dev.pid_of(PKG)) != pid:
+            pids = {int(x) for x in dev.pid_of(PKG).split()}
+            if pid not in pids:
                 print("the game restarted; re-run this script")
                 return 1
         except Exception:                      # noqa: BLE001

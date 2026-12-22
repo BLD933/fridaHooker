@@ -15,6 +15,7 @@ the rack.
     python3 game/hud_inject.py --no-capture
 """
 import argparse
+import hashlib
 import json
 import os
 import struct
@@ -55,11 +56,39 @@ def push_lib(serial, remote=REMOTE_SO):
                    check=True, capture_output=True)
     uid = sh("adb %s shell su -c 'stat -c %%u:%%g %s'" % (
         ("-s " + serial) if serial else "", REMOTE_DIR))
-    cmd = ("cp /data/local/tmp/libhud.so %s && chmod 644 %s" % (remote, remote))
+    # REPLACE BY RENAME, NEVER IN PLACE.  `cp` truncates the target inode, and
+    # this file is already mapped executable by the running game: the kernel
+    # faults the truncated tail and the app dies in the old copy's pages.
+    # Measured twice on 2026-11-07 -- SEGV_ACCERR executing libhud+0x11200, and
+    # a jump to pc=0x16020 from hud_snapshot_read -- both immediately after a
+    # re-inject.  The same 0x16xxx fault family appears in tombstones from
+    # 2026-10-31 and 2026-11-06, so this predates the code that was being
+    # blamed for it.  Writing a fresh inode and renaming it over the name
+    # leaves the mapped copy untouched.
+    tmp = remote + ".new"
+    cmd = ("cp /data/local/tmp/libhud.so %s && chmod 644 %s && mv -f %s %s"
+           % (tmp, tmp, tmp, remote))
     if uid and ":" in uid:
         cmd += " && chown %s %s" % (uid, remote)
     subprocess.run(adb + ["shell", "su -c '%s'" % cmd], check=True, capture_output=True)
-    print("pushed %s" % REMOTE_SO)
+    print("pushed %s" % remote)
+
+
+def build_tag():
+    """A short, stable name for the payload currently in bin/.
+
+    dlopen() caches by the path STRING, so re-injecting the same path returns
+    the handle of the copy already mapped and calls hud_boot in the OLD build --
+    a rebuild would appear to do nothing, and every "verified" run after a
+    rebuild would have been testing the previous binary.  Naming the file after
+    its own bytes makes a changed build load fresh and an unchanged one reuse
+    the mapping it already has.
+    """
+    h = hashlib.sha256()
+    with open(SO_LOCAL, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()[:8]
 
 
 def capture_array(pid, base, secs):
@@ -148,7 +177,14 @@ def main():
                                               hex(array) if array else "scan",
                                               k_base, args.group))
 
-    push_lib(args.serial, args.remote)
+    # Load each distinct build under its own name.  dlopen caches by path, so a
+    # fixed name silently re-boots the previously mapped copy after a rebuild.
+    if args.remote == REMOTE_SO:
+        remote = "%s-%s.so" % (os.path.join(REMOTE_DIR, "libhud"), build_tag())
+    else:
+        remote = args.remote
+    print("remote=%s" % remote)
+    push_lib(args.serial, remote)
 
     c = Call(dev, pid=pid, allow_main=True)
     c.gadget_in(region=(base, base + 0x42F2000))
@@ -177,7 +213,7 @@ def main():
     if not page:
         print("could not map a scratch page in the target")
         return 1
-    dev.write_mem(pid, page, args.remote.encode() + b"\x00")
+    dev.write_mem(pid, page, remote.encode() + b"\x00")
     dev.write_mem(pid, page + 0x800, cfg)
     c.call(mprotect, [page, 0x1000, 3])          # RW, no X: nothing to scan for
     handle = c.call(dlopen, [page, 2])           # RTLD_NOW

@@ -1948,8 +1948,9 @@ slot order: x0 x1 x29 x30 x31
     +0x40 f64 3.800500
     +0x48 f64 0.125000
     +0x70 f64 0.000000
-    +0xa4 u32 1
-    +0xa8 u32 7
+    +0xa8 u32 1
+    +0xac u32 1
+    +0xb0 u32 7
 traps=1 shown=1 head=64 tail=0
 """
 
@@ -3453,13 +3454,24 @@ def test_the_validator_uses_only_measured_fields():
 
 def test_the_target_constant_is_marked_too():
     """The offset is exported from the target module as well, and that is where a
-    caller writing a predictor would reach for it."""
+    caller writing a predictor would reach for it.
+
+    Assert AGREEMENT, not a literal. The literals were 0xA4/0xA8 and build 4064
+    moved them to 0xAC/0xB0; a test that pins the number just fails on every app
+    update and has to be edited by hand, which is how a stale offset survives.
+    What must hold on ANY build is that the target module, the struct and
+    predict_shot all name the same byte."""
+    import predict_shot as P
     from hooker.targets.eightballpool import BALL_STATE, BALL_ID
-    assert BALL_STATE == 0xA4
-    # The constant itself cannot carry a "?" and stay usable as a name, so the
-    # marking lives in the surrounding comment -- this asserts the offset is still
-    # the same value, so the rename is documentation-only and not a behaviour change.
-    assert BALL_ID == 0xA8
+    from hooker.types import BALL
+    fields = {f.name: f.off for f in BALL.fields}
+    assert BALL_STATE == fields["state"] == P.BALL_STATE
+    assert BALL_ID == fields["ball_index"] == P.BALL_ID
+    # The tail fields are contiguous int32s, and the group sits between the
+    # doubles and them -- if this ever stops holding, the struct changed shape
+    # and the three offsets must be re-measured together, not one at a time.
+    assert P.BALL_GROUP + 4 == P.BALL_STATE
+    assert P.BALL_STATE + 4 == P.BALL_ID
 
 
 # ---------------------------------------------------------------------------
@@ -4043,7 +4055,15 @@ def test_the_two_ball_parsers_agree_about_which_fields_are_measured():
     from hooker.types import BALL
     struct_names = {f.name for f in BALL.fields}
     assert "ball_index" in struct_names, "the struct names the verified field"
-    assert P.BALL_ID == 0xA8, "the two parsers must agree on the offset"
+    # Compare the two parsers to EACH OTHER, not to a literal. Pinning 0xA8 here
+    # is what made this test fail on the 4064 update instead of catching it: the
+    # literal encoded one build's layout and the assertion's real job -- that the
+    # two readers cannot disagree -- was never what it checked.
+    fields = {f.name: f.off for f in BALL.fields}
+    assert P.BALL_ID == fields["ball_index"], \
+        "the two parsers must agree on the offset"
+    assert P.BALL_STATE == fields["state"], \
+        "the two parsers must agree on the state offset"
 
 
 # ---------------------------------------------------------------------------

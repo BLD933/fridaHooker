@@ -200,15 +200,75 @@ once per change:
 - `tools/hud_solver_check.py`: 300 seeded racks, 0 mismatches against the
   Python reference
 
+## The path after the shot
+
+Two separate lines exist, and conflating them is what made the post-shot path
+look wrong:
+
+- **kind 0, the preview** -- built from the last power sample while you aim. It
+  is always for an earlier power than the one you fire with; measured pairs
+  `raw=0.440` drawn against `0.645` fired, `0.487` against `0.855`.
+- **kind 2, the exact path** -- at the moment the table starts moving, the shot
+  that was actually fired is re-run from the at-rest snapshot and drawn over
+  the preview (`exact_path`, `hud_sim.c`). This is the line the player judges.
+
+The release inputs are **latched, not read at the fire frame**. The game resets
+the shot holder and the power gauge in the same frame the table starts moving,
+so the first moving snapshot can carry a zeroed power or a reset-pose aim. The
+last at-rest sample with a real pull is the release sample; it is kept in
+`g_fire_*` and cleared when the pull is released or the rack changes.
+
+**Measured 2026-11-07** (SM-A037G, live match, `hud.log` `exact:` lines, which
+compare the kind-2 finals against where the balls actually came to rest):
+
+| latched raw | `exact maxerr` | `exact cue_along` |
+|---|---|---|
+| 0.396 | 0.07 | -0.02 |
+| 0.450 | 0.69 | -0.35 |
+| 0.510 | 0.78 | 0.56 |
+| 1.000 | **30.40** | -14.99 |
+
+So the path is exact through mid power and **wrong at full power**. The inputs
+are not the cause: on those same shots `aimdot=1.000` and `vpred` equals `vact`
+to the unit, i.e. the direction and launch speed match the game's own. English
+was zero. The residual is in the integration of a fast shot, and it is **not**
+the tick rate -- P6 measured dt=1/30 against dt=1/60 at only **0.008 units**
+even at `raw=1.00`, so halving the step cannot account for 30. Do not "fix" a
+power-dependent miss that way; it only doubles wall time.
+
+The `audit:` line still reports the *preview* against the game, so it reads as
+an error even when the drawn exact path was right. Compare `exact:` for the
+line the player saw.
+
 ## Known gaps
 
 - **Aim line is disabled.** The aim chain from the old session
   (`Shot+0x20` -> holder, `holder+0x28` -> radians) reads NULL in this build, so
   `have_aim` stays 0 and no aim line is drawn. A wrong line is worse than none;
   the game draws its own guide anyway. The ghost/pocket lines do not need it.
+- **The exact path drifts at full power** (30 units at raw=1.0, table above).
+  Mid-power shots are exact. Cause not yet located; the tick rate is excluded.
 - **The rack is found by sweeping the heap**, which takes 20-40 s after a new
   match starts. The mapping that held the array is remembered and scanned first
   on the next match. The sweep runs top-down because the newest allocations are
   at the highest addresses.
 - Drawing is skipped for one frame if the snapshot is mid-publish; the seqlock
   reader retries four times first.
+
+## Re-injecting a rebuilt payload
+
+Two hazards, both measured on 2026-11-07 and both fixed in `game/hud_inject.py`:
+
+- **Never `cp` over the mapped `.so`.** The running game has that inode mapped
+  executable; truncating it faults the live code pages. Two crashes this way --
+  `SEGV_ACCERR` executing `libhud+0x11200`, and a jump to `pc=0x16020` from
+  `hud_snapshot_read`. `push_lib` now writes `libhud.so.new` and `mv`s it over
+  the name, leaving the mapped copy intact. The same `0x16xxx` fault family
+  appears in tombstones from 2026-10-31 and 2026-11-06, i.e. this predates the
+  code that was first suspected.
+- **`dlopen` caches by path string.** Re-injecting the same path returns the
+  already-mapped copy and runs `hud_boot` in the *old* build, so a rebuild
+  silently does nothing. The payload is now loaded as
+  `libhud-<sha256[:8]>.so`, and `hud_boot` logs `build=<date> <time>` so the log
+  names the build that is actually live.
+

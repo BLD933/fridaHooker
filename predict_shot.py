@@ -42,14 +42,30 @@ BALL_VEL = 0x30           # double vx, double vy
 BALL_RADIUS = 0x40        # double, reads 3.8005
 BALL_SPIN = 0x48          # double sx, double sy -- two LIVE spin inputs (device-verified:
                           # +0x48 bends the path, +0x50 changes distance); +0x58 is dead
-BALL_STATE = 0xA4         # int32, 1 = on table, 4 = pocketed
-BALL_ID = 0xA8            # int32 ball number, confirmed by slot i -> id i (0 = white cue)
+BALL_GROUP = 0xA8         # int32: 0 cue, 1 solids, 2 stripes, 4 the eight
+BALL_STATE = 0xAC         # int32, 1 = on table, 4 = pocketed
+BALL_ID = 0xB0            # int32 ball number, confirmed by slot i -> id i (0 = white cue)
 BALL_SNAP = 0x180         # bytes snapshotted per ball (the whole struct)
 
 STATE_ONTABLE = 1
 MIN_POS = 0x7000000000    # plausible heap pointers on this device
 MAX_POS = 0x8000000000
-STEP_OFF = 0x3A94DD4      # step, relative to the engine mapping start
+
+# The step is located by SIGNATURE, not by offset.  Build 56.34.0 (versionCode
+# 4064, 2026-11-07) moved it to 0x3b5fa1c from 0x3A94DD4 -- a +0xcac48 shift
+# that silently broke every derived address, because find_step_and_fetch fell
+# back to the old constant when its prologue scan missed.  The prologue changed
+# too (frame 0x30 -> 0x70, and the first instruction is now `stp d9,d8`), which
+# is why the old `fd7bbda9` scan found nothing at all.
+#
+# This signature is unique in 67.9 MB of text at 9 instructions, because
+# `stp d9, d8, [sp, #-0x70]!` (two doubles pushed as a frame) is rare. It was
+# verified to resolve to the same offset in a second, freshly-started process.
+STEP_SIG = ("E9 23 B9 6D FD 7B 01 A9 FC 6F 02 A9 FA 67 03 A9 F8 5F 04 A9 "
+            "F6 57 05 A9 F4 4F 06 A9 FD 43 00 91 FF 03 09 D1")
+STEP_SIG_HINT = 0x3b5fa1c  # where it was on build 4064; only a scan hint
+STEP_OFF = 0x3A94DD4      # last-resort fallback, build 4035 only
+FETCH_FROM_STEP = 0x17C   # ball fetch inside the step; held across the update
 BALL_SIZE = 0x180         # one ball struct; the array's pointers are this far apart
 # arm64 perf user-register indices; x0..x30 are 0..30, sp is 31
 R_X8, R_X22, R_X26, R_X27 = 8, 22, 26, 27
@@ -320,49 +336,106 @@ def is_ball(b):
 
 
 def engine_base(pid):
-    maps = sh(f"cat /proc/{pid}/maps | grep -i VHx1KJM | head -1")
-    return int(maps.split("-")[0], 16)
+    """Start of the engine's executable mapping.
+
+    This used to grep for the AppDome-decrypted file's name (`VHx1KJM...`), but
+    that name is a per-launch random string: on 2026-11-07 the module came back
+    as `5f2QisAfHJBtXuwRMV0I1KzxlecKRo5YUpvtehcGQZXTR0d1Y5` and the grep
+    matched nothing, so every address derived from it was silently wrong (it
+    surfaced as `int('', 16)` rather than as a wrong base).
+
+    hooker.Device._pick_engine already finds it by SHAPE -- the largest r-xp
+    deleted mapping over a size floor, with the name only as a tiebreaker -- so
+    use that, and keep the name grep only as a last resort for the adb-only path
+    where no Device can be built.
+    """
+    d = _dev()
+    if d is not None:
+        try:
+            return d.engine_base(pid)
+        except Exception:                      # noqa: BLE001 -- fall through
+            pass
+    # No daemon: ask the maps directly, by shape, without trusting the name.
+    maps = sh(f"cat /proc/{pid}/maps")
+    best, best_sz = 0, 0
+    for line in maps.splitlines():
+        f = line.split()
+        if len(f) < 6 or "r-xp" not in f[1] or "deleted" not in f[-1]:
+            continue
+        if "eightballpool" not in line or ".apk" in line:
+            continue
+        lo, hi = (int(x, 16) for x in f[0].split("-"))
+        if hi - lo > best_sz:
+            best_sz, best = hi - lo, lo
+    return best
+
+
+def _sig_regex(sig):
+    """AOB string -> compiled regex. '??' matches any byte."""
+    import re
+    parts = []
+    for tok in sig.split():
+        parts.append(b"." if tok in ("??", "?") else re.escape(bytes([int(tok, 16)])))
+    return re.compile(b"".join(parts), re.DOTALL)
 
 
 def find_step_and_fetch(pid, base):
     """Locate the step and the ball loop that actually walks the rack.
 
-    There are TWO indexed ball loads in the step, not one, and the difference
-    matters:
+    THE STEP IS FOUND BY SIGNATURE.  This used to scan a 0x600 window at a fixed
+    offset for a fixed prologue and, when that missed, fall back to the offset
+    anyway -- with no warning.  Build 4064 moved the step by +0xcac48 and
+    changed its prologue (frame 0x30 -> 0x70, opening `stp d9,d8`), so the scan
+    found nothing, the fallback returned a stale address that disassembles as a
+    bare `ret`, the fetch came back None, and the failure surfaced as
+    "capture: no physics thread (0 hits)" -- which reads as a dead physics
+    thread rather than a wrong address.  A silent fallback to a stale constant
+    is not a fallback; it is a wrong answer with no error path.
 
-      step+0x17c  ldr x26, [x8, x27, lsl #3]   <- the loop that runs
-      step+0x3e8  ldr x28, [x8, x25, lsl #3]   <- never reached
+    So: resolve STEP_SIG over the whole text. It must match exactly once. If it
+    does not, that is an error the caller must see, not something to paper over.
 
-    The step opens with
+    Inside the step, the ball fetch is the indexed load that runs:
 
-      ldr d0, [x22, #8]
-      b.le #substep_tail
+      ldr x26, [x8, x27, lsl #3]      <- the loop that runs
+      ldr x28, [x8, x25, lsl #3]      <- a second load that is never reached
 
-    so the whole body -- both loops -- is skipped whenever the timestep has not
-    advanced. The second load sits behind a path that only runs once the earlier
-    work has produced a new state, and against a live table it stays at exactly
-    zero traps while the first one gives hundreds. Probing the dead one was the
-    single reason this reported "no trap at the ball fetch" for hours.
-
-    Both are found by scanning rather than by trusting a fixed offset, because
-    the step moves between builds.
+    The step's body is skipped entirely whenever the timestep has not advanced
+    (`ldr d0,[x22,#8]; fcmp; b.le`), so on an idle table the fetch traps zero
+    times and that is correct -- it needs a shot in flight, not a live thread.
     """
     from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
 
     md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
-    body = read_mem(pid, base + STEP_OFF, 0x600)
-    if body is None:                      # .text is always mapped, so this is real
-        raise RuntimeError(f"cannot read .text at {base + STEP_OFF:#x}")
-    step = None
-    for off in range(0, len(body) - 4, 4):
-        # A prologue that spills x28/x27 pairs plus the frame pointers.
-        if body[off:off + 4] == bytes.fromhex("fd7bbda9"):
-            step = base + STEP_OFF + off
-            break
-    if step is None:
-        step = base + STEP_OFF
+    rx = _sig_regex(STEP_SIG)
 
-    body = read_mem(pid, step, 0x600)
+    # Scan the text in chunks so a 68 MB module does not have to be resident.
+    step = None
+    chunk = 1 << 20
+    off = 0
+    text_len = 0x4400000
+    while off < text_len:
+        blob = read_mem(pid, base + off, chunk)
+        if not blob:
+            break
+        for m in rx.finditer(blob):
+            if step is not None:
+                raise RuntimeError(
+                    f"step signature is ambiguous: matched at {step:#x} and "
+                    f"{base + off + m.start():#x}. Refusing to guess which one "
+                    f"is the physics step -- refine STEP_SIG.")
+            step = base + off + m.start()
+        off += len(blob)
+
+    if step is None:
+        raise RuntimeError(
+            "step signature not found in the engine text. The build changed "
+            "enough that STEP_SIG no longer matches. Do NOT fall back to a "
+            "fixed offset: re-derive the step and regenerate the signature "
+            "with hooker.sigmaker.SigMaker. (The previous silent fallback to "
+            "STEP_OFF is what made this look like a dead physics thread.)")
+
+    body = read_mem(pid, step, 0x1800)
     if body is None:
         raise RuntimeError(f"cannot read .text at {step:#x}")
     fetch = None
@@ -372,6 +445,11 @@ def find_step_and_fetch(pid, base):
                 and "lsl #3" in ins.op_str):
             fetch = ins.address
             break
+    if fetch is None:
+        raise RuntimeError(
+            f"step found at {step:#x} but it contains no "
+            f"'ldr x26,[x8,x27,lsl #3]' ball fetch. The step body changed; "
+            f"re-derive the fetch offset rather than trusting FETCH_FROM_STEP.")
     return step, fetch
 
 

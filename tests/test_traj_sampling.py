@@ -23,8 +23,11 @@ def _ball(x, y, vx, vy, state=1, ident=0):
     struct.pack_into("<d", blob, 0x10, 136.0)      # halfwidth: the self-validator
     struct.pack_into("<dd", blob, 0x20, x, y)
     struct.pack_into("<dd", blob, 0x30, vx, vy)
-    struct.pack_into("<i", blob, 0xA4, state)
-    struct.pack_into("<i", blob, 0xA8, ident)
+    # Reference the real offsets so a build that moves them cannot leave this
+    # fixture silently writing a layout nobody reads.
+    import predict_shot as P
+    struct.pack_into("<i", blob, P.BALL_STATE, state)
+    struct.pack_into("<i", blob, P.BALL_ID, ident)
     return bytes(blob)
 
 

@@ -24,14 +24,13 @@ BALL_SIZE = 0x180
 BALL_HALFWIDTH = 0x10
 BALL_POS = 0x20
 BALL_VEL = 0x30
-BALL_STATE = 0xA4   # validated: reads 1 on-table, 4 parked
-# UNVERIFIED. Nothing measures this offset. A review noted it came from a method-record
-# index rather than from disassembly, and that challenge is still open. It is marked
-# here rather than deleted because it is the most likely place an index WOULD be, but
-# nothing depends on it today -- cue() picks by position -- and a predictor must not
-# lean on it until someone reads it across a rack and sees 0..N-1. See BALL in
-# hooker/types.py for how to verify.
-BALL_ID = 0xA8       # UNVERIFIED
+BALL_GROUP = 0xA8   # 0 cue, 1 solids, 2 stripes, 4 the eight (build 4064)
+BALL_STATE = 0xAC   # validated: reads 1 on-table, 4 parked
+# VERIFIED 2026-11-07 on build 56.34.0 / 4064 against a live 16-ball rack: reads
+# 0..15 in array-slot order, stable across captures. Note it moved +8 from 0xA8
+# on build 4035 -- everything from the group field down shifted, while halfwidth
+# (0x10), pos (0x20), vel (0x30) and spin (0x48) did not.
+BALL_ID = 0xB0      # VERIFIED: ordered per slot 0..15, stable per ball
 STATE_ONTABLE = 1
 
 
